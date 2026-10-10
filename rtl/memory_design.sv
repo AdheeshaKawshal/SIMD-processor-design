@@ -1,25 +1,4 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company:
-// Engineer:
-//
-// Create Date: 10/03/2026 10:39:53 PM
-// Design Name:
-// Module Name: memory_design
-// Project Name:
-// Target Devices:
-// Tool Versions:
-// Description:
-//   input_buffer  : written by S_AXIS (incoming data), read by the compute core
-//   output_buffer : written by the compute core, drained by M_AXIS (outgoing data)
-// Dependencies:
-//
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-//
-//////////////////////////////////////////////////////////////////////////////////
-
 module memory_design #(
     parameter ADDR_WIDTH = 10,
     parameter DATA_WIDTH = 64,
@@ -36,11 +15,11 @@ module memory_design #(
     input  wire                     s_axis_tlast,
 
     // ---------------- AXI4-Stream master: drains output_buffer -------------
-    output reg  [DATA_WIDTH-1:0]    m_axis_tdata,
-    output reg  [KEEP_WIDTH-1:0]    m_axis_tkeep,
-    output reg                      m_axis_tvalid,
+    output wire [DATA_WIDTH-1:0]    m_axis_tdata,
+    output wire [KEEP_WIDTH-1:0]    m_axis_tkeep,
+    output wire                     m_axis_tvalid,
     input  wire                     m_axis_tready,
-    output reg                      m_axis_tlast,
+    output wire                     m_axis_tlast,
 
     // AXI-Stream side transfer sizing (in words), set before starting a stream
     input  wire [ADDR_WIDTH-1:0]    in_xfer_len,   // words to accept on s_axis
@@ -117,20 +96,29 @@ module memory_design #(
         .doutb (core_in_data)  // output wire [63 : 0] doutb
     );
 
-    // ===================== output_buffer: M_AXIS read side ==================
-    reg [ADDR_WIDTH-1:0] out_rd_addr;
-    reg [ADDR_WIDTH-1:0] out_rd_count;
-    reg                  out_busy;
-    reg                  out_rd_valid_d;  // one-shot: doutb is valid for this cycle only
-                                           // (1-cycle BRAM read latency: set the cycle after
-                                           // out_rd_en fires, mirroring addra->doutb delay)
-    reg                  out_rd_last_d;   // paired with out_rd_valid_d: this beat is the last one
+    localparam OUT_FIFO_DEPTH = 4;
+    localparam OUT_PTR_W      = 2;   // log2(OUT_FIFO_DEPTH)
 
-    // Only one read may be in flight: a read issued while another is still on its way
-    // to m_axis_tdata would land on top of a beat the DMA has not accepted yet
-    // (BRAM latency + output register = 2 cycles, so tvalid/tready lag the issue).
-    wire out_rd_en = out_busy && !out_rd_valid_d && (m_axis_tready || !m_axis_tvalid);
+    reg [ADDR_WIDTH-1:0] out_rd_addr;
+    reg [ADDR_WIDTH-1:0] out_rd_count;   // words still to issue
+    reg                  out_busy;       // transfer in progress (BRAM port B enabled)
+    reg                  out_rd_valid_d; // doutb holds the word issued last cycle
+    reg                  out_rd_last_d;  // ... and it is the last word of the transfer
     wire [DATA_WIDTH-1:0] out_rd_data;
+
+    reg [DATA_WIDTH-1:0] ofifo_data [0:OUT_FIFO_DEPTH-1];
+    reg                  ofifo_last [0:OUT_FIFO_DEPTH-1];
+    reg [OUT_PTR_W-1:0]  ofifo_wptr, ofifo_rptr;
+    reg [OUT_PTR_W:0]    ofifo_count;
+
+    wire out_rd_issue = out_busy && ((ofifo_count + out_rd_valid_d) < OUT_FIFO_DEPTH);
+    wire ofifo_push   = out_rd_valid_d;
+    wire ofifo_pop    = m_axis_tvalid && m_axis_tready;
+
+    assign m_axis_tvalid = (ofifo_count != 0);
+    assign m_axis_tdata  = ofifo_data[ofifo_rptr];
+    assign m_axis_tlast  = ofifo_last[ofifo_rptr];
+    assign m_axis_tkeep  = {KEEP_WIDTH{1'b1}};   // every beat is a full 64-bit word
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -140,43 +128,44 @@ module memory_design #(
             out_rd_valid_d <= 1'b0;
             out_rd_last_d  <= 1'b0;
             out_xfer_done  <= 1'b0;
-            m_axis_tvalid  <= 1'b0;
-            m_axis_tlast   <= 1'b0;
-            m_axis_tkeep   <= {KEEP_WIDTH{1'b0}};
+            ofifo_wptr     <= '0;
+            ofifo_rptr     <= '0;
+            ofifo_count    <= '0;
         end else begin
             out_xfer_done  <= 1'b0;
-            out_rd_valid_d <= 1'b0; // one-shot by default; only (re)armed below when a read actually fires
-
-            if (m_axis_tvalid && m_axis_tready) begin
-                m_axis_tvalid <= 1'b0;
-            end
+            out_rd_valid_d <= 1'b0;
 
             if (!out_busy) begin
                 if (out_xfer_start) begin
-                    out_busy     <= 1'b1;
-                    out_rd_addr  <= '0;
-                    out_rd_count <= out_xfer_len;
+                    if (out_xfer_len == '0) begin
+                        out_xfer_done <= 1'b1;      // nothing to send
+                    end else begin
+                        out_busy     <= 1'b1;
+                        out_rd_addr  <= '0;
+                        out_rd_count <= out_xfer_len;
+                    end
                 end
-            end else if (out_rd_en) begin
+            end else if (out_rd_issue) begin
                 out_rd_addr    <= out_rd_addr + 1'b1;
                 out_rd_count   <= out_rd_count - 1'b1;
-                out_rd_valid_d <= 1'b1; // address issued this cycle is on doutb next cycle
+                out_rd_valid_d <= 1'b1;             // issued address is on doutb next cycle
                 out_rd_last_d  <= (out_rd_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1});
-                if (out_rd_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1}) begin
+                if (out_rd_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1})
                     out_busy <= 1'b0;
-                end
             end
-            // else: out_busy but stalled on backpressure (out_rd_en low) -
-            // out_rd_valid_d stays cleared above so no stale data gets
-            // re-latched into m_axis_tdata every stalled cycle.
+            // else: FIFO full (DMA not ready) - address held, enb stays high, doutb re-reads the
+            // same address but out_rd_valid_d is 0 so it is ignored.
 
-            if (out_rd_valid_d) begin
-                m_axis_tdata  <= out_rd_data;
-                m_axis_tkeep  <= {KEEP_WIDTH{1'b1}}; // every beat is a full 64-bit word
-                m_axis_tvalid <= 1'b1;
-                m_axis_tlast  <= out_rd_last_d;
-                if (out_rd_last_d) out_xfer_done <= 1'b1;
+            if (ofifo_push) begin
+                ofifo_data[ofifo_wptr] <= out_rd_data;
+                ofifo_last[ofifo_wptr] <= out_rd_last_d;
+                ofifo_wptr             <= ofifo_wptr + 1'b1;
             end
+            if (ofifo_pop) begin
+                ofifo_rptr <= ofifo_rptr + 1'b1;
+                if (m_axis_tlast) out_xfer_done <= 1'b1;   // last word accepted by the DMA
+            end
+            ofifo_count <= ofifo_count + ofifo_push - ofifo_pop;
         end
     end
 
@@ -186,7 +175,7 @@ module memory_design #(
         .addra (core_out_addr),  // input wire [9 : 0] addra
         .dina  (core_out_data),  // input wire [63 : 0] dina
         .clkb  (clk),            // input wire clkb
-        .enb   (out_rd_en),      // input wire enb
+        .enb   (out_busy),       // on for the whole transfer
         .addrb (out_rd_addr),    // input wire [9 : 0] addrb
         .doutb (out_rd_data)     // output wire [63 : 0] doutb
     );

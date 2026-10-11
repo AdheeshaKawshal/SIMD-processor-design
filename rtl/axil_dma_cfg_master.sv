@@ -22,41 +22,41 @@ module axil_dma_cfg_master #(
     parameter [C_M_AXI_DATA_WIDTH-1:0] SR_DONE_MASK    = 32'h00000002,
     parameter [C_M_AXI_DATA_WIDTH-1:0] SR_ERR_MASK     = 32'h00000770
 )(
-    input  wire                            clk,
-    input  wire                            rst_n,
+    input  logic                           clk,
+    input  logic                           rst_n,
 
     // control/status from the local register file
-    input  wire                            start,      // pulse: begin programming the DMA
-    input  wire [C_M_AXI_ADDR_WIDTH-1:0]   dram_addr,  // SRC (read DMA) or DST (write DMA) address
-    input  wire [C_M_AXI_DATA_WIDTH-1:0]   length,
-    output reg                             busy,
-    output reg                             done,       // 1-cycle pulse
-    output reg                             error,
-    output reg  [C_M_AXI_DATA_WIDTH-1:0]   status_reg, // last SR value read back
-    output wire [2:0]                      dbg_state,  // FSM state, for software debug dumps
+    input  logic                           start,      // pulse: begin programming the DMA
+    input  logic [C_M_AXI_ADDR_WIDTH-1:0]   dram_addr,  // SRC (read DMA) or DST (write DMA) address
+    input  logic [C_M_AXI_DATA_WIDTH-1:0]   length,
+    output logic                           busy,
+    output logic                           done,       // 1-cycle pulse
+    output logic                           error,
+    output logic  [C_M_AXI_DATA_WIDTH-1:0]   status_reg, // last SR value read back
+    output logic [2:0]                      dbg_state,  // FSM state, for software debug dumps
 
     // AXI4-Lite master port to the DMA controller's own AXI-Lite slave
-    output reg  [C_M_AXI_ADDR_WIDTH-1:0]   m_axi_awaddr,
-    output reg                             m_axi_awvalid,
-    input  wire                            m_axi_awready,
+    output logic  [C_M_AXI_ADDR_WIDTH-1:0]   m_axi_awaddr,
+    output logic                           m_axi_awvalid,
+    input  logic                           m_axi_awready,
 
-    output reg  [C_M_AXI_DATA_WIDTH-1:0]   m_axi_wdata,
-    output reg  [(C_M_AXI_DATA_WIDTH/8)-1:0] m_axi_wstrb,
-    output reg                             m_axi_wvalid,
-    input  wire                            m_axi_wready,
+    output logic  [C_M_AXI_DATA_WIDTH-1:0]   m_axi_wdata,
+    output logic  [(C_M_AXI_DATA_WIDTH/8)-1:0] m_axi_wstrb,
+    output logic                           m_axi_wvalid,
+    input  logic                           m_axi_wready,
 
-    input  wire [1:0]                      m_axi_bresp,
-    input  wire                            m_axi_bvalid,
-    output reg                             m_axi_bready,
+    input  logic [1:0]                      m_axi_bresp,
+    input  logic                           m_axi_bvalid,
+    output logic                           m_axi_bready,
 
-    output reg  [C_M_AXI_ADDR_WIDTH-1:0]   m_axi_araddr,
-    output reg                             m_axi_arvalid,
-    input  wire                            m_axi_arready,
+    output logic  [C_M_AXI_ADDR_WIDTH-1:0]   m_axi_araddr,
+    output logic                           m_axi_arvalid,
+    input  logic                           m_axi_arready,
 
-    input  wire [C_M_AXI_DATA_WIDTH-1:0]   m_axi_rdata,
-    input  wire [1:0]                      m_axi_rresp,
-    input  wire                            m_axi_rvalid,
-    output reg                             m_axi_rready
+    input  logic [C_M_AXI_DATA_WIDTH-1:0]   m_axi_rdata,
+    input  logic [1:0]                      m_axi_rresp,
+    input  logic                           m_axi_rvalid,
+    output logic                           m_axi_rready
 );
 
     // dbg_state encoding: 0=IDLE 1=WRITE_AW 2=WRITE_W 3=WRITE_B
@@ -70,15 +70,15 @@ module axil_dma_cfg_master #(
                       S_DONE     = 3'd6,
                       S_ERROR    = 3'd7;
 
-    reg [2:0] state;
-    reg [1:0] field_idx; // 0=CR, 1=ADDR, 2=LEN
+    logic [2:0] state;
+    logic [1:0] field_idx; // 0=CR, 1=ADDR, 2=LEN
 
     assign dbg_state = state;
 
-    reg [C_M_AXI_ADDR_WIDTH-1:0] wr_addr_c;
-    reg [C_M_AXI_DATA_WIDTH-1:0] wr_data_c;
+    logic [C_M_AXI_ADDR_WIDTH-1:0] wr_addr_c;
+    logic [C_M_AXI_DATA_WIDTH-1:0] wr_data_c;
 
-    always @(*) begin
+    always_comb begin
         case (field_idx)
             2'd0: begin wr_addr_c = CR_OFFSET;       wr_data_c = CR_RUN_VALUE; end
             2'd1: begin wr_addr_c = ADDR_REG_OFFSET; wr_data_c = dram_addr;    end
@@ -86,7 +86,7 @@ module axil_dma_cfg_master #(
         endcase
     end
 
-    always @(posedge clk) begin
+    always_ff @(posedge clk) begin
         if (!rst_n) begin
             state         <= S_IDLE;
             field_idx     <= 2'd0;
@@ -112,9 +112,11 @@ module axil_dma_cfg_master #(
                     if (start) begin
                         busy          <= 1'b1;
                         field_idx     <= 2'd0;
-                        m_axi_awaddr  <= wr_addr_c;
+                        // first write is always CR; wr_addr_c / wr_data_c still follow the
+                        // previous transfer's field_idx here, so use the CR values directly
+                        m_axi_awaddr  <= CR_OFFSET;
                         m_axi_awvalid <= 1'b1;
-                        m_axi_wdata   <= wr_data_c;
+                        m_axi_wdata   <= CR_RUN_VALUE;
                         m_axi_wvalid  <= 1'b1;
                         state         <= S_WRITE_AW;
                     end

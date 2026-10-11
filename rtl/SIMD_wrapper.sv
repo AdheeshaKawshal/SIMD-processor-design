@@ -2,53 +2,60 @@
 //////////////////////////////////////////////////////////////////////////////////
 // Module Name: SIMD_wrapper
 //
-// AXI4-Lite SLAVE register file (software-facing) that holds source/
-// destination address, length, control/status for two DMA channels
-// (DRAM->SIMD read channel, SIMD->DRAM write channel), an opcode/operand
-// pair for a scalar-vector ALU op, and drives:
-//   - two AXI4-Lite MASTER ports that program the "register mode" DMA
+// AXI4-Lite SLAVE (software-facing) with an instruction memory and a few
+// processor CSRs. Software writes a program, sets PROC_INST_COUNT and
+// PROC_CTRL.START; from then on everything is driven by the instructions:
+//   - decoder : fetches and decodes the program
+//   - AGU     : descriptor table (DRAM address, length, pool) + DMA issue engine
+//   - three AXI4-Lite MASTER ports that program the "register mode" DMA
 //     controllers (e.g. Xilinx AXI DMA in Register Direct Mode)
-//   - the memory_design block (input_buffer / output_buffer + their
-//     AXI4-Stream ports, which connect to the MM2S/S2MM data side of
-//     the same two DMA controllers)
+//   - memory_design: input_buffer A / input_buffer B / output_buffer and their
+//     AXI4-Stream ports (MM2S / S2MM data side of the same DMA controllers)
+//   - DPU     : out[i] = A[i] + B[i]
 //
-// Pipeline, kicked off entirely by one RD_CONTROL.START write once
-// RD_SRC_ADDR/RD_LENGTH/WR_DST_ADDR/WR_LENGTH are set:
-//   1. rd_start_sw  -> read DMA cfg master begins MM2S transfer, and
-//                      memory_design arms to accept that many words on
-//                      its S_AXIS (into input_buffer).
-//   2. in_xfer_done -> copy engine starts: out[i] = in[i]
-//                      for i in [0, RD_LENGTH/8), copied into
-//                      output_buffer.
-//   3. compute_done -> memory_design arms to drain output_buffer on its
-//                      M_AXIS, and the write DMA cfg master begins the
-//                      S2MM transfer to WR_DST_ADDR.
+// There are no software-written DMA address / length / start registers: the
+// DRAM address and size of every transfer come from the descriptors that the
+// SET_* instructions fill in, and VLOAD / VLOAD_PAIR / VSTORE start the DMAs.
 //
-// The two DMA cfg masters and the input_buffer/output_buffer sides of
-// memory_design are each fully independent of one another: every
-// channel/buffer runs its own self-contained FSM and only ever reacts
-// to the single start/done pulse handed to it by the stage before it.
+// Data flow of a typical program:
+//   1. VLOAD_PAIR dA,dB -> AGU latches both descriptors, starts input DMA A and B
+//   2. in_xfer_done && in_b_xfer_done -> DPU computes A + B into output_buffer
+//   3. VSTORE d         -> after the DPU is done, the output buffer drains to the
+//                          write DMA, which stores it at the descriptor's address
 //
-// Register map (word addressed, byte offsets, 32-bit regs):
-//   0x00  RD_CONTROL      bit0 = START (self-clearing once accepted)
-//   0x04  RD_SRC_ADDR     DRAM source address for the read (MM2S) DMA
-//   0x08  RD_LENGTH       transfer length in bytes
-//   0x0C  RD_STATUS       bit0=DONE, bit1=BUSY, bit2=ERROR (read-only)
-//   0x10  WR_CONTROL      bit0 = START (self-clearing once accepted)
-//   0x14  WR_DST_ADDR     DRAM destination address for the write (S2MM) DMA
-//   0x18  WR_LENGTH       transfer length in bytes
-//   0x1C  WR_STATUS       bit0=DONE, bit1=BUSY, bit2=ERROR (read-only)
-//   0x20  COMPUTE_STATUS  bit0=DONE, bit1=BUSY (read-only)
-//   0x24  RD_DMA_SR / 0x28 WR_DMA_SR / 0x2C DEBUG_STATUS (read-only, debug)
-//   0x40..0x5C  RX_CAPTURE[0..7]  low 32 bits of the first 8 S_AXIS beats
-//                                 (regs 16..23, read-only, cleared on START)
+// Address map (16-bit byte address, 32-bit word accesses):
+//   0x0000-0x07FF  CSR block          (addr[15:11] == 0, word index = addr[10:2])
+//   0x0800-...     Instruction memory (addr[15:11] == 1, INSTRUCTION_COUNT words,
+//                                      instruction i at 0x800 + 4*i)
+//   0x1000-0xFFFF  reserved for future blocks (reads return 0, writes ignored)
+//
+// CSR block (byte offsets), debug registers, all read-only:
+//   0x24  RD_DMA_SR / 0x28 WR_DMA_SR / 0x30 RDB_DMA_SR  raw status of the DMA IPs
+//   0x2C  DEBUG_STATUS    handshake / FSM snapshot
+//   0x40..0x5C  RX_CAPTURE[0..7]  low 32 bits of the first 8 beats of input A
+//                                 (cleared when a load of channel A starts)
+//
+// Instruction processor CSRs (run the program stored in instruction memory):
+//   0x80  PROC_CTRL        bit0 = START, bit3 = CLR_ERR (both self-clearing, write 1)
+//   0x84  PROC_STATUS      bit0=IDLE, bit1=BUSY, bit2=DONE, bit3=ERROR (read-only)
+//   0x88  PROC_INST_COUNT  number of valid instructions (R/W, 0..INSTRUCTION_COUNT)
+//   0x8C  PROC_PC          current program counter (read-only)
+//   0x90  PROC_ERR_CODE    1=illegal opcode, 2=bad descriptor, 3=DMA error,
+//                          4=bad transfer size, 5=INST_COUNT too large (read-only)
+//
+// Three DMA channels, selected by the descriptor pool (SET_LBASE pool field):
+//   pool 00 -> input A  : read DMA  (m_axi_rd_*,  s_axis_rd_*)  -> input_buffer
+//   pool 01 -> input B  : read DMA  (m_axi_rdb_*, s_axis_rdb_*) -> input_buffer_b
+//   pool 10 -> output   : write DMA (m_axi_wr_*,  m_axis_wr_*)  <- output_buffer
+// VLOAD_PAIR starts input A and input B together.
 //////////////////////////////////////////////////////////////////////////////////
 
 module SIMD_wrapper #(
-    parameter C_S_AXI_ADDR_WIDTH = 7,   // enough for 32 word registers (128 bytes)
+    parameter C_S_AXI_ADDR_WIDTH = 16,  // 64 KB slave window, room for more blocks later
     parameter C_S_AXI_DATA_WIDTH = 32,
     parameter C_M_AXI_ADDR_WIDTH = 32,
     parameter C_M_AXI_DATA_WIDTH = 32,
+    parameter INSTRUCTION_COUNT  = 32,  // instruction slots (max 512, window is 2 KB)
     parameter MEM_ADDR_WIDTH     = 10,  // input_buffer/output_buffer depth = 2**MEM_ADDR_WIDTH words
     parameter MEM_DATA_WIDTH     = 64,
     parameter MEM_KEEP_WIDTH     = MEM_DATA_WIDTH/8
@@ -56,7 +63,7 @@ module SIMD_wrapper #(
     input  wire                              s_axi_aclk,
     input  wire                              s_axi_aresetn,
 
-    // ---------------- AXI4-Lite SLAVE: config register file -----------------
+    // ---------------- AXI4-Lite SLAVE: config register file from pc -----------------
     input  wire [C_S_AXI_ADDR_WIDTH-1:0]     s_axi_awaddr,
     input  wire [2:0]                        s_axi_awprot,
     input  wire                              s_axi_awvalid,
@@ -81,7 +88,7 @@ module SIMD_wrapper #(
     output wire                              s_axi_rvalid,
     input  wire                              s_axi_rready,
 
-    // ------------- AXI4-Lite MASTER: read (MM2S) DMA controller -------------
+    // ------------- AXI4-Lite MASTER: read (MM2S) DMA controller (input A)-------------
     output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_rd_awaddr,
     output wire                              m_axi_rd_awvalid,
     input  wire                              m_axi_rd_awready,
@@ -110,6 +117,36 @@ module SIMD_wrapper #(
     input  wire                              s_axis_rd_tvalid,
     output wire                              s_axis_rd_tready,
     input  wire                              s_axis_rd_tlast,
+
+    // ------------- AXI4-Lite MASTER: second read (MM2S) DMA controller (input B) -------------
+    output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_rdb_awaddr,
+    output wire                              m_axi_rdb_awvalid,
+    input  wire                              m_axi_rdb_awready,
+
+    output wire [C_M_AXI_DATA_WIDTH-1:0]     m_axi_rdb_wdata,
+    output wire [(C_M_AXI_DATA_WIDTH/8)-1:0] m_axi_rdb_wstrb,
+    output wire                              m_axi_rdb_wvalid,
+    input  wire                              m_axi_rdb_wready,
+
+    input  wire [1:0]                        m_axi_rdb_bresp,
+    input  wire                              m_axi_rdb_bvalid,
+    output wire                              m_axi_rdb_bready,
+
+    output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_rdb_araddr,
+    output wire                              m_axi_rdb_arvalid,
+    input  wire                              m_axi_rdb_arready,
+
+    input  wire [C_M_AXI_DATA_WIDTH-1:0]     m_axi_rdb_rdata,
+    input  wire [1:0]                        m_axi_rdb_rresp,
+    input  wire                              m_axi_rdb_rvalid,
+    output wire                              m_axi_rdb_rready,
+
+    // ---- AXI4-Stream SLAVE: data side of the second read (MM2S) DMA -> input_buffer_b
+    input  wire [MEM_DATA_WIDTH-1:0]         s_axis_rdb_tdata,
+    input  wire [MEM_KEEP_WIDTH-1:0]         s_axis_rdb_tkeep,
+    input  wire                              s_axis_rdb_tvalid,
+    output wire                              s_axis_rdb_tready,
+    input  wire                              s_axis_rdb_tlast,
 
     // ------------- AXI4-Lite MASTER: write (S2MM) DMA controller ------------
     output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_wr_awaddr,
@@ -142,26 +179,43 @@ module SIMD_wrapper #(
     output wire                              m_axis_wr_tlast
 );
 
-    localparam REG_RD_CONTROL     = 4'd0;
-    localparam REG_RD_SRC_ADDR    = 4'd1;
-    localparam REG_RD_LENGTH      = 4'd2;
-    localparam REG_RD_STATUS      = 4'd3;
-    localparam REG_WR_CONTROL     = 4'd4;
-    localparam REG_WR_DST_ADDR    = 4'd5;
-    localparam REG_WR_LENGTH      = 4'd6;
-    localparam REG_WR_STATUS      = 4'd7;
-    localparam REG_COMPUTE_STATUS = 4'd8;
-    localparam REG_RD_DMA_SR      = 4'd9;   // 0x24 raw SR readback from the read DMA IP (debug)
-    localparam REG_WR_DMA_SR      = 4'd10;  // 0x28 raw SR readback from the write DMA IP (debug)
-    localparam REG_DEBUG_STATUS   = 4'd11;  // 0x2C internal handshake/FSM snapshot (debug)
+    // ------------------------------------------------------------------
+    // Address map: the top address bits pick a block, the low bits pick a
+    // 32-bit word inside it. Everything above BLOCK_SEL_LSB is reserved.
+    // ------------------------------------------------------------------
+    localparam BLOCK_SEL_LSB  = 11;  // 2 KB blocks
+    localparam BLOCK_CSR      = 1'd0;
+    localparam BLOCK_INSTR    = 1'd1;
+    localparam WORD_IDX_W     = BLOCK_SEL_LSB - 2;       // 9: word index within a block
+    localparam INSTR_IDX_W    = $clog2(INSTRUCTION_COUNT);
 
-    localparam REG_RX_BASE = 16;  // 0x40: regs 16..23 capture first 8 S_AXIS beats
-    localparam RX_CAP_N    = 8;
+    // CSR word indices (byte offset = index * 4)
+    localparam [WORD_IDX_W-1:0] CSR_RD_DMA_SR      = 'd9;   // 0x24 raw SR readback from the read DMA IP (debug)
+    localparam [WORD_IDX_W-1:0] CSR_WR_DMA_SR      = 'd10;  // 0x28 raw SR readback from the write DMA IP (debug)
+    localparam [WORD_IDX_W-1:0] CSR_DEBUG_STATUS   = 'd11;  // 0x2C internal handshake/FSM snapshot (debug)
+    localparam [WORD_IDX_W-1:0] CSR_RDB_DMA_SR     = 'd12;  // 0x30 raw SR readback from the second read DMA IP (input B, debug)
+    localparam [WORD_IDX_W-1:0] CSR_RX_CAPTURE     = 'd16;  // 0x40..0x5C first 8 S_AXIS beats
+    localparam [WORD_IDX_W-1:0] CSR_PROC_CTRL       = 'd32; // 0x80
+    localparam [WORD_IDX_W-1:0] CSR_PROC_STATUS     = 'd33; // 0x84
+    localparam [WORD_IDX_W-1:0] CSR_PROC_INST_COUNT = 'd34; // 0x88
+    localparam [WORD_IDX_W-1:0] CSR_PROC_PC         = 'd35; // 0x8C
+    localparam [WORD_IDX_W-1:0] CSR_PROC_ERR_CODE   = 'd36; // 0x90
+    localparam RX_CAP_N = 8;
+    localparam CNT_W    = WORD_IDX_W + 1;   // inst_count / pc width (0..512)
+    localparam DESC_ID_W = 4;               // 16 descriptors
 
-    localparam REG_COUNT = 32;  // total number of registers in the file
-    reg [C_S_AXI_DATA_WIDTH-1:0] regs [0:REG_COUNT-1];
-
+    // read-only capture of the low 32 bits of the first RX_CAP_N S_AXIS beats
+    reg [C_S_AXI_DATA_WIDTH-1:0] rx_capture_reg [0:RX_CAP_N-1];
     reg [3:0] cap_cnt;          // beats captured so far (0..RX_CAP_N)
+
+    // instruction memory: no reset, written over AXI-Lite, one word per slot
+    reg [C_S_AXI_DATA_WIDTH-1:0] instr_mem [0:INSTRUCTION_COUNT-1];
+
+    // instruction processor
+    reg  [CNT_W-1:0]             inst_count_reg;    // program length
+    wire                         proc_busy, proc_done, proc_error;
+    wire [2:0]                   proc_err_code;
+    wire [CNT_W-1:0]             proc_pc;
 
     // ------------------------------------------------------------------
     // AXI4-Lite slave write channel
@@ -169,55 +223,188 @@ module SIMD_wrapper #(
     reg axi_awready, axi_wready, axi_bvalid;
     reg [1:0] axi_bresp;
 
-    wire [4:0] waddr_idx = s_axi_awaddr[6:2];
-    wire       wr_en     = axi_wready && s_axi_wvalid && axi_awready && s_axi_awvalid;
+    wire                    wr_en       = axi_wready && s_axi_wvalid && axi_awready && s_axi_awvalid;
+    wire [WORD_IDX_W-1:0]   waddr_idx   = s_axi_awaddr[BLOCK_SEL_LSB-1:2];
+    wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] waddr_block = s_axi_awaddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
+
+    wire csr_wr_en   = wr_en && (waddr_block == BLOCK_CSR);
+    wire instr_wr_en = wr_en && (waddr_block == BLOCK_INSTR)
+                             && (waddr_idx < INSTRUCTION_COUNT)
+                             && (&s_axi_wstrb)       // whole-word writes only
+                             && !proc_busy;          // program is frozen while it runs
 
     assign s_axi_awready = axi_awready;
     assign s_axi_wready  = axi_wready;
     assign s_axi_bresp   = axi_bresp;
     assign s_axi_bvalid  = axi_bvalid;
 
-    // pulses raised when software writes a 1 to a CONTROL.START bit
-    reg rd_start_sw, wr_start_sw;
+    // start pulses from the AGU, one per DMA channel
+    wire cha_start, chb_start, st_start;
 
-    // "done" pulses from the DMA config masters, used to update STATUS/clear BUSY
+    // status of the DMA config masters (done pulses, errors, debug)
     wire rd_busy, rd_done, rd_error;
     wire wr_busy, wr_done, wr_error;
-    wire [C_M_AXI_DATA_WIDTH-1:0] rd_status_reg, wr_status_reg;
-    wire [2:0] rd_dbg_state, wr_dbg_state;
+    wire rdb_busy, rdb_done, rdb_error;                   // second read DMA (input B)
+    wire [C_M_AXI_DATA_WIDTH-1:0] rd_dma_sr, wr_dma_sr, rdb_dma_sr;   // raw status registers of the DMA IPs
+    wire [2:0] rd_dbg_state, wr_dbg_state, rdb_dbg_state;
 
     // memory_design <-> compute engine handshake
-    wire                        in_xfer_done;
+    wire                        in_xfer_done;      // input buffer A filled
+    wire                        in_b_xfer_done;    // input buffer B filled
     wire                        out_xfer_done;
     wire                        compute_busy, compute_done;
+    reg                         a_done_q, b_done_q;   // input A / B filled since the last compute start
 
-    // byte length -> word length (MEM_DATA_WIDTH/8 bytes per word)
-    wire [MEM_ADDR_WIDTH-1:0] rd_word_len = regs[REG_RD_LENGTH][MEM_ADDR_WIDTH+2:3];
-    wire [MEM_ADDR_WIDTH-1:0] wr_word_len = regs[REG_WR_LENGTH][MEM_ADDR_WIDTH+2:3];
+    // processor control pulses from the PROC_CTRL write
+    wire proc_start   = csr_wr_en && waddr_idx == CSR_PROC_CTRL && s_axi_wstrb[0] && s_axi_wdata[0];
+    wire proc_clr_err = csr_wr_en && waddr_idx == CSR_PROC_CTRL && s_axi_wstrb[0] && s_axi_wdata[3];
 
-    // stage the pipeline automatically: fill -> compute -> drain+write
-    wire in_xfer_start  = rd_start_sw;
-    wire compute_start  = in_xfer_done;
-    wire out_xfer_start = compute_done;
-    // kick the write DMA at the same time the output buffer starts draining
-    wire wr_start_auto  = compute_done;
+    // decoder <-> AGU
+    wire                   cfg_we;
+    wire [DESC_ID_W-1:0]   cfg_desc;
+    wire [2:0]             cfg_field;
+    wire [1:0]             cfg_pool;
+    wire [15:0]            cfg_value;
+    wire                   issue_req, issue_ack, issue_fail;
+    wire [1:0]             issue_kind;
+    wire [DESC_ID_W-1:0]   issue_desc_a, issue_desc_b, wait_desc;
+    wire [2:0]             issue_fail_code;
+    // per-channel DMA parameters latched by the AGU at issue (A, B = inputs, S = output)
+    wire [C_M_AXI_ADDR_WIDTH-1:0] cha_ddr_base, chb_ddr_base, st_ddr_base;
+    wire [MEM_ADDR_WIDTH-1:0]     cha_words,    chb_words,    st_words;
+    wire                   any_pending, any_busy;
+    wire                   wait_ready, wait_pending, wait_busy;
+    wire                   st_go;
 
-    integer i, j;
+    // instruction fetch: combinational read of the instruction memory
+    wire [INSTR_IDX_W-1:0]        instr_addr;
+    wire [C_S_AXI_DATA_WIDTH-1:0] instr_data = instr_mem[instr_addr];
+
+    // DMA programming values come straight from the AGU's latched descriptors.
+    // bytes = words * (MEM_DATA_WIDTH/8)
+    wire [C_M_AXI_DATA_WIDTH-1:0] cha_dma_len = {{(C_M_AXI_DATA_WIDTH-MEM_ADDR_WIDTH-3){1'b0}}, cha_words, 3'b000};
+    wire [C_M_AXI_DATA_WIDTH-1:0] chb_dma_len = {{(C_M_AXI_DATA_WIDTH-MEM_ADDR_WIDTH-3){1'b0}}, chb_words, 3'b000};
+    wire [C_M_AXI_DATA_WIDTH-1:0] st_dma_len  = {{(C_M_AXI_DATA_WIDTH-MEM_ADDR_WIDTH-3){1'b0}}, st_words,  3'b000};
+
+    // fill -> compute -> drain + write, all started by the instructions:
+    //   VLOAD / VLOAD_PAIR -> cha_start / chb_start (input buffer + read DMA)
+    //   both inputs filled -> DPU start
+    //   VSTORE             -> st_start (output buffer drains and write DMA starts)
+    // All starts are the registered pulses, so the AGU's latched word counts
+    // are already valid when the buffers and cfg masters sample them.
+    wire in_xfer_start   = cha_start;
+    wire in_b_xfer_start = chb_start;
+    wire compute_start   = a_done_q && b_done_q;
+    wire out_xfer_start  = st_start;
+
+    // ------------------------------------------------------------------
+    // Instruction decoder: fetches and decodes the program, writes the
+    // descriptors and issues VLOAD/VSTORE to the AGU.
+    // ------------------------------------------------------------------
+    decoder #(
+        .INSTR_COUNT (INSTRUCTION_COUNT),
+        .CNT_W       (CNT_W),
+        .DESC_ID_W   (DESC_ID_W)
+    ) u_decoder (
+        .clk          (s_axi_aclk),
+        .rst_n        (s_axi_aresetn),
+
+        .start        (proc_start),
+        .clr_err      (proc_clr_err),
+        .inst_count   (inst_count_reg),
+        .busy         (proc_busy),
+        .done         (proc_done),
+        .error        (proc_error),
+        .err_code     (proc_err_code),
+        .pc_out       (proc_pc),
+
+        .instr_addr   (instr_addr),
+        .instr_data   (instr_data),
+
+        .cfg_we       (cfg_we),
+        .cfg_desc     (cfg_desc),
+        .cfg_field    (cfg_field),
+        .cfg_pool     (cfg_pool),
+        .cfg_value    (cfg_value),
+
+        .issue_req       (issue_req),
+        .issue_kind      (issue_kind),
+        .issue_desc_a    (issue_desc_a),
+        .issue_desc_b    (issue_desc_b),
+        .issue_ack       (issue_ack),
+        .issue_fail      (issue_fail),
+        .issue_fail_code (issue_fail_code),
+        .wait_desc       (wait_desc),
+
+        .any_pending  (any_pending),
+        .any_busy     (any_busy),
+        .wait_ready   (wait_ready),
+        .wait_pending (wait_pending),
+        .wait_busy    (wait_busy),
+        .dma_error    (rd_error || rdb_error || wr_error)
+    );
+
+    // The descriptor table and the DMA issue engine live in the AGU.
+    AGU #(
+        .ADDR_WIDTH     (C_M_AXI_ADDR_WIDTH),
+        .DESC_ID_W      (DESC_ID_W),
+        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH)
+    ) u_agu (
+        .clk           (s_axi_aclk),
+        .rst_n         (s_axi_aresetn),
+
+        .cfg_we        (cfg_we),
+        .cfg_desc      (cfg_desc),
+        .cfg_field     (cfg_field),
+        .cfg_pool      (cfg_pool),
+        .cfg_value     (cfg_value),
+
+        .flags_clr       (proc_start && !proc_busy),
+        .issue_req       (issue_req),
+        .issue_kind      (issue_kind),
+        .issue_desc_a    (issue_desc_a),
+        .issue_desc_b    (issue_desc_b),
+        .issue_ack       (issue_ack),
+        .issue_fail      (issue_fail),
+        .issue_fail_code (issue_fail_code),
+        .wait_desc       (wait_desc),
+
+        .cha_ddr_base  (cha_ddr_base),
+        .cha_words     (cha_words),
+        .chb_ddr_base  (chb_ddr_base),
+        .chb_words     (chb_words),
+        .st_ddr_base   (st_ddr_base),
+        .st_words      (st_words),
+
+        .cha_start     (cha_start),
+        .chb_start     (chb_start),
+        .st_go         (st_go),
+        .st_start      (st_start),
+
+        .in_a_done     (in_xfer_done),
+        .in_b_done     (in_b_xfer_done),
+        .wr_done       (wr_done),
+        .compute_done  (compute_done),
+
+        .any_pending   (any_pending),
+        .any_busy      (any_busy),
+        .wait_ready    (wait_ready),
+        .wait_pending  (wait_pending),
+        .wait_busy     (wait_busy)
+    );
+
+    integer j;
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
-            cap_cnt     <= 4'd0;
-            axi_awready <= 1'b0;
-            axi_wready  <= 1'b0;
-            axi_bvalid  <= 1'b0;
-            axi_bresp   <= 2'b00;
-            rd_start_sw <= 1'b0;
-            wr_start_sw <= 1'b0;
-            for (i = 0; i < REG_COUNT; i = i + 1)
-                regs[i] <= '0;
+            cap_cnt         <= 4'd0;
+            axi_awready     <= 1'b0;
+            axi_wready      <= 1'b0;
+            axi_bvalid      <= 1'b0;
+            axi_bresp       <= 2'b00;
+            inst_count_reg  <= '0;
+            for (j = 0; j < RX_CAP_N; j = j + 1)
+                rx_capture_reg[j] <= '0;
         end else begin
-            rd_start_sw <= 1'b0;
-            wr_start_sw <= wr_start_auto;
-
             // single-beat write handshake
             if (!axi_awready && s_axi_awvalid && s_axi_wvalid) begin
                 axi_awready <= 1'b1;
@@ -227,62 +414,21 @@ module SIMD_wrapper #(
                 axi_wready  <= 1'b0;
             end
 
-            if (wr_en) begin
+            if (csr_wr_en) begin
                 case (waddr_idx)
-                    REG_RD_SRC_ADDR: regs[REG_RD_SRC_ADDR] <= s_axi_wdata;
-                    REG_RD_LENGTH:   regs[REG_RD_LENGTH]   <= s_axi_wdata;
-                    REG_WR_DST_ADDR: regs[REG_WR_DST_ADDR] <= s_axi_wdata;
-                    REG_WR_LENGTH:   regs[REG_WR_LENGTH]   <= s_axi_wdata;
-                    default: ; // CONTROL/STATUS regs are handled below (single driver each)
+                    CSR_PROC_INST_COUNT: inst_count_reg <= s_axi_wdata[CNT_W-1:0];
+                    default: ; // PROC_CTRL is decoded into proc_start / proc_clr_err above
                 endcase
             end
 
-            // software requests a START by writing a 1 to bit0 of RD_CONTROL;
-            // this alone drives the whole fill->compute->drain+write pipeline
-            if (wr_en && waddr_idx == REG_RD_CONTROL && s_axi_wstrb[0] && s_axi_wdata[0])
-                rd_start_sw <= 1'b1;
-
-            // RD_CONTROL: START bit is set by software, self-cleared once the config master takes it
-            if (rd_busy)
-                regs[REG_RD_CONTROL][0] <= 1'b0;
-            else if (wr_en && waddr_idx == REG_RD_CONTROL && s_axi_wstrb[0])
-                regs[REG_RD_CONTROL][0] <= s_axi_wdata[0];
-
-            // WR_CONTROL: kept writable for status-bit symmetry, but START is driven
-            // automatically by wr_start_auto once the compute stage finishes
-            if (wr_busy)
-                regs[REG_WR_CONTROL][0] <= 1'b0;
-            else if (wr_start_auto)
-                regs[REG_WR_CONTROL][0] <= 1'b1;
-            else if (wr_en && waddr_idx == REG_WR_CONTROL && s_axi_wstrb[0])
-                regs[REG_WR_CONTROL][0] <= s_axi_wdata[0];
-
-            // RD_STATUS: live BUSY/ERROR, sticky DONE (cleared when a new START is issued)
-            if (wr_en && waddr_idx == REG_RD_CONTROL && s_axi_wstrb[0] && s_axi_wdata[0])
-                regs[REG_RD_STATUS] <= {{(C_S_AXI_DATA_WIDTH-3){1'b0}}, rd_error, rd_busy, 1'b0};
-            else
-                regs[REG_RD_STATUS] <= {{(C_S_AXI_DATA_WIDTH-3){1'b0}}, rd_error, rd_busy, rd_done || regs[REG_RD_STATUS][0]};
-
-            // WR_STATUS: same pattern, keyed off the auto-start pulse instead of a sw write
-            if (wr_start_auto)
-                regs[REG_WR_STATUS] <= {{(C_S_AXI_DATA_WIDTH-3){1'b0}}, wr_error, wr_busy, 1'b0};
-            else
-                regs[REG_WR_STATUS] <= {{(C_S_AXI_DATA_WIDTH-3){1'b0}}, wr_error, wr_busy, wr_done || regs[REG_WR_STATUS][0]};
-
-            // COMPUTE_STATUS: sticky DONE, cleared when a new pipeline run starts
-            if (rd_start_sw)
-                regs[REG_COMPUTE_STATUS] <= {{(C_S_AXI_DATA_WIDTH-2){1'b0}}, compute_busy, 1'b0};
-            else
-                regs[REG_COMPUTE_STATUS] <= {{(C_S_AXI_DATA_WIDTH-2){1'b0}}, compute_busy, compute_done || regs[REG_COMPUTE_STATUS][0]};
-
-            // RX capture: low 32 bits of the first 8 accepted S_AXIS beats
-            // go to regs[16..23]; cleared on every new START
-            if (rd_start_sw) begin
+            // RX capture: low 32 bits of the first RX_CAP_N accepted beats of input A
+            // go to rx_capture_reg[]; cleared whenever a channel-A load starts
+            if (cha_start) begin
                 cap_cnt <= 4'd0;
                 for (j = 0; j < RX_CAP_N; j = j + 1)
-                    regs[REG_RX_BASE + j] <= '0;
+                    rx_capture_reg[j] <= '0;
             end else if (s_axis_rd_tvalid && s_axis_rd_tready && cap_cnt < RX_CAP_N) begin
-                regs[REG_RX_BASE + cap_cnt[2:0]] <= s_axis_rd_tdata[31:0];
+                rx_capture_reg[cap_cnt[2:0]] <= s_axis_rd_tdata[31:0];
                 cap_cnt <= cap_cnt + 4'd1;
             end
 
@@ -294,6 +440,13 @@ module SIMD_wrapper #(
                 axi_bvalid <= 1'b0;
             end
         end
+    end
+
+    // Instruction memory write port (no reset: software loads it before START;
+    // writes are ignored while the processor is BUSY, see instr_wr_en).
+    always @(posedge s_axi_aclk) begin
+        if (instr_wr_en)
+            instr_mem[waddr_idx[INSTR_IDX_W-1:0]] <= s_axi_wdata;
     end
 
     // ------------------------------------------------------------------
@@ -328,14 +481,31 @@ module SIMD_wrapper #(
     assign s_axi_rdata   = axi_rdata;
     assign s_axi_rresp   = 2'b00;
 
+    wire [WORD_IDX_W-1:0] raddr_idx = s_axi_araddr[BLOCK_SEL_LSB-1:2];
+    wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] raddr_block = s_axi_araddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
+    wire [WORD_IDX_W-1:0] rx_capture_idx = raddr_idx - CSR_RX_CAPTURE;
+
     reg [C_S_AXI_DATA_WIDTH-1:0] rdata_mux;
     always @(*) begin
-        case (s_axi_araddr[6:2])
-            REG_RD_DMA_SR:    rdata_mux = rd_status_reg;
-            REG_WR_DMA_SR:    rdata_mux = wr_status_reg;
-            REG_DEBUG_STATUS: rdata_mux = debug_status;
-            default:          rdata_mux = regs[s_axi_araddr[6:2]];
-        endcase
+        rdata_mux = '0;   // reserved words and unmapped blocks read as 0
+        if (raddr_block == BLOCK_CSR) begin
+            case (raddr_idx)
+                CSR_RD_DMA_SR:      rdata_mux = rd_dma_sr;
+                CSR_WR_DMA_SR:      rdata_mux = wr_dma_sr;
+                CSR_RDB_DMA_SR:     rdata_mux = rdb_dma_sr;
+                CSR_DEBUG_STATUS:   rdata_mux = debug_status;
+                CSR_PROC_STATUS:    rdata_mux = {{(C_S_AXI_DATA_WIDTH-4){1'b0}}, proc_error, proc_done, proc_busy, !proc_busy};
+                CSR_PROC_INST_COUNT: rdata_mux = inst_count_reg;
+                CSR_PROC_PC:        rdata_mux = proc_pc;
+                CSR_PROC_ERR_CODE:  rdata_mux = proc_err_code;
+                default: begin
+                    if (raddr_idx >= CSR_RX_CAPTURE && rx_capture_idx < RX_CAP_N)
+                        rdata_mux = rx_capture_reg[rx_capture_idx[2:0]];
+                end
+            endcase
+        end else if (raddr_block == BLOCK_INSTR && raddr_idx < INSTRUCTION_COUNT) begin
+            rdata_mux = instr_mem[raddr_idx[INSTR_IDX_W-1:0]];
+        end
     end
 
     always @(posedge s_axi_aclk) begin
@@ -362,9 +532,11 @@ module SIMD_wrapper #(
     // ------------------------------------------------------------------
     wire [MEM_ADDR_WIDTH-1:0] core_in_addr;
     wire [MEM_DATA_WIDTH-1:0] core_in_data;
-    reg                       core_out_we;
-    reg  [MEM_ADDR_WIDTH-1:0] core_out_addr;
-    reg  [MEM_DATA_WIDTH-1:0] core_out_data;
+    wire [MEM_ADDR_WIDTH-1:0] core_in_b_addr;
+    wire [MEM_DATA_WIDTH-1:0] core_in_b_data;
+    wire                      core_out_we;
+    wire [MEM_ADDR_WIDTH-1:0] core_out_addr;
+    wire [MEM_DATA_WIDTH-1:0] core_out_data;
 
     memory_design #(
         .ADDR_WIDTH (MEM_ADDR_WIDTH),
@@ -379,22 +551,35 @@ module SIMD_wrapper #(
         .s_axis_tready  (s_axis_rd_tready),
         .s_axis_tlast   (s_axis_rd_tlast),
 
+        .s_axis_b_tdata  (s_axis_rdb_tdata),
+        .s_axis_b_tkeep  (s_axis_rdb_tkeep),
+        .s_axis_b_tvalid (s_axis_rdb_tvalid),
+        .s_axis_b_tready (s_axis_rdb_tready),
+        .s_axis_b_tlast  (s_axis_rdb_tlast),
+
         .m_axis_tdata   (m_axis_wr_tdata),
         .m_axis_tkeep   (m_axis_wr_tkeep),
         .m_axis_tvalid  (m_axis_wr_tvalid),
         .m_axis_tready  (m_axis_wr_tready),
         .m_axis_tlast   (m_axis_wr_tlast),
 
-        .in_xfer_len    (rd_word_len),
+        .in_xfer_len    (cha_words),
         .in_xfer_start  (in_xfer_start),
         .in_xfer_done   (in_xfer_done),
 
-        .out_xfer_len   (wr_word_len),
+        .in_b_xfer_len   (chb_words),
+        .in_b_xfer_start (in_b_xfer_start),
+        .in_b_xfer_done  (in_b_xfer_done),
+
+        .out_xfer_len   (st_words),
         .out_xfer_start (out_xfer_start),
         .out_xfer_done  (out_xfer_done),
 
         .core_in_addr   (core_in_addr),
         .core_in_data   (core_in_data),
+
+        .core_in_b_addr (core_in_b_addr),
+        .core_in_b_data (core_in_b_data),
 
         .core_out_we    (core_out_we),
         .core_out_addr  (core_out_addr),
@@ -402,74 +587,50 @@ module SIMD_wrapper #(
     );
 
     // ------------------------------------------------------------------
-    // Copy engine: out[i] = in[i], for i in [0, rd_word_len)
-    // Reads input_buffer via core_in_*, writes output_buffer via core_out_*.
+    // DPU: compute engine, reads input_buffer / input_buffer_b via
+    // core_in_*, writes output_buffer via core_out_*.
+    //   out = A + B, starts when both A and B are filled.
+    // The word count comes from input A's transfer length.
     // ------------------------------------------------------------------
-    reg                       c_busy;
-    reg  [MEM_ADDR_WIDTH-1:0] c_len;
-    reg  [MEM_ADDR_WIDTH-1:0] c_rd_addr;    // next address to issue
-    reg  [MEM_ADDR_WIDTH-1:0] c_wr_addr;    // address whose data is valid this cycle
-    reg                       c_rd_issued;  // core_in_data is valid for c_wr_addr this cycle
-
-    assign core_in_addr = c_rd_addr;
-    assign compute_busy = c_busy;
-
-    reg compute_done_r;
-    assign compute_done = compute_done_r;
-
     always @(posedge s_axi_aclk) begin
-        if (!s_axi_aresetn) begin
-            c_busy         <= 1'b0;
-            c_len          <= '0;
-            c_rd_addr      <= '0;
-            c_wr_addr      <= '0;
-            c_rd_issued    <= 1'b0;
-            core_out_we    <= 1'b0;
-            core_out_addr  <= '0;
-            core_out_data  <= '0;
-            compute_done_r <= 1'b0;
+        if (!s_axi_aresetn || proc_start) begin
+            a_done_q <= 1'b0;
+            b_done_q <= 1'b0;
         end else begin
-            compute_done_r <= 1'b0;
-            core_out_we    <= 1'b0;
-
-            if (!c_busy) begin
-                if (compute_start) begin
-                    if (rd_word_len == '0) begin
-                        compute_done_r <= 1'b1; // nothing to compute
-                    end else begin
-                        c_busy      <= 1'b1;
-                        c_len       <= rd_word_len;
-                        c_rd_addr   <= '0;
-                        c_rd_issued <= 1'b0;
-                    end
-                end
-            end else begin
-                // issue the next read address while any remain
-                if (c_rd_addr != c_len) begin
-                    c_wr_addr   <= c_rd_addr;
-                    c_rd_issued <= 1'b1;
-                    c_rd_addr   <= c_rd_addr + 1'b1;
-                end else begin
-                    c_rd_issued <= 1'b0;
-                end
-
-                // one cycle later core_in_data is valid for c_wr_addr: compute & write
-                if (c_rd_issued) begin
-                    core_out_we   <= 1'b1;
-                    core_out_addr <= c_wr_addr;
-                    core_out_data <= core_in_data;
-                    if (c_wr_addr == c_len - 1'b1) begin
-                        c_busy         <= 1'b0;
-                        compute_done_r <= 1'b1;
-                    end
-                end
+            if (in_xfer_done)   a_done_q <= 1'b1;
+            if (in_b_xfer_done) b_done_q <= 1'b1;
+            if (compute_start) begin
+                a_done_q <= 1'b0;
+                b_done_q <= 1'b0;
             end
         end
     end
 
+    DPU #(
+        .DATA_WIDTH (MEM_DATA_WIDTH),
+        .ADDR_WIDTH (MEM_ADDR_WIDTH)
+    ) u_dpu (
+        .clk            (s_axi_aclk),
+        .rst_n          (s_axi_aresetn),
+
+        .start          (compute_start),
+        .len            (cha_words),
+        .busy           (compute_busy),
+        .done           (compute_done),
+
+        .core_in_a_addr (core_in_addr),
+        .core_in_a_data (core_in_data),
+        .core_in_b_addr (core_in_b_addr),
+        .core_in_b_data (core_in_b_data),
+
+        .core_out_we    (core_out_we),
+        .core_out_addr  (core_out_addr),
+        .core_out_data  (core_out_data)
+    );
+
     // ------------------------------------------------------------------
-    // DMA config masters: drive the values from the register file out
-    // over AXI4-Lite to the read/write DMA controllers' own registers.
+    // DMA config masters: program the DMA controllers' own registers over
+    // AXI4-Lite with the address / length the AGU latched for each channel.
     // ------------------------------------------------------------------
     axil_dma_cfg_master #(
         .C_M_AXI_ADDR_WIDTH (C_M_AXI_ADDR_WIDTH),
@@ -478,16 +639,16 @@ module SIMD_wrapper #(
         .SR_OFFSET          (32'h04),
         .ADDR_REG_OFFSET    (32'h18),
         .LEN_REG_OFFSET     (32'h28)
-    ) u_rd_dma_cfg (
+    ) u_rda_dma_cfg (
         .clk            (s_axi_aclk),
         .rst_n          (s_axi_aresetn),
-        .start          (rd_start_sw),
-        .dram_addr      (regs[REG_RD_SRC_ADDR]),
-        .length         (regs[REG_RD_LENGTH]),
+        .start          (cha_start),
+        .dram_addr      (cha_ddr_base),
+        .length         (cha_dma_len),
         .busy           (rd_busy),
         .done           (rd_done),
         .error          (rd_error),
-        .status_reg     (rd_status_reg),
+        .status_reg     (rd_dma_sr),
         .dbg_state      (rd_dbg_state),
         .m_axi_awaddr   (m_axi_rd_awaddr),
         .m_axi_awvalid  (m_axi_rd_awvalid),
@@ -508,6 +669,45 @@ module SIMD_wrapper #(
         .m_axi_rready   (m_axi_rd_rready)
     );
 
+    // second read DMA (input B): a separate AXI DMA IP, so its MM2S registers
+    // sit at the same offsets as the first read DMA
+    axil_dma_cfg_master #(
+        .C_M_AXI_ADDR_WIDTH (C_M_AXI_ADDR_WIDTH),
+        .C_M_AXI_DATA_WIDTH (C_M_AXI_DATA_WIDTH),
+        .CR_OFFSET          (32'h00),
+        .SR_OFFSET          (32'h04),
+        .ADDR_REG_OFFSET    (32'h18),
+        .LEN_REG_OFFSET     (32'h28)
+    ) u_rdb_dma_cfg (
+        .clk            (s_axi_aclk),
+        .rst_n          (s_axi_aresetn),
+        .start          (chb_start),
+        .dram_addr      (chb_ddr_base),
+        .length         (chb_dma_len),
+        .busy           (rdb_busy),
+        .done           (rdb_done),
+        .error          (rdb_error),
+        .status_reg     (rdb_dma_sr),
+        .dbg_state      (rdb_dbg_state),
+        .m_axi_awaddr   (m_axi_rdb_awaddr),
+        .m_axi_awvalid  (m_axi_rdb_awvalid),
+        .m_axi_awready  (m_axi_rdb_awready),
+        .m_axi_wdata    (m_axi_rdb_wdata),
+        .m_axi_wstrb    (m_axi_rdb_wstrb),
+        .m_axi_wvalid   (m_axi_rdb_wvalid),
+        .m_axi_wready   (m_axi_rdb_wready),
+        .m_axi_bresp    (m_axi_rdb_bresp),
+        .m_axi_bvalid   (m_axi_rdb_bvalid),
+        .m_axi_bready   (m_axi_rdb_bready),
+        .m_axi_araddr   (m_axi_rdb_araddr),
+        .m_axi_arvalid  (m_axi_rdb_arvalid),
+        .m_axi_arready  (m_axi_rdb_arready),
+        .m_axi_rdata    (m_axi_rdb_rdata),
+        .m_axi_rresp    (m_axi_rdb_rresp),
+        .m_axi_rvalid   (m_axi_rdb_rvalid),
+        .m_axi_rready   (m_axi_rdb_rready)
+    );
+
     axil_dma_cfg_master #(
         .C_M_AXI_ADDR_WIDTH (C_M_AXI_ADDR_WIDTH),
         .C_M_AXI_DATA_WIDTH (C_M_AXI_DATA_WIDTH),
@@ -518,13 +718,13 @@ module SIMD_wrapper #(
     ) u_wr_dma_cfg (
         .clk            (s_axi_aclk),
         .rst_n          (s_axi_aresetn),
-        .start          (wr_start_sw),
-        .dram_addr      (regs[REG_WR_DST_ADDR]),
-        .length         (regs[REG_WR_LENGTH]),
+        .start          (st_start),
+        .dram_addr      (st_ddr_base),
+        .length         (st_dma_len),
         .busy           (wr_busy),
         .done           (wr_done),
         .error          (wr_error),
-        .status_reg     (wr_status_reg),
+        .status_reg     (wr_dma_sr),
         .dbg_state      (wr_dbg_state),
         .m_axi_awaddr   (m_axi_wr_awaddr),
         .m_axi_awvalid  (m_axi_wr_awvalid),

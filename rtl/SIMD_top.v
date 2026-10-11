@@ -4,36 +4,45 @@
 //
 // Plain-Verilog top-level wrapper around SIMD_wrapper, meant to be packaged
 // as a Vivado IP (Tools -> Create and Package New IP) and dropped into a
-// Block Design / IP Integrator canvas. It exposes three AXI4-Lite bus
-// interfaces and two AXI4-Stream bus interfaces, auto-detectable by the IP
+// Block Design / IP Integrator canvas. It exposes four AXI4-Lite bus
+// interfaces and three AXI4-Stream bus interfaces, auto-detectable by the IP
 // packager from the port name prefixes/suffixes:
 //
-//   S_AXI      (slave)  -> connect to an AXI Interconnect / Zynq PS M_AXI_GP,
-//                          software programs the DMA registers through here
-//   M_AXI_RD   (master) -> connect to the read (MM2S) DMA controller's
-//                          AXI4-Lite config/status slave port
-//   M_AXI_WR   (master) -> connect to the write (S2MM) DMA controller's
-//                          AXI4-Lite config/status slave port
-//   S_AXIS_RD  (slave)  -> connect to the read (MM2S) DMA's AXI4-Stream
-//                          master (data) port; fills memory_design's
-//                          input_buffer
-//   M_AXIS_WR  (master) -> connect to the write (S2MM) DMA's AXI4-Stream
-//                          slave (data) port; drained from memory_design's
-//                          output_buffer
+//   S_AXI      (slave)  -> connect to an AXI Interconnect / Zynq PS M_AXI_GP.
+//                          Software writes the program into instruction memory
+//                          (0x0800...) and starts it via the PROC_* registers
+//                          (0x80...). 16-bit address: give the S_AXI address
+//                          block a 64K range (at least 4K) in the packager.
+//   M_AXI_RD   (master) -> AXI4-Lite config/status slave port of read DMA A
+//                          (AXI DMA IP #1, MM2S channel)
+//   M_AXI_RDB  (master) -> AXI4-Lite config/status slave port of read DMA B
+//                          (AXI DMA IP #3, MM2S channel)
+//   M_AXI_WR   (master) -> AXI4-Lite config/status slave port of the write
+//                          DMA (AXI DMA IP #2, S2MM channel)
+//   S_AXIS_RD  (slave)  -> AXI4-Stream master (data) port of read DMA A;
+//                          fills memory_design's input_buffer (vector A)
+//   S_AXIS_RDB (slave)  -> AXI4-Stream master (data) port of read DMA B;
+//                          fills memory_design's input_buffer_b (vector B)
+//   M_AXIS_WR  (master) -> AXI4-Stream slave (data) port of the write DMA;
+//                          drained from memory_design's output_buffer
+//
+// The DMA address / length of every transfer comes from the descriptors the
+// program sets up, so there are no DMA registers to program from software.
 //
 // After packaging, in "Merge changes from File Group" / interface inference,
 // confirm Vivado has grouped each set of *_awaddr/*_awvalid/... ports into
-// one AXI4LITE interface (S_AXI slave, M_AXI_RD/M_AXI_WR masters) and each
-// set of *_tdata/*_tvalid/... ports into an AXI4STREAM interface (S_AXIS_RD
-// slave, M_AXIS_WR master). s_axi_aclk/s_axi_aresetn can be associated with
-// all five interfaces.
+// one AXI4LITE interface (S_AXI slave, M_AXI_RD/M_AXI_RDB/M_AXI_WR masters)
+// and each set of *_tdata/*_tvalid/... ports into an AXI4STREAM interface
+// (S_AXIS_RD/S_AXIS_RDB slaves, M_AXIS_WR master). s_axi_aclk/s_axi_aresetn
+// can be associated with all seven interfaces.
 //////////////////////////////////////////////////////////////////////////////////
 (* X_INTERFACE_PARAMETER = "FREQ_HZ 50000000" *)
 module SIMD_top #(
-    parameter C_S_AXI_ADDR_WIDTH = 7,
+    parameter C_S_AXI_ADDR_WIDTH = 16,
     parameter C_S_AXI_DATA_WIDTH = 32,
     parameter C_M_AXI_ADDR_WIDTH = 32,
     parameter C_M_AXI_DATA_WIDTH = 32,
+    parameter INSTRUCTION_COUNT  = 32,
     parameter MEM_ADDR_WIDTH     = 10,
     parameter MEM_DATA_WIDTH     = 64,
     parameter MEM_KEEP_WIDTH     = MEM_DATA_WIDTH/8
@@ -98,6 +107,38 @@ module SIMD_top #(
     input  wire                              m_axi_rd_rvalid,
     output wire                              m_axi_rd_rready,
 
+    // ---------------- S_AXIS_RDB : AXI4-Stream SLAVE <- read DMA B (input B) -
+    input  wire                              s_axis_rdb_aclk,
+    input  wire [MEM_DATA_WIDTH-1:0]         s_axis_rdb_tdata,
+    input  wire [MEM_KEEP_WIDTH-1:0]         s_axis_rdb_tkeep,
+    input  wire                              s_axis_rdb_tvalid,
+    output wire                              s_axis_rdb_tready,
+    input  wire                              s_axis_rdb_tlast,
+
+    // ---------------- M_AXI_RDB : AXI4-Lite MASTER -> read DMA B ------------
+    input  wire                              m_axi_rdb_aclk,
+    output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_rdb_awaddr,
+    output wire                              m_axi_rdb_awvalid,
+    input  wire                              m_axi_rdb_awready,
+
+    output wire [C_M_AXI_DATA_WIDTH-1:0]     m_axi_rdb_wdata,
+    output wire [(C_M_AXI_DATA_WIDTH/8)-1:0] m_axi_rdb_wstrb,
+    output wire                              m_axi_rdb_wvalid,
+    input  wire                              m_axi_rdb_wready,
+
+    input  wire [1:0]                        m_axi_rdb_bresp,
+    input  wire                              m_axi_rdb_bvalid,
+    output wire                              m_axi_rdb_bready,
+
+    output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_rdb_araddr,
+    output wire                              m_axi_rdb_arvalid,
+    input  wire                              m_axi_rdb_arready,
+
+    input  wire [C_M_AXI_DATA_WIDTH-1:0]     m_axi_rdb_rdata,
+    input  wire [1:0]                        m_axi_rdb_rresp,
+    input  wire                              m_axi_rdb_rvalid,
+    output wire                              m_axi_rdb_rready,
+
     // ---------------- M_AXI_WR : AXI4-Lite MASTER -> write (S2MM) DMA -------
     input  wire                              m_axi_wr_aclk,
     output wire [C_M_AXI_ADDR_WIDTH-1:0]     m_axi_wr_awaddr,
@@ -136,6 +177,7 @@ module SIMD_top #(
         .C_S_AXI_DATA_WIDTH (C_S_AXI_DATA_WIDTH),
         .C_M_AXI_ADDR_WIDTH (C_M_AXI_ADDR_WIDTH),
         .C_M_AXI_DATA_WIDTH (C_M_AXI_DATA_WIDTH),
+        .INSTRUCTION_COUNT  (INSTRUCTION_COUNT),
         .MEM_ADDR_WIDTH     (MEM_ADDR_WIDTH),
         .MEM_DATA_WIDTH     (MEM_DATA_WIDTH),
         .MEM_KEEP_WIDTH     (MEM_KEEP_WIDTH)
@@ -186,6 +228,30 @@ module SIMD_top #(
         .m_axi_rd_rresp   (m_axi_rd_rresp),
         .m_axi_rd_rvalid  (m_axi_rd_rvalid),
         .m_axi_rd_rready  (m_axi_rd_rready),
+
+        .s_axis_rdb_tdata  (s_axis_rdb_tdata),
+        .s_axis_rdb_tkeep  (s_axis_rdb_tkeep),
+        .s_axis_rdb_tvalid (s_axis_rdb_tvalid),
+        .s_axis_rdb_tready (s_axis_rdb_tready),
+        .s_axis_rdb_tlast  (s_axis_rdb_tlast),
+
+        .m_axi_rdb_awaddr  (m_axi_rdb_awaddr),
+        .m_axi_rdb_awvalid (m_axi_rdb_awvalid),
+        .m_axi_rdb_awready (m_axi_rdb_awready),
+        .m_axi_rdb_wdata   (m_axi_rdb_wdata),
+        .m_axi_rdb_wstrb   (m_axi_rdb_wstrb),
+        .m_axi_rdb_wvalid  (m_axi_rdb_wvalid),
+        .m_axi_rdb_wready  (m_axi_rdb_wready),
+        .m_axi_rdb_bresp   (m_axi_rdb_bresp),
+        .m_axi_rdb_bvalid  (m_axi_rdb_bvalid),
+        .m_axi_rdb_bready  (m_axi_rdb_bready),
+        .m_axi_rdb_araddr  (m_axi_rdb_araddr),
+        .m_axi_rdb_arvalid (m_axi_rdb_arvalid),
+        .m_axi_rdb_arready (m_axi_rdb_arready),
+        .m_axi_rdb_rdata   (m_axi_rdb_rdata),
+        .m_axi_rdb_rresp   (m_axi_rdb_rresp),
+        .m_axi_rdb_rvalid  (m_axi_rdb_rvalid),
+        .m_axi_rdb_rready  (m_axi_rdb_rready),
 
         .m_axi_wr_awaddr  (m_axi_wr_awaddr),
         .m_axi_wr_awvalid (m_axi_wr_awvalid),

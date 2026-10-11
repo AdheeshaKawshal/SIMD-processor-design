@@ -4,46 +4,61 @@ module memory_design #(
     parameter DATA_WIDTH = 64,
     parameter KEEP_WIDTH = DATA_WIDTH/8
 )(
-    input  wire                     clk,
-    input  wire                     rst_n,
+    input  logic                    clk,
+    input  logic                    rst_n,
 
     // ---------------- AXI4-Stream slave: fills input_buffer ----------------
-    input  wire [DATA_WIDTH-1:0]    s_axis_tdata,
-    input  wire [KEEP_WIDTH-1:0]    s_axis_tkeep,
-    input  wire                     s_axis_tvalid,
-    output reg                      s_axis_tready,
-    input  wire                     s_axis_tlast,
+    input  logic [DATA_WIDTH-1:0]    s_axis_tdata,
+    input  logic [KEEP_WIDTH-1:0]    s_axis_tkeep,
+    input  logic                    s_axis_tvalid,
+    output logic                    s_axis_tready,
+    input  logic                    s_axis_tlast,
 
     // ---------------- AXI4-Stream master: drains output_buffer -------------
-    output wire [DATA_WIDTH-1:0]    m_axis_tdata,
-    output wire [KEEP_WIDTH-1:0]    m_axis_tkeep,
-    output wire                     m_axis_tvalid,
-    input  wire                     m_axis_tready,
-    output wire                     m_axis_tlast,
+    output logic [DATA_WIDTH-1:0]    m_axis_tdata,
+    output logic [KEEP_WIDTH-1:0]    m_axis_tkeep,
+    output logic                    m_axis_tvalid,
+    input  logic                    m_axis_tready,
+    output logic                    m_axis_tlast,
+
+    // ---------------- AXI4-Stream slave B: fills input_buffer_b ----------------
+    input  logic [DATA_WIDTH-1:0]    s_axis_b_tdata,
+    input  logic [KEEP_WIDTH-1:0]    s_axis_b_tkeep,
+    input  logic                    s_axis_b_tvalid,
+    output logic                    s_axis_b_tready,
+    input  logic                    s_axis_b_tlast,
 
     // AXI-Stream side transfer sizing (in words), set before starting a stream
-    input  wire [ADDR_WIDTH-1:0]    in_xfer_len,   // words to accept on s_axis
-    input  wire                     in_xfer_start,
-    output reg                      in_xfer_done,
+    input  logic [ADDR_WIDTH-1:0]    in_xfer_len,   // words to accept on s_axis
+    input  logic                    in_xfer_start,
+    output logic                    in_xfer_done,
 
-    input  wire [ADDR_WIDTH-1:0]    out_xfer_len,  // words to send on m_axis
-    input  wire                     out_xfer_start,
-    output reg                      out_xfer_done,
+    input  logic [ADDR_WIDTH-1:0]    in_b_xfer_len,   // words to accept on s_axis_b
+    input  logic                    in_b_xfer_start,
+    output logic                    in_b_xfer_done,
+
+    input  logic [ADDR_WIDTH-1:0]    out_xfer_len,  // words to send on m_axis
+    input  logic                    out_xfer_start,
+    output logic                    out_xfer_done,
 
     // ---------------- Compute-core side: reads input_buffer ----------------
-    input  wire [ADDR_WIDTH-1:0]    core_in_addr,
-    output wire [DATA_WIDTH-1:0]    core_in_data,
+    input  logic [ADDR_WIDTH-1:0]    core_in_addr,
+    output logic [DATA_WIDTH-1:0]    core_in_data,
+
+    // ---------------- Compute-core side: reads input_buffer_b --------------
+    input  logic [ADDR_WIDTH-1:0]    core_in_b_addr,
+    output logic [DATA_WIDTH-1:0]    core_in_b_data,
 
     // ---------------- Compute-core side: writes output_buffer --------------
-    input  wire                     core_out_we,
-    input  wire [ADDR_WIDTH-1:0]    core_out_addr,
-    input  wire [DATA_WIDTH-1:0]    core_out_data
+    input  logic                    core_out_we,
+    input  logic [ADDR_WIDTH-1:0]    core_out_addr,
+    input  logic [DATA_WIDTH-1:0]    core_out_data
 );
 
     // ===================== input_buffer: S_AXIS write side ==================
-    reg [ADDR_WIDTH-1:0] in_wr_addr;
-    reg [ADDR_WIDTH-1:0] in_wr_count;
-    reg                  in_busy;
+    logic [ADDR_WIDTH-1:0] in_wr_addr;
+    logic [ADDR_WIDTH-1:0] in_wr_count;
+    logic                  in_busy;
 
     wire in_wr_en = s_axis_tvalid && s_axis_tready;
     // byte-level write enable: only the lanes marked valid by tkeep are written,
@@ -51,7 +66,7 @@ module memory_design #(
     // Requires input_buffer regenerated with Write Enable width = KEEP_WIDTH (byte-write enable).
     wire [KEEP_WIDTH-1:0] in_wea_bytes = in_wr_en ? s_axis_tkeep : {KEEP_WIDTH{1'b0}};
 
-    always @(posedge clk) begin
+    always_ff @(posedge clk) begin
         if (!rst_n) begin
             in_wr_addr    <= '0;
             in_wr_count   <= '0;
@@ -86,30 +101,88 @@ module memory_design #(
     end
 
     blk_mem_gen_0 input_buffer (
-        .clka  (clk),             // input wire clka
-        .wea   (in_wea_bytes),    // input wire [7 : 0] wea (byte-write enable)
-        .addra (in_wr_addr),   // input wire [9 : 0] addra
-        .dina  (s_axis_tdata), // input wire [63 : 0] dina
-        .clkb  (clk),          // input wire clkb
-        .enb   (1'b1),         // input wire enb
-        .addrb (core_in_addr), // input wire [9 : 0] addrb
-        .doutb (core_in_data)  // output wire [63 : 0] doutb
+        .clka  (clk),             // input logic clka
+        .wea   (in_wea_bytes),    // input logic [7 : 0] wea (byte-write enable)
+        .addra (in_wr_addr),   // input logic [9 : 0] addra
+        .dina  (s_axis_tdata), // input logic [63 : 0] dina
+        .clkb  (clk),          // input logic clkb
+        .enb   (1'b1),         // input logic enb
+        .addrb (core_in_addr), // input logic [9 : 0] addrb
+        .doutb (core_in_data)  // output logic [63 : 0] doutb
+    );
+
+    // ===================== input_buffer_b: S_AXIS_B write side ==============
+    // Same as input_buffer above, fed by the second read DMA.
+    // Needs blk_mem_gen_2 generated with the same settings as blk_mem_gen_0.
+    logic [ADDR_WIDTH-1:0] in_b_wr_addr;
+    logic [ADDR_WIDTH-1:0] in_b_wr_count;
+    logic                  in_b_busy;
+
+    wire in_b_wr_en = s_axis_b_tvalid && s_axis_b_tready;
+    wire [KEEP_WIDTH-1:0] in_b_wea_bytes = in_b_wr_en ? s_axis_b_tkeep : {KEEP_WIDTH{1'b0}};
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            in_b_wr_addr    <= '0;
+            in_b_wr_count   <= '0;
+            in_b_busy       <= 1'b0;
+            in_b_xfer_done  <= 1'b0;
+            s_axis_b_tready <= 1'b0;
+        end else begin
+            in_b_xfer_done <= 1'b0;
+
+            if (!in_b_busy) begin
+                s_axis_b_tready <= 1'b0;
+                if (in_b_xfer_start) begin
+                    in_b_busy       <= 1'b1;
+                    in_b_wr_addr    <= '0;
+                    in_b_wr_count   <= in_b_xfer_len;
+                    s_axis_b_tready <= 1'b1;
+                end
+            end else begin
+                s_axis_b_tready <= (in_b_wr_count != '0);
+                if (in_b_wr_en) begin
+                    in_b_wr_addr  <= in_b_wr_addr + 1'b1;
+                    in_b_wr_count <= in_b_wr_count - 1'b1;
+                    if (in_b_wr_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1} || s_axis_b_tlast) begin
+                        in_b_busy       <= 1'b0;
+                        s_axis_b_tready <= 1'b0;
+                        in_b_xfer_done  <= 1'b1;
+                    end
+                end
+            end
+        end
+    end
+
+    // blk_mem_gen_2 in this project was generated with "Use ENA Pin" for port A
+    // (blk_mem_gen_0/1 use "Always Enabled"), so ena must be tied high here.
+    // If the IP is regenerated with Always Enabled, remove the .ena line.
+    blk_mem_gen_2 input_buffer_b (
+        .clka  (clk),
+        .ena   (1'b1),
+        .wea   (in_b_wea_bytes),
+        .addra (in_b_wr_addr),
+        .dina  (s_axis_b_tdata),
+        .clkb  (clk),
+        .enb   (1'b1),
+        .addrb (core_in_b_addr),
+        .doutb (core_in_b_data)
     );
 
     localparam OUT_FIFO_DEPTH = 4;
     localparam OUT_PTR_W      = 2;   // log2(OUT_FIFO_DEPTH)
 
-    reg [ADDR_WIDTH-1:0] out_rd_addr;
-    reg [ADDR_WIDTH-1:0] out_rd_count;   // words still to issue
-    reg                  out_busy;       // transfer in progress (BRAM port B enabled)
-    reg                  out_rd_valid_d; // doutb holds the word issued last cycle
-    reg                  out_rd_last_d;  // ... and it is the last word of the transfer
-    wire [DATA_WIDTH-1:0] out_rd_data;
+    logic [ADDR_WIDTH-1:0] out_rd_addr;
+    logic [ADDR_WIDTH-1:0] out_rd_count;   // words still to issue
+    logic                  out_busy;       // transfer in progress (BRAM port B enabled)
+    logic                  out_rd_valid_d; // doutb holds the word issued last cycle
+    logic                  out_rd_last_d;  // ... and it is the last word of the transfer
+    logic [DATA_WIDTH-1:0] out_rd_data;
 
-    reg [DATA_WIDTH-1:0] ofifo_data [0:OUT_FIFO_DEPTH-1];
-    reg                  ofifo_last [0:OUT_FIFO_DEPTH-1];
-    reg [OUT_PTR_W-1:0]  ofifo_wptr, ofifo_rptr;
-    reg [OUT_PTR_W:0]    ofifo_count;
+    logic [DATA_WIDTH-1:0] ofifo_data [0:OUT_FIFO_DEPTH-1];
+    logic                  ofifo_last [0:OUT_FIFO_DEPTH-1];
+    logic [OUT_PTR_W-1:0]  ofifo_wptr, ofifo_rptr;
+    logic [OUT_PTR_W:0]    ofifo_count;
 
     wire out_rd_issue = out_busy && ((ofifo_count + out_rd_valid_d) < OUT_FIFO_DEPTH);
     wire ofifo_push   = out_rd_valid_d;
@@ -120,7 +193,7 @@ module memory_design #(
     assign m_axis_tlast  = ofifo_last[ofifo_rptr];
     assign m_axis_tkeep  = {KEEP_WIDTH{1'b1}};   // every beat is a full 64-bit word
 
-    always @(posedge clk) begin
+    always_ff @(posedge clk) begin
         if (!rst_n) begin
             out_rd_addr    <= '0;
             out_rd_count   <= '0;
@@ -170,14 +243,14 @@ module memory_design #(
     end
 
     blk_mem_gen_1 output_buffer (
-        .clka  (clk),            // input wire clka
-        .wea   (core_out_we),    // input wire [0 : 0] wea
-        .addra (core_out_addr),  // input wire [9 : 0] addra
-        .dina  (core_out_data),  // input wire [63 : 0] dina
-        .clkb  (clk),            // input wire clkb
+        .clka  (clk),            // input logic clka
+        .wea   (core_out_we),    // input logic [0 : 0] wea
+        .addra (core_out_addr),  // input logic [9 : 0] addra
+        .dina  (core_out_data),  // input logic [63 : 0] dina
+        .clkb  (clk),            // input logic clkb
         .enb   (out_busy),       // on for the whole transfer
-        .addrb (out_rd_addr),    // input wire [9 : 0] addrb
-        .doutb (out_rd_data)     // output wire [63 : 0] doutb
+        .addrb (out_rd_addr),    // input logic [9 : 0] addrb
+        .doutb (out_rd_data)     // output logic [63 : 0] doutb
     );
 
 endmodule

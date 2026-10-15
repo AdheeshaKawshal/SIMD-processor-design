@@ -6,7 +6,7 @@
 // processor CSRs. Software writes a program, sets PROC_INST_COUNT and
 // PROC_CTRL.START; from then on everything is driven by the instructions:
 //   - decoder : fetches and decodes the program
-//   - AGU     : descriptor table (DRAM address, length, pool) + DMA issue engine
+//   - AGU     : descriptor table (DRAM address, shape, pool, BRAM slot) + DMA issue engine
 //   - three AXI4-Lite MASTER ports that program the "register mode" DMA
 //     controllers (e.g. Xilinx AXI DMA in Register Direct Mode)
 //   - memory_design: input_buffer A / input_buffer B / output_buffer and their
@@ -43,11 +43,14 @@
 //   0x90  PROC_ERR_CODE    1=illegal opcode, 2=bad descriptor, 3=DMA error,
 //                          4=bad transfer size, 5=INST_COUNT too large (read-only)
 //
-// Three DMA channels, selected by the descriptor pool (SET_LBASE pool field):
-//   pool 00 -> input A  : read DMA  (m_axi_rd_*,  s_axis_rd_*)  -> input_buffer
-//   pool 01 -> input B  : read DMA  (m_axi_rdb_*, s_axis_rdb_*) -> input_buffer_b
-//   pool 10 -> output   : write DMA (m_axi_wr_*,  m_axis_wr_*)  <- output_buffer
+// Three DMA channels, selected by the pool the instruction implies:
+//   pool A      -> input A : read DMA  (m_axi_rd_*,  s_axis_rd_*)  -> input_buffer
+//                 (VLOAD d,A, or the first descriptor of VLOAD_PAIR)
+//   pool B      -> input B : read DMA  (m_axi_rdb_*, s_axis_rdb_*) -> input_buffer_b
+//                 (VLOAD d,B, or the second descriptor of VLOAD_PAIR)
+//   result pool -> output  : write DMA (m_axi_wr_*,  m_axis_wr_*)  <- output_buffer (VSTORE)
 // VLOAD_PAIR starts input A and input B together.
+// A vector sits in the BRAM slot of its descriptor id: base = id[1:0] * 256 words.
 //////////////////////////////////////////////////////////////////////////////////
 
 module SIMD_wrapper #(
@@ -263,8 +266,9 @@ module SIMD_wrapper #(
     wire                   cfg_we;
     wire [DESC_ID_W-1:0]   cfg_desc;
     wire [2:0]             cfg_field;
-    wire [1:0]             cfg_pool;
     wire [15:0]            cfg_value;
+    wire [10:0]            cfg_rows, cfg_length;
+    wire [1:0]             issue_pool;
     wire                   issue_req, issue_ack, issue_fail;
     wire [1:0]             issue_kind;
     wire [DESC_ID_W-1:0]   issue_desc_a, issue_desc_b, wait_desc;
@@ -272,6 +276,8 @@ module SIMD_wrapper #(
     // per-channel DMA parameters latched by the AGU at issue (A, B = inputs, S = output)
     wire [C_M_AXI_ADDR_WIDTH-1:0] cha_ddr_base, chb_ddr_base, st_ddr_base;
     wire [MEM_ADDR_WIDTH-1:0]     cha_words,    chb_words,    st_words;
+    wire [MEM_ADDR_WIDTH-1:0]     cha_base,     chb_base,     st_base;    // BRAM slot of each transfer
+    reg  [MEM_ADDR_WIDTH-1:0]     a_base_q, b_base_q, res_base_q;         // bases of the running compute
     wire                   any_pending, any_busy;
     wire                   wait_ready, wait_pending, wait_busy;
     wire                   st_go;
@@ -324,13 +330,15 @@ module SIMD_wrapper #(
         .cfg_we       (cfg_we),
         .cfg_desc     (cfg_desc),
         .cfg_field    (cfg_field),
-        .cfg_pool     (cfg_pool),
         .cfg_value    (cfg_value),
+        .cfg_rows     (cfg_rows),
+        .cfg_length   (cfg_length),
 
         .issue_req       (issue_req),
         .issue_kind      (issue_kind),
         .issue_desc_a    (issue_desc_a),
         .issue_desc_b    (issue_desc_b),
+        .issue_pool      (issue_pool),
         .issue_ack       (issue_ack),
         .issue_fail      (issue_fail),
         .issue_fail_code (issue_fail_code),
@@ -356,14 +364,16 @@ module SIMD_wrapper #(
         .cfg_we        (cfg_we),
         .cfg_desc      (cfg_desc),
         .cfg_field     (cfg_field),
-        .cfg_pool      (cfg_pool),
         .cfg_value     (cfg_value),
+        .cfg_rows      (cfg_rows),
+        .cfg_length    (cfg_length),
 
         .flags_clr       (proc_start && !proc_busy),
         .issue_req       (issue_req),
         .issue_kind      (issue_kind),
         .issue_desc_a    (issue_desc_a),
         .issue_desc_b    (issue_desc_b),
+        .issue_pool      (issue_pool),
         .issue_ack       (issue_ack),
         .issue_fail      (issue_fail),
         .issue_fail_code (issue_fail_code),
@@ -375,6 +385,11 @@ module SIMD_wrapper #(
         .chb_words     (chb_words),
         .st_ddr_base   (st_ddr_base),
         .st_words      (st_words),
+
+        .cha_base      (cha_base),
+        .chb_base      (chb_base),
+        .st_base       (st_base),
+        .res_base      (res_base_q),
 
         .cha_start     (cha_start),
         .chb_start     (chb_start),
@@ -538,6 +553,12 @@ module SIMD_wrapper #(
     wire [MEM_ADDR_WIDTH-1:0] core_out_addr;
     wire [MEM_DATA_WIDTH-1:0] core_out_data;
 
+    // the DPU counts 0..len-1; the vectors sit at their slot base in the BRAMs
+    wire [MEM_ADDR_WIDTH-1:0] dpu_a_addr, dpu_b_addr, dpu_out_addr;
+    assign core_in_addr   = dpu_a_addr   + a_base_q;
+    assign core_in_b_addr = dpu_b_addr   + b_base_q;
+    assign core_out_addr  = dpu_out_addr + res_base_q;
+
     memory_design #(
         .ADDR_WIDTH (MEM_ADDR_WIDTH),
         .DATA_WIDTH (MEM_DATA_WIDTH)
@@ -564,14 +585,17 @@ module SIMD_wrapper #(
         .m_axis_tlast   (m_axis_wr_tlast),
 
         .in_xfer_len    (cha_words),
+        .in_xfer_base   (cha_base),
         .in_xfer_start  (in_xfer_start),
         .in_xfer_done   (in_xfer_done),
 
         .in_b_xfer_len   (chb_words),
+        .in_b_xfer_base  (chb_base),
         .in_b_xfer_start (in_b_xfer_start),
         .in_b_xfer_done  (in_b_xfer_done),
 
         .out_xfer_len   (st_words),
+        .out_xfer_base  (st_base),
         .out_xfer_start (out_xfer_start),
         .out_xfer_done  (out_xfer_done),
 
@@ -592,6 +616,20 @@ module SIMD_wrapper #(
     //   out = A + B, starts when both A and B are filled.
     // The word count comes from input A's transfer length.
     // ------------------------------------------------------------------
+    // slot bases of the running compute; the result goes to the slot of input A
+    // (until a compute instruction names its own destination)
+    always @(posedge s_axi_aclk) begin
+        if (!s_axi_aresetn) begin
+            a_base_q   <= '0;
+            b_base_q   <= '0;
+            res_base_q <= '0;
+        end else if (compute_start) begin
+            a_base_q   <= cha_base;
+            b_base_q   <= chb_base;
+            res_base_q <= cha_base;
+        end
+    end
+
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn || proc_start) begin
             a_done_q <= 1'b0;
@@ -618,13 +656,13 @@ module SIMD_wrapper #(
         .busy           (compute_busy),
         .done           (compute_done),
 
-        .core_in_a_addr (core_in_addr),
+        .core_in_a_addr (dpu_a_addr),
         .core_in_a_data (core_in_data),
-        .core_in_b_addr (core_in_b_addr),
+        .core_in_b_addr (dpu_b_addr),
         .core_in_b_data (core_in_b_data),
 
         .core_out_we    (core_out_we),
-        .core_out_addr  (core_out_addr),
+        .core_out_addr  (dpu_out_addr),
         .core_out_data  (core_out_data)
     );
 

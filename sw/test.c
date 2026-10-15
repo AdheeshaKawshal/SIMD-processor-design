@@ -7,6 +7,11 @@
  *   R[i] = A[i] + B[i]      (64-bit words)
  *
  * Instruction format:  [31:27] opcode | [26:23] descriptor | [22:0] operands
+ *
+ * The pool is not set by any SET_* instruction: VLOAD_PAIR loads its first
+ * descriptor into pool A and its second into pool B, VSTORE uses the result pool.
+ * A vector sits in the BRAM slot of its descriptor id (256 words per slot), so
+ * one vector holds at most 256 words.
  */
 #include "xil_io.h"
 #include "xil_cache.h"
@@ -23,9 +28,7 @@
 /* opcodes */
 #define SET_DDR_HI      0x10u
 #define SET_DDR_LO      0x11u
-#define SET_LBASE       0x12u
-#define SET_VROWS       0x13u
-#define SET_VLENGTH     0x14u
+#define SET_SHAPE       0x14u           /* rows [21:11], length [10:0] */
 #define VLOAD_PAIR      0x19u
 #define VSTORE          0x1Au
 #define WAIT            0x1Du
@@ -34,7 +37,7 @@
 #define A_ADDR          0x10000000u
 #define B_ADDR          0x10100000u
 #define R_ADDR          0x11000000u
-#define N               16              /* number of 64-bit words */
+#define N               16              /* number of 64-bit words, 1..256 */
 
 #define W(o, v)  Xil_Out32(REG + (o), (v))
 #define R(o)     Xil_In32(REG + (o))
@@ -42,8 +45,8 @@
 /* instruction = opcode, descriptor, operand */
 #define INSTR(op, d, x)  (((op) << 27) | ((d) << 23) | (x))
 
-/* pool = which DMA the descriptor uses: 0 = A, 1 = B, 2 = result */
-#define LBASE(d, pool)   INSTR(SET_LBASE, d, (pool) << 21)
+/* one vector of `len` words (a plain vector has 1 row) */
+#define SHAPE(d, len)    INSTR(SET_SHAPE, d, (1u << 11) | (len))
 
 int main(void)
 {
@@ -54,25 +57,19 @@ int main(void)
     /* the program: d0 = A, d1 = B, d2 = result */
     const u32 prog[] = {
         /* d0: vector A */
-        INSTR(SET_DDR_HI,  0, A_ADDR >> 16),
-        INSTR(SET_DDR_LO,  0, A_ADDR & 0xFFFF),
-        LBASE(0, 0),
-        INSTR(SET_VROWS,   0, 1),
-        INSTR(SET_VLENGTH, 0, N),
+        INSTR(SET_DDR_HI, 0, A_ADDR >> 16),
+        INSTR(SET_DDR_LO, 0, A_ADDR & 0xFFFF),
+        SHAPE(0, N),
         /* d1: vector B */
-        INSTR(SET_DDR_HI,  1, B_ADDR >> 16),
-        INSTR(SET_DDR_LO,  1, B_ADDR & 0xFFFF),
-        LBASE(1, 1),
-        INSTR(SET_VROWS,   1, 1),
-        INSTR(SET_VLENGTH, 1, N),
+        INSTR(SET_DDR_HI, 1, B_ADDR >> 16),
+        INSTR(SET_DDR_LO, 1, B_ADDR & 0xFFFF),
+        SHAPE(1, N),
         /* d2: result */
-        INSTR(SET_DDR_HI,  2, R_ADDR >> 16),
-        INSTR(SET_DDR_LO,  2, R_ADDR & 0xFFFF),
-        LBASE(2, 2),
-        INSTR(SET_VROWS,   2, 1),
-        INSTR(SET_VLENGTH, 2, N),
+        INSTR(SET_DDR_HI, 2, R_ADDR >> 16),
+        INSTR(SET_DDR_LO, 2, R_ADDR & 0xFFFF),
+        SHAPE(2, N),
         /* run */
-        (VLOAD_PAIR << 27) | (0 << 23) | (1 << 19),   /* load A (d0) and B (d1) */
+        (VLOAD_PAIR << 27) | (0 << 23) | (1 << 19),   /* d0 -> pool A, d1 -> pool B */
         INSTR(VSTORE, 2, 0),                          /* store result (d2) */
         (WAIT << 27) | (2 << 23) | (1 << 22),         /* wait for the store to finish */
     };

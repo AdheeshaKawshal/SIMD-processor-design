@@ -29,15 +29,20 @@ module memory_design #(
     input  logic                    s_axis_b_tlast,
 
     // AXI-Stream side transfer sizing (in words), set before starting a stream
+    // Each transfer also has a base: the BRAM word address of the first beat
+    // (the slot of the descriptor in its pool, see AGU.sv).
     input  logic [ADDR_WIDTH-1:0]    in_xfer_len,   // words to accept on s_axis
+    input  logic [ADDR_WIDTH-1:0]    in_xfer_base,  // first input_buffer address
     input  logic                    in_xfer_start,
     output logic                    in_xfer_done,
 
     input  logic [ADDR_WIDTH-1:0]    in_b_xfer_len,   // words to accept on s_axis_b
+    input  logic [ADDR_WIDTH-1:0]    in_b_xfer_base,  // first input_buffer_b address
     input  logic                    in_b_xfer_start,
     output logic                    in_b_xfer_done,
 
     input  logic [ADDR_WIDTH-1:0]    out_xfer_len,  // words to send on m_axis
+    input  logic [ADDR_WIDTH-1:0]    out_xfer_base, // first output_buffer address to send
     input  logic                    out_xfer_start,
     output logic                    out_xfer_done,
 
@@ -81,7 +86,7 @@ module memory_design #(
                 s_axis_tready <= 1'b0;
                 if (in_xfer_start) begin
                     in_busy     <= 1'b1;
-                    in_wr_addr  <= '0;
+                    in_wr_addr  <= in_xfer_base;
                     in_wr_count <= in_xfer_len;
                     s_axis_tready <= 1'b1;
                 end
@@ -135,7 +140,7 @@ module memory_design #(
                 s_axis_b_tready <= 1'b0;
                 if (in_b_xfer_start) begin
                     in_b_busy       <= 1'b1;
-                    in_b_wr_addr    <= '0;
+                    in_b_wr_addr    <= in_b_xfer_base;
                     in_b_wr_count   <= in_b_xfer_len;
                     s_axis_b_tready <= 1'b1;
                 end
@@ -214,7 +219,7 @@ module memory_design #(
                         out_xfer_done <= 1'b1;      // nothing to send
                     end else begin
                         out_busy     <= 1'b1;
-                        out_rd_addr  <= '0;
+                        out_rd_addr  <= out_xfer_base;
                         out_rd_count <= out_xfer_len;
                     end
                 end

@@ -5,12 +5,21 @@
 // Descriptor table + DMA issue engine. All three DMA channels are controlled
 // from here, driven only by what the decoder executes (SET_* / VLOAD / VSTORE).
 //
-//  * 16 descriptors, written field by field by the decoder (SET_* instructions):
+//  * 16 descriptors. The decoder writes { ddr_base, rows, length } (SET_* instructions);
+//    the AGU fills in { pool, local_base } when a transfer is issued:
 //        { pool, local_base, ddr_base, rows, length } + { valid, pending, ready, busy }
-//  * The pool of a descriptor selects the DMA channel:
+//  * The pool is implied by the instruction that uses the descriptor:
+//        VLOAD d,pool  -> pool A or B, from the instruction's pool field
+//        VLOAD_PAIR    -> descriptor A goes to pool A, descriptor B to pool B
+//        VSTORE        -> result pool
+//    and selects the DMA channel:
 //        POOL_A      (00) -> channel A : read DMA 0 -> input_buffer A
 //        POOL_B      (01) -> channel B : read DMA 1 -> input_buffer B
 //        POOL_RESULT (10) -> channel S : output_buffer -> write DMA
+//  * The descriptor id is the vector register name: each pool is split into
+//    SLOT_WORDS-word slots and local_base = slot(id) * SLOT_WORDS, with
+//    slot(id) = id[1:0]. A vector therefore holds at most SLOT_WORDS words.
+//    The result of a compute is placed at `res_base` (see SIMD_wrapper.sv).
 //  * Issue engine: the decoder presents one request (VLOAD / VLOAD_PAIR / VSTORE)
 //    and holds it until `issue_ack` (accepted this cycle) or `issue_fail`
 //    (bad descriptor or transfer size). A request is accepted only when every
@@ -19,7 +28,7 @@
 //    latched per channel, so the cfg masters see stable values during the
 //    transfer, and a one-cycle start pulse is generated for the channel.
 //  * Hardware-maintained status bits per descriptor:
-//        valid    set by SET_VLENGTH
+//        valid    set by SET_SHAPE
 //        pending  a load is in flight    (set at issue, cleared at in_*_done)
 //        ready    the load has completed (set at in_*_done, cleared on re-config / new load)
 //        busy     a store is in flight   (set at issue, cleared at wr_done)
@@ -37,8 +46,9 @@ module AGU #(
     input  logic                        cfg_we,
     input  logic [DESC_ID_W-1:0]         cfg_desc,
     input  logic [2:0]                   cfg_field,       // FIELD_*
-    input  logic [1:0]                   cfg_pool,        // used by FIELD_LBASE
-    input  logic [15:0]                  cfg_value,
+    input  logic [15:0]                  cfg_value,       // FIELD_DDR_HI / FIELD_DDR_LO
+    input  logic [10:0]                  cfg_rows,        // FIELD_SHAPE
+    input  logic [10:0]                  cfg_length,      // FIELD_SHAPE
 
     // ---------------- DMA issue request (from decoder) ----------------
     input  logic                        flags_clr,       // new program: clear pending/busy/ready/dirty
@@ -46,6 +56,7 @@ module AGU #(
     input  logic [1:0]                   issue_kind,      // K_VLOAD / K_PAIR / K_VSTORE
     input  logic [DESC_ID_W-1:0]         issue_desc_a,    // VLOAD / VSTORE desc, or the pool-A desc of a pair
     input  logic [DESC_ID_W-1:0]         issue_desc_b,    // pool-B desc of a pair
+    input  logic [1:0]                   issue_pool,      // VLOAD only: POOL_A or POOL_B
     output logic                        issue_ack,       // request accepted this cycle
     output logic                        issue_fail,      // descriptor or size error
     output logic [2:0]                   issue_fail_code, // ERR_DESC / ERR_BOUNDS
@@ -58,6 +69,12 @@ module AGU #(
     output logic  [MEM_ADDR_WIDTH-1:0]    chb_words,
     output logic  [ADDR_WIDTH-1:0]        st_ddr_base,     // channel S: Output DMA
     output logic  [MEM_ADDR_WIDTH-1:0]    st_words,
+
+    // ---------------- per-channel BRAM start address (latched at issue) ----------------
+    output logic  [MEM_ADDR_WIDTH-1:0]    cha_base,        // first word in input_buffer A
+    output logic  [MEM_ADDR_WIDTH-1:0]    chb_base,        // first word in input_buffer B
+    output logic  [MEM_ADDR_WIDTH-1:0]    st_base,         // first word in output_buffer
+    input  logic  [MEM_ADDR_WIDTH-1:0]    res_base,        // where the last compute put its result
 
     // ---------------- channel start pulses ----------------
     output logic                        cha_start,       // registered: start input buffer A + read DMA A
@@ -81,9 +98,7 @@ module AGU #(
     // cfg_field encoding, equal to opcode[2:0] of the SET_* instructions (keep in sync with decoder.sv)
     localparam [2:0] FIELD_DDR_HI  = 3'd0;
     localparam [2:0] FIELD_DDR_LO  = 3'd1;
-    localparam [2:0] FIELD_LBASE   = 3'd2;
-    localparam [2:0] FIELD_VROWS   = 3'd3;
-    localparam [2:0] FIELD_VLENGTH = 3'd4;
+    localparam [2:0] FIELD_SHAPE   = 3'd4;
 
     // issue_kind encoding (keep in sync with decoder.sv)
     localparam [1:0] K_VLOAD  = 2'd0;
@@ -100,14 +115,22 @@ module AGU #(
 
     localparam NUM_DESC = 1 << DESC_ID_W;
 
+    // each pool is split into 4 slots; the descriptor id picks the slot
+    localparam SLOT_W     = MEM_ADDR_WIDTH - 2;
+    localparam [31:0] SLOT_WORDS = 32'd1 << SLOT_W;
+
+    function automatic logic [MEM_ADDR_WIDTH-1:0] slot_base(input logic [DESC_ID_W-1:0] id);
+        slot_base = {id[1:0], {SLOT_W{1'b0}}};
+    endfunction
+
     // ------------------------------------------------------------------
     // Descriptor table
     // ------------------------------------------------------------------
     logic [ADDR_WIDTH-1:0] desc_ddr_base   [0:NUM_DESC-1];
-    logic [15:0]           desc_local_base [0:NUM_DESC-1];   // stored for the future pool/BRAM addressing
-    logic [1:0]            desc_pool       [0:NUM_DESC-1];
-    logic [15:0]           desc_rows       [0:NUM_DESC-1];
-    logic [15:0]           desc_length     [0:NUM_DESC-1];
+    logic [MEM_ADDR_WIDTH-1:0] desc_local_base [0:NUM_DESC-1];   // written at issue
+    logic [1:0]            desc_pool       [0:NUM_DESC-1];       // written at issue
+    logic [10:0]           desc_rows       [0:NUM_DESC-1];
+    logic [10:0]           desc_length     [0:NUM_DESC-1];
 
     logic [NUM_DESC-1:0]   desc_valid, desc_pending, desc_ready, desc_busy;
 
@@ -118,39 +141,37 @@ module AGU #(
     logic  result_dirty;                          // compute done, result not stored yet
     logic  [DESC_ID_W-1:0] cha_desc, chb_desc, st_desc;   // descriptor each channel is working on
 
-    wire [1:0]  pool_a = desc_pool[issue_desc_a];
-    wire [1:0]  pool_b = desc_pool[issue_desc_b];
     wire        vld_a  = desc_valid[issue_desc_a];
     wire        vld_b  = desc_valid[issue_desc_b];
 
     wire [31:0] words_a_full = desc_rows[issue_desc_a] * desc_length[issue_desc_a];
     wire [31:0] words_b_full = desc_rows[issue_desc_b] * desc_length[issue_desc_b];
-    wire        len_ok_a = (words_a_full != 0) && (words_a_full[31:MEM_ADDR_WIDTH] == 0);
-    wire        len_ok_b = (words_b_full != 0) && (words_b_full[31:MEM_ADDR_WIDTH] == 0);
+    wire        len_ok_a = (words_a_full != 0) && (words_a_full <= SLOT_WORDS);   // must fit one slot
+    wire        len_ok_b = (words_b_full != 0) && (words_b_full <= SLOT_WORDS);
 
     wire is_pair   = (issue_kind == K_PAIR);
     wire is_vstore = (issue_kind == K_VSTORE);
     wire is_vload  = !is_pair && !is_vstore;
 
-    logic req_valid;      // descriptor(s) configured and in the right pool for this request
+    logic req_valid;      // descriptor(s) configured and the pool legal for this request
     logic req_len_ok;     // transfer size(s) within the buffer
     logic req_free;       // every channel the request needs is idle (and, for a store, a result exists)
     always_comb begin
         case (issue_kind)
             K_PAIR: begin
-                req_valid  = vld_a && vld_b && (pool_a == POOL_A) && (pool_b == POOL_B);
+                req_valid  = vld_a && vld_b;
                 req_len_ok = len_ok_a && len_ok_b;
                 req_free   = !cha_pending && !chb_pending;
             end
             K_VSTORE: begin
-                req_valid  = vld_a && (pool_a == POOL_RESULT);
+                req_valid  = vld_a;
                 req_len_ok = len_ok_a;
                 req_free   = result_dirty && !st_busy;
             end
-            default: begin   // K_VLOAD: pool decides channel A or B
-                req_valid  = vld_a && ((pool_a == POOL_A) || (pool_a == POOL_B));
+            default: begin   // K_VLOAD: the pool field decides channel A or B
+                req_valid  = vld_a && ((issue_pool == POOL_A) || (issue_pool == POOL_B));
                 req_len_ok = len_ok_a;
-                req_free   = (pool_a == POOL_A) ? !cha_pending : !chb_pending;
+                req_free   = (issue_pool == POOL_A) ? !cha_pending : !chb_pending;
             end
         endcase
     end
@@ -159,8 +180,8 @@ module AGU #(
     assign issue_fail_code = !req_valid ? ERR_DESC : ERR_BOUNDS;
     assign issue_ack       = issue_req && req_valid && req_len_ok && req_free;
 
-    wire go_a = issue_ack && (is_pair || (is_vload && pool_a == POOL_A));
-    wire go_b = issue_ack && (is_pair || (is_vload && pool_a == POOL_B));
+    wire go_a = issue_ack && (is_pair || (is_vload && issue_pool == POOL_A));
+    wire go_b = issue_ack && (is_pair || (is_vload && issue_pool == POOL_B));
     assign st_go = issue_ack && is_vstore;
 
     // channel B takes desc_b for a pair, otherwise the single descriptor
@@ -182,7 +203,7 @@ module AGU #(
                 desc_ddr_base[d]   <= '0;
                 desc_local_base[d] <= '0;
                 desc_pool[d]       <= POOL_A;
-                desc_rows[d]       <= 16'd1;      // a plain vector has 1 row
+                desc_rows[d]       <= 11'd1;      // a plain vector has 1 row
                 desc_length[d]     <= '0;
             end
             desc_valid   <= '0;
@@ -202,6 +223,9 @@ module AGU #(
             chb_words    <= '0;
             st_ddr_base  <= '0;
             st_words     <= '0;
+            cha_base     <= '0;
+            chb_base     <= '0;
+            st_base      <= '0;
             cha_start    <= 1'b0;
             chb_start    <= 1'b0;
             st_start     <= 1'b0;
@@ -217,13 +241,9 @@ module AGU #(
                 case (cfg_field)
                     FIELD_DDR_HI:  desc_ddr_base[cfg_desc][ADDR_WIDTH-1:16] <= cfg_value;
                     FIELD_DDR_LO:  desc_ddr_base[cfg_desc][15:0]            <= cfg_value;
-                    FIELD_LBASE: begin
-                        desc_local_base[cfg_desc] <= cfg_value;
-                        desc_pool[cfg_desc]       <= cfg_pool;
-                    end
-                    FIELD_VROWS:   desc_rows[cfg_desc]   <= cfg_value;
-                    FIELD_VLENGTH: begin
-                        desc_length[cfg_desc] <= cfg_value;
+                    FIELD_SHAPE: begin
+                        desc_rows[cfg_desc]   <= cfg_rows;
+                        desc_length[cfg_desc] <= cfg_length;
                         desc_valid[cfg_desc]  <= 1'b1;
                     end
                     default: ;
@@ -253,6 +273,9 @@ module AGU #(
                 cha_desc                      <= issue_desc_a;
                 cha_ddr_base                  <= desc_ddr_base[issue_desc_a];
                 cha_words                     <= words_a_full[MEM_ADDR_WIDTH-1:0];
+                cha_base                      <= slot_base(issue_desc_a);
+                desc_pool[issue_desc_a]       <= POOL_A;
+                desc_local_base[issue_desc_a] <= slot_base(issue_desc_a);
                 desc_pending[issue_desc_a]    <= 1'b1;
                 desc_ready[issue_desc_a]      <= 1'b0;
             end
@@ -261,6 +284,9 @@ module AGU #(
                 chb_desc                      <= src_b;
                 chb_ddr_base                  <= desc_ddr_base[src_b];
                 chb_words                     <= words_b_src[MEM_ADDR_WIDTH-1:0];
+                chb_base                      <= slot_base(src_b);
+                desc_pool[src_b]              <= POOL_B;
+                desc_local_base[src_b]        <= slot_base(src_b);
                 desc_pending[src_b]           <= 1'b1;
                 desc_ready[src_b]             <= 1'b0;
             end
@@ -269,6 +295,9 @@ module AGU #(
                 st_desc                       <= issue_desc_a;
                 st_ddr_base                   <= desc_ddr_base[issue_desc_a];
                 st_words                      <= words_a_full[MEM_ADDR_WIDTH-1:0];
+                st_base                       <= res_base;
+                desc_pool[issue_desc_a]       <= POOL_RESULT;
+                desc_local_base[issue_desc_a] <= res_base;
                 desc_busy[issue_desc_a]       <= 1'b1;
             end
 

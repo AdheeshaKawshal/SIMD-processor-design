@@ -268,8 +268,8 @@ module simd_program_tb;
     localparam [15:0] INSTR_BASE      = 16'h0800;
 
     // ---- opcodes / pools (architecture/simd_memory_isa.md) ----
-    localparam [4:0] OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_LBASE = 5'b10010,
-                     OP_SET_VROWS   = 5'b10011, OP_SET_VLENGTH = 5'b10100,
+    localparam [4:0] OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_SHAPE = 5'b10100,
+                     OP_REMOVED_LBASE = 5'b10010,   // SET_LBASE no longer exists: illegal opcode
                      OP_VLOAD       = 5'b11000, OP_VLOAD_PAIR  = 5'b11001, OP_VSTORE    = 5'b11010,
                      OP_WAIT        = 5'b11101;
     localparam [1:0] POOL_A = 2'b00, POOL_B = 2'b01, POOL_R = 2'b10;
@@ -415,12 +415,11 @@ module simd_program_tb;
     function automatic [31:0] i_set(input [4:0] op, input [3:0] d, input [15:0] v);
         i_set = {op, d, 7'b0, v};
     endfunction
-    function automatic [31:0] i_lbase(input [3:0] d, input [1:0] pool, input [15:0] off);
-        reg [31:0] w;
-        begin w = {OP_SET_LBASE, d, 7'b0, off}; w[22:21] = pool; i_lbase = w; end
+    function automatic [31:0] i_shape(input [3:0] d, input [10:0] rows, input [10:0] len);
+        i_shape = {OP_SET_SHAPE, d, 1'b0, rows, len};
     endfunction
-    function automatic [31:0] i_vload(input [3:0] d);
-        i_vload = {OP_VLOAD, d, 23'b0};
+    function automatic [31:0] i_vload(input [3:0] d, input [1:0] pool);
+        i_vload = {OP_VLOAD, d, pool, 21'b0};
     endfunction
     function automatic [31:0] i_vload_pair(input [3:0] da, input [3:0] db);
         i_vload_pair = {OP_VLOAD_PAIR, da, db, 19'b0};
@@ -436,10 +435,8 @@ module simd_program_tb;
         case (ir[31:27])
             OP_SET_DDR_HI:  return $sformatf("SET_DDR_HI   d%0d, 0x%04h", ir[26:23], ir[15:0]);
             OP_SET_DDR_LO:  return $sformatf("SET_DDR_LO   d%0d, 0x%04h", ir[26:23], ir[15:0]);
-            OP_SET_LBASE:   return $sformatf("SET_LBASE    d%0d, pool=%0d, off=%0d", ir[26:23], ir[22:21], ir[15:0]);
-            OP_SET_VROWS:   return $sformatf("SET_VROWS    d%0d, %0d", ir[26:23], ir[15:0]);
-            OP_SET_VLENGTH: return $sformatf("SET_VLENGTH  d%0d, %0d", ir[26:23], ir[15:0]);
-            OP_VLOAD:       return $sformatf("VLOAD        d%0d", ir[26:23]);
+            OP_SET_SHAPE:   return $sformatf("SET_SHAPE    d%0d, rows=%0d, length=%0d", ir[26:23], ir[21:11], ir[10:0]);
+            OP_VLOAD:       return $sformatf("VLOAD        d%0d, pool=%0d", ir[26:23], ir[22:21]);
             OP_VLOAD_PAIR:  return $sformatf("VLOAD_PAIR   d%0d, d%0d", ir[26:23], ir[22:19]);
             OP_VSTORE:      return $sformatf("VSTORE       d%0d", ir[26:23]);
             OP_WAIT:        return $sformatf("WAIT         d%0d, mode %0d", ir[26:23], ir[22]);
@@ -455,14 +452,12 @@ module simd_program_tb;
         begin prog[plen] = w; plen = plen + 1; end
     endtask
 
-    // 5 instructions: a complete descriptor
-    task automatic emit_desc(input [3:0] d, input [31:0] ddr, input [1:0] pool, input int len);
+    // 3 instructions: a complete descriptor (the pool comes from the instruction that uses it)
+    task automatic emit_desc(input [3:0] d, input [31:0] ddr, input int len);
         begin
             emit(i_set(OP_SET_DDR_HI, d, ddr[31:16]));
             emit(i_set(OP_SET_DDR_LO, d, ddr[15:0]));
-            emit(i_lbase(d, pool, 16'd0));
-            emit(i_set(OP_SET_VROWS, d, 16'd1));
-            emit(i_set(OP_SET_VLENGTH, d, len[15:0]));
+            emit(i_shape(d, 11'd1, len[10:0]));
         end
     endtask
 
@@ -571,7 +566,8 @@ module simd_program_tb;
     // one A + B program run
     // =========================================================================
     task automatic test_ab(input string name, input int n, input bit use_pair,
-                           input int src_gap, input int sink_lo, input int lite);
+                           input int src_gap, input int sink_lo, input int lite,
+                           input [3:0] da = 4'd0, input [3:0] db = 4'd1, input [3:0] dr = 4'd2);
         logic [31:0] st, v;
         bit          to;
         realtime     t0;
@@ -579,8 +575,8 @@ module simd_program_tb;
         begin
             test_id = test_id + 1;
             $display("\n==== test %0d: %0s ====", test_id, name);
-            $display("     words=%0d  %0s  src_gap=%0d%%  sink_lo=%0d%%  axi-lite stall=%0d%%",
-                     n, use_pair ? "VLOAD_PAIR" : "VLOAD x2 + WAIT", src_gap, sink_lo, lite);
+            $display("     words=%0d  %0s  src_gap=%0d%%  sink_lo=%0d%%  axi-lite stall=%0d%%  desc A=d%0d B=d%0d R=d%0d",
+                     n, use_pair ? "VLOAD_PAIR" : "VLOAD x2 + WAIT", src_gap, sink_lo, lite, da, db, dr);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             stall_in_a = 0; stall_in_b = 0; stall_out = 0;
 
@@ -594,19 +590,19 @@ module simd_program_tb;
             dram[R_BASE/8 + n] = 64'hDEAD_BEEF_DEAD_BEEF;      // guard word: must stay untouched
 
             plen = 0;
-            emit_desc(4'd0, A_BASE, POOL_A, n);
-            emit_desc(4'd1, B_BASE, POOL_B, n);
-            emit_desc(4'd2, R_BASE, POOL_R, n);
+            emit_desc(da, A_BASE, n);
+            emit_desc(db, B_BASE, n);
+            emit_desc(dr, R_BASE, n);
             if (use_pair) begin
-                emit(i_vload_pair(4'd0, 4'd1));
+                emit(i_vload_pair(da, db));
             end else begin
-                emit(i_vload(4'd0));
-                emit(i_vload(4'd1));
-                emit(i_wait(4'd0, 1'b0));       // wait until A is ready
-                emit(i_wait(4'd1, 1'b0));       // wait until B is ready
+                emit(i_vload(da, POOL_A));
+                emit(i_vload(db, POOL_B));
+                emit(i_wait(da, 1'b0));         // wait until A is ready
+                emit(i_wait(db, 1'b0));         // wait until B is ready
             end
-            emit(i_vstore(4'd2));
-            emit(i_wait(4'd2, 1'b1));           // wait until the store finished
+            emit(i_vstore(dr));
+            emit(i_wait(dr, 1'b1));             // wait until the store finished
             print_program(name);
 
             load_program(plen);
@@ -641,6 +637,16 @@ module simd_program_tb;
             if (bad > 8) fail($sformatf("... %0d result mismatches in total", bad));
             if (dram[R_BASE/8 + n] !== 64'hDEAD_BEEF_DEAD_BEEF) fail("write DMA wrote past the end of the result");
             if (bad == 0) $display("     result OK: %0d words, R = A + B", n);
+
+            // descriptors must now record the pool and the BRAM slot chosen at issue
+            if (dut.u_agu.desc_pool[da] !== POOL_A || dut.u_agu.desc_local_base[da] !== {da[1:0], 8'd0})
+                fail($sformatf("d%0d: pool=%0d local_base=%0d, expected pool A base %0d", da,
+                               dut.u_agu.desc_pool[da], dut.u_agu.desc_local_base[da], {da[1:0], 8'd0}));
+            if (dut.u_agu.desc_pool[db] !== POOL_B || dut.u_agu.desc_local_base[db] !== {db[1:0], 8'd0})
+                fail($sformatf("d%0d: pool=%0d local_base=%0d, expected pool B base %0d", db,
+                               dut.u_agu.desc_pool[db], dut.u_agu.desc_local_base[db], {db[1:0], 8'd0}));
+            if (dut.u_agu.desc_pool[dr] !== POOL_R)
+                fail($sformatf("d%0d: pool=%0d, expected the result pool", dr, dut.u_agu.desc_pool[dr]));
             $display("     stall cycles: DMA A back-pressured %0d, DMA B back-pressured %0d, write DMA not ready %0d",
                      stall_in_a, stall_in_b, stall_out);
             repeat (20) @(posedge clk);
@@ -702,28 +708,46 @@ module simd_program_tb;
         test_ab("write DMA random ready down",                   40, 1,    0, 60,  0);
         test_ab("AXI-Lite config channels stall randomly",       24, 1,    0,  0, 60);
         test_ab("everything random",                            128, 0,   40, 50, 40);
-        test_ab("max length (1023 words)",                     1023, 1,   20, 30, 20);
-        for (int t = 0; t < 8; t++)
-            test_ab($sformatf("random #%0d", t), $urandom_range(1, 200), $urandom_range(0, 1),
-                    $urandom_range(0, 70), $urandom_range(0, 80), $urandom_range(0, 60));
+        test_ab("max length (256 words = one slot)",            256, 1,   20, 30, 20);
+        //                                                      words pair gap lo lite  dA   dB   dR
+        test_ab("other ids: A=d5 (slot 1) B=d3 (slot 3) R=d9",    40, 1,    0,  0,  0, 4'd5, 4'd3, 4'd9);
+        test_ab("other ids, separate VLOADs, slot 2 / slot 2",   100, 0,   30, 30,  0, 4'd2, 4'd6, 4'd15);
+        test_ab("ids in the top slot: A=d3 B=d7 R=d11",          256, 1,   10, 10, 10, 4'd3, 4'd7, 4'd11);
+        for (int t = 0; t < 8; t++) begin
+            int ra, rb, rr;
+            ra = $urandom_range(0, 15);
+            do rb = $urandom_range(0, 15); while (rb == ra);
+            do rr = $urandom_range(0, 15); while (rr == ra || rr == rb);
+            test_ab($sformatf("random #%0d (A=d%0d B=d%0d R=d%0d)", t, ra, rb, rr), $urandom_range(1, 200),
+                    $urandom_range(0, 1), $urandom_range(0, 70), $urandom_range(0, 80), $urandom_range(0, 60),
+                    ra[3:0], rb[3:0], rr[3:0]);
+        end
 
         // ---- bad programs ----
+        // the random tests configured arbitrary descriptors: start from an empty table
+        recover_reset();
         plen = 0; emit(32'h0000_0000);                                         // opcode 0 = compute, not implemented
         test_err("illegal opcode", 1, -1);
 
-        plen = 0; emit(i_vload(4'd7));                                         // descriptor never configured
+        plen = 0; emit({OP_REMOVED_LBASE, 27'd0});                             // SET_LBASE was removed
+        test_err("removed SET_LBASE opcode", 1, -1);
+
+        plen = 0; emit(i_vload(4'd7, POOL_A));                                 // descriptor never configured
         test_err("VLOAD of an unconfigured descriptor", 2, -1);
 
-        plen = 0; emit_desc(4'd0, A_BASE, POOL_R, 8); emit(i_vload(4'd0));    // result-pool descriptor used for a load
-        test_err("VLOAD of a result-pool descriptor", 2, -1);
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit(i_vload(4'd0, POOL_R));     // result pool is not a load target
+        test_err("VLOAD into the result pool", 2, -1);
 
-        plen = 0; emit_desc(4'd0, A_BASE, POOL_A, 0); emit(i_vload(4'd0));    // zero length
+        plen = 0; emit_desc(4'd0, A_BASE, 0); emit(i_vload(4'd0, POOL_A));     // zero length
         test_err("VLOAD with zero length", 4, -1);
 
-        plen = 0; emit_desc(4'd0, A_BASE, POOL_A, 2000); emit(i_vload(4'd0)); // longer than the buffer
-        test_err("VLOAD longer than the buffer", 4, -1);
+        plen = 0; emit_desc(4'd0, A_BASE, 257); emit(i_vload(4'd0, POOL_A));   // one word more than a slot
+        test_err("VLOAD longer than a slot (257 words)", 4, -1);
 
-        plen = 0; emit(i_vload(4'd0));
+        plen = 0; emit_desc(4'd0, A_BASE, 2000); emit(i_vload(4'd0, POOL_A));  // far longer than the buffer
+        test_err("VLOAD of 2000 words", 4, -1);
+
+        plen = 0; emit(i_vload(4'd0, POOL_A));
         test_err("INST_COUNT larger than instruction memory", 5, 33);
 
         $display("");

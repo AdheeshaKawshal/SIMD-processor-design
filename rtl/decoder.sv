@@ -7,9 +7,9 @@
 //   pc == inst_count, then wait for all DMA traffic to drain and raise `done`.
 //
 // Supported instructions (encoding: architecture/simd_memory_isa.md)
-//   SET_DDR_HI / SET_DDR_LO / SET_LBASE / SET_VROWS / SET_VLENGTH
+//   SET_DDR_HI / SET_DDR_LO / SET_SHAPE (rows, length)
 //        -> written into the AGU descriptor table through the cfg_* port
-//   VLOAD      d     -> issue request to the AGU (pool of d picks input DMA A or B)
+//   VLOAD      d,pool -> issue request to the AGU (pool field [22:21]: A or B)
 //   VLOAD_PAIR dA,dB -> issue request: input DMA A and B start in the same cycle
 //   VSTORE     d     -> issue request: output DMA (needs a finished result)
 //   WAIT   d,m       -> stalls until descriptor d is ready (m=0) or idle (m=1)
@@ -46,14 +46,16 @@ module decoder #(
     output logic                    cfg_we,
     output logic [DESC_ID_W-1:0]     cfg_desc,
     output logic [2:0]               cfg_field,
-    output logic [1:0]               cfg_pool,
-    output logic [15:0]              cfg_value,
+    output logic [15:0]              cfg_value,      // SET_DDR_HI / SET_DDR_LO
+    output logic [10:0]              cfg_rows,       // SET_SHAPE
+    output logic [10:0]              cfg_length,     // SET_SHAPE
 
     // ---------------- AGU: DMA issue request ----------------
     output logic                    issue_req,     // held until issue_ack or issue_fail
     output logic [1:0]               issue_kind,    // K_VLOAD / K_PAIR / K_VSTORE
     output logic [DESC_ID_W-1:0]     issue_desc_a,
     output logic [DESC_ID_W-1:0]     issue_desc_b,
+    output logic [1:0]               issue_pool,     // VLOAD only: which input pool
     input  logic                    issue_ack,
     input  logic                    issue_fail,
     input  logic [2:0]               issue_fail_code,
@@ -71,9 +73,7 @@ module decoder #(
     // ---------------- opcodes (ISA doc) ----------------
     localparam [4:0] OP_SET_DDR_HI  = 5'b10000;
     localparam [4:0] OP_SET_DDR_LO  = 5'b10001;
-    localparam [4:0] OP_SET_LBASE   = 5'b10010;
-    localparam [4:0] OP_SET_VROWS   = 5'b10011;
-    localparam [4:0] OP_SET_VLENGTH = 5'b10100;
+    localparam [4:0] OP_SET_SHAPE   = 5'b10100;
     localparam [4:0] OP_VLOAD       = 5'b11000;
     localparam [4:0] OP_VLOAD_PAIR  = 5'b11001;
     localparam [4:0] OP_VSTORE      = 5'b11010;
@@ -111,18 +111,20 @@ module decoder #(
     wire [DESC_ID_W-1:0]  f_desc  = ir[26 -: DESC_ID_W];
     wire                  f_mode  = ir[22];
 
-    wire is_set = (opcode >= OP_SET_DDR_HI) && (opcode <= OP_SET_VLENGTH);
+    wire is_set = (opcode == OP_SET_DDR_HI) || (opcode == OP_SET_DDR_LO) || (opcode == OP_SET_SHAPE);
 
-    // SET_* opcodes 5'b10000..5'b10100 map to field 0..4 through opcode[2:0]
-    assign cfg_desc  = f_desc;
-    assign cfg_field = opcode[2:0];
-    assign cfg_pool  = ir[22:21];
-    assign cfg_value = ir[15:0];
+    // SET_* opcodes 5'b10000, 5'b10001, 5'b10100 map to field 0, 1, 4 through opcode[2:0]
+    assign cfg_desc   = f_desc;
+    assign cfg_field  = opcode[2:0];
+    assign cfg_value  = ir[15:0];
+    assign cfg_rows   = ir[21:11];
+    assign cfg_length = ir[10:0];
     assign wait_desc = f_desc;
 
     // VLOAD/VSTORE: desc at [26:23]; VLOAD_PAIR: descA at [26:23], descB at [22:19]
     assign issue_desc_a = f_desc;
     assign issue_desc_b = ir[22 -: DESC_ID_W];
+    assign issue_pool   = ir[22:21];
     assign issue_kind   = (opcode == OP_VLOAD_PAIR) ? K_PAIR   :
                           (opcode == OP_VSTORE)     ? K_VSTORE : K_VLOAD;
 

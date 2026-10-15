@@ -1,0 +1,764 @@
+<mxfile host="app.diagrams.net" agent="claude" pages="5">
+  <diagram id="page1" name="1 Block diagram">
+    <mxGraphModel dx="3096" dy="804" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1000" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="c2" parent="1" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=18;fontStyle=1;html=1;" value="SIMD processor: block diagram (descriptor driven, 3 DMA channels)" vertex="1">
+          <mxGeometry height="30" width="900" x="20" y="10" as="geometry" />
+        </mxCell>
+        <mxCell id="c3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f5f5f5;strokeColor=#666666;html=1;" value="PS (ARM)&lt;br&gt;AXI4-Lite master&lt;br&gt;writes program, INST_COUNT, START" vertex="1">
+          <mxGeometry height="80" width="190" x="-60" y="115" as="geometry" />
+        </mxCell>
+        <mxCell id="c4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" value="Instruction memory&lt;br&gt;32 words&amp;nbsp;" vertex="1">
+          <mxGeometry height="60" width="180" x="260" y="125" as="geometry" />
+        </mxCell>
+        <mxCell id="c5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" value="decoder&lt;br&gt;fetch / decode / execute&lt;div&gt;&lt;br/&gt;&lt;/div&gt;" vertex="1">
+          <mxGeometry height="60" width="180" x="540" y="125" as="geometry" />
+        </mxCell>
+        <mxCell id="c6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#ffe6cc;strokeColor=#d79b00;html=1;" value="AGU&lt;br&gt;Descriptor table (16 entries)&lt;br&gt;ddr_base, rows, length,&lt;br&gt;pool, local_base, status&lt;br&gt;Issue engine: pool, slot, channel" vertex="1">
+          <mxGeometry height="130" width="220" x="520" y="290" as="geometry" />
+        </mxCell>
+        <mxCell id="c7" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#e1d5e7;strokeColor=#9673a6;html=1;" value="DMA config masters&lt;br&gt;(A, B, S)&lt;br&gt;program address, length, start&lt;br&gt;over AXI4-Lite" vertex="1">
+          <mxGeometry height="90" width="220" x="520" y="500" as="geometry" />
+        </mxCell>
+        <mxCell id="U31-Nu5UfjbTiR7eLEGA-1" edge="1" parent="1" source="c8" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;" target="c10" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c8" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f5f5f5;strokeColor=#666666;html=1;" value="AXI DMA A (MM2S)" vertex="1">
+          <mxGeometry height="50" width="170" x="900" y="440" as="geometry" />
+        </mxCell>
+        <mxCell id="c9" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f5f5f5;strokeColor=#666666;html=1;" value="AXI DMA B (MM2S)" vertex="1">
+          <mxGeometry height="50" width="170" x="900" y="520" as="geometry" />
+        </mxCell>
+        <mxCell id="c10" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f5f5f5;strokeColor=#666666;html=1;" value="AXI DMA W (S2MM)" vertex="1">
+          <mxGeometry height="50" width="170" x="900" y="600" as="geometry" />
+        </mxCell>
+        <mxCell id="c11" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f8cecc;strokeColor=#b85450;html=1;" value="DDR&lt;br&gt;vector A, vector B, result R" vertex="1">
+          <mxGeometry height="70" width="170" x="1200" y="510" as="geometry" />
+        </mxCell>
+        <mxCell id="c12" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" value="POOL_A&lt;br&gt;input_buffer&lt;br&gt;4 slots x 256 words" vertex="1">
+          <mxGeometry height="80" width="170" x="900" y="220" as="geometry" />
+        </mxCell>
+        <mxCell id="c13" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" value="POOL_B&lt;br&gt;input_buffer_b&lt;br&gt;4 slots x 256 words" vertex="1">
+          <mxGeometry height="80" width="170" x="900" y="320" as="geometry" />
+        </mxCell>
+        <mxCell id="c14" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" value="POOL_RESULT&lt;br&gt;output_buffer&lt;br&gt;4 slots x 256 words" vertex="1">
+          <mxGeometry height="80" width="170" x="1370" y="280" as="geometry" />
+        </mxCell>
+        <mxCell id="c15" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" value="DPU&lt;br&gt;out[i] = A[i] + B[i]" vertex="1">
+          <mxGeometry height="100" width="150" x="1150" y="270" as="geometry" />
+        </mxCell>
+        <mxCell id="c16" edge="1" parent="1" source="c3" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c4" value="program, START">
+          <mxGeometry relative="1" x="-0.0769" as="geometry">
+            <mxPoint as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="c17" edge="1" parent="1" source="c4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c5" value="instr_data">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c18" edge="1" parent="1" source="c5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c6" value="&lt;br&gt;issue_* (VLOAD, VSTORE)">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c19" edge="1" parent="1" source="c6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c7" value="ddr_base, words, start">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c20" edge="1" parent="1" source="c7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c8" value="AXI-Lite">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="630" y="470" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="c22" edge="1" parent="1" source="c7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c10" value="AXI-Lite">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="630" y="625" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="c24" edge="1" parent="1" source="c11" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;dashed=1;" target="c9" value="read">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c25" edge="1" parent="1" source="c10" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;dashed=1;" target="c11" value="write">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c28" edge="1" parent="1" source="c12" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c15" value="A words">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c29" edge="1" parent="1" source="c13" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c15" value="B words">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c30" edge="1" parent="1" source="c15" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c14" value="result">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c31" edge="1" parent="1" source="c14" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c10" value="AXI-Stream (FIFO)">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1415" y="640" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="c32" edge="1" parent="1" source="c6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;exitX=1;exitY=0.2;" target="c12" value="local_base (slot)">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page2" name="2 Descriptor table">
+    <mxGraphModel dx="1400" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1000" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="c2" value="Descriptor table (inside the AGU): 16 entries, the descriptor id is the vector register name" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=18;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="10" width="1200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c3" value="Field" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="60" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c4" value="Width" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="60" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c5" value="Written by" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="60" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c6" value="When" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="60" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c7" value="Meaning" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="60" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c8" value="ddr_base" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="94" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c9" value="32" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="94" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c10" value="SET_DDR_HI / SET_DDR_LO" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="94" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c11" value="setup" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="94" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c12" value="DRAM byte address of the vector" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="94" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c13" value="rows" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="128" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c14" value="11" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="128" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c15" value="SET_SHAPE" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="128" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c16" value="setup" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="128" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c17" value="number of rows (1 for a vector)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="128" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c18" value="length" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="162" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c19" value="11" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="162" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c20" value="SET_SHAPE" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="162" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c21" value="setup" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="162" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c22" value="words per row" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="162" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c23" value="pool" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="196" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c24" value="2" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="196" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c25" value="AGU (hardware)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="196" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c26" value="issue" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="196" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c27" value="A, B or RESULT, implied by the instruction" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="196" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c28" value="local_base" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="230" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c29" value="10" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="230" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c30" value="AGU (hardware)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="230" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c31" value="issue" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="230" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c32" value="start word in the pool: id[1:0] * 256" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="230" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c33" value="valid" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="264" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c34" value="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="264" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c35" value="AGU (hardware)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="264" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c36" value="SET_SHAPE" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="264" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c37" value="descriptor is configured" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="264" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c38" value="pending" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="298" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c39" value="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="298" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c40" value="AGU (hardware)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="298" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c41" value="load issue / done" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="298" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c42" value="a load is in flight" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="298" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c43" value="ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="332" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c44" value="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="332" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c45" value="AGU (hardware)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="332" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c46" value="load done" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="332" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c47" value="data is in the BRAM" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="332" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c48" value="busy" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="366" width="130" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c49" value="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="150" y="366" width="70" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c50" value="AGU (hardware)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="220" y="366" width="230" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c51" value="store issue / done" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="366" width="170" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c52" value="a store is in flight" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="620" y="366" width="420" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="c53" value="Blue: set by SET_* instructions.  Orange: written by the AGU.   Global flag: result_dirty (set by compute_done, cleared by VSTORE).&lt;br&gt;Transfer size = rows * length, must be 1..256 words, otherwise ERR_BOUNDS." style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=12;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="410" width="1040" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="c54" value="Pool BRAM split into slots (each pool: 1024 words x 64 bit)" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="60" width="500" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c55" value="slot 0&lt;br&gt;words 0..255&lt;br&gt;used by ids with id[1:0] = 0&lt;br&gt;(d0, d4, d8, d12)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="100" width="330" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="c56" value="slot 1&lt;br&gt;words 256..511&lt;br&gt;used by ids with id[1:0] = 1&lt;br&gt;(d1, d5, d9, d13)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="180" width="330" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="c57" value="slot 2&lt;br&gt;words 512..767&lt;br&gt;used by ids with id[1:0] = 2&lt;br&gt;(d2, d6, d10, d14)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="260" width="330" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="c58" value="slot 3&lt;br&gt;words 768..1023&lt;br&gt;used by ids with id[1:0] = 3&lt;br&gt;(d3, d7, d11, d15)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="340" width="330" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="c59" value="local_base(id) = id[1:0] * 256&lt;br&gt;A vector is at most 256 words.&lt;br&gt;Two live descriptors that share id[1:0] in the same pool overlap: the programmer avoids that." style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=12;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1150" y="430" width="450" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="c60" value="Lifecycle of a descriptor" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="470" width="400" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c61" value="1  SET_DDR_HI / SET_DDR_LO / SET_SHAPE&lt;br&gt;ddr_base, rows, length written&lt;br&gt;valid = 1, ready = 0" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="510" width="280" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="c62" value="2  VLOAD / VLOAD_PAIR / VSTORE issued&lt;br&gt;AGU writes pool, local_base&lt;br&gt;pending = 1 (load) or busy = 1 (store)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#ffe6cc;strokeColor=#d79b00;html=1;" vertex="1" parent="1">
+          <mxGeometry x="350" y="510" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="c63" value="3  DMA finishes&lt;br&gt;load: pending = 0, ready = 1&lt;br&gt;store: busy = 0" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="700" y="510" width="260" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="c64" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c61" target="c62">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c65" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c62" target="c63">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page3" name="3 Decoder flow">
+    <mxGraphModel dx="1410" dy="812" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1500" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="c2" parent="1" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=18;fontStyle=1;html=1;" value="Instruction flow: decoder state machine" vertex="1">
+          <mxGeometry height="30" width="800" x="20" y="10" as="geometry" />
+        </mxCell>
+        <mxCell id="c3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f5f5f5;strokeColor=#666666;html=1;" value="S_IDLE&lt;br&gt;wait for START&lt;br&gt;INST_COUNT = 0: done&lt;br&gt;&amp;gt; 32: ERR_OVERRUN" vertex="1">
+          <mxGeometry height="90" width="190" x="40" y="120" as="geometry" />
+        </mxCell>
+        <mxCell id="c4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" value="S_FETCH&lt;br&gt;ir = instr_mem[pc]" vertex="1">
+          <mxGeometry height="70" width="180" x="330" y="120" as="geometry" />
+        </mxCell>
+        <mxCell id="c5" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" value="S_EXEC&lt;br&gt;decode the opcode" vertex="1">
+          <mxGeometry height="70" width="180" x="610" y="120" as="geometry" />
+        </mxCell>
+        <mxCell id="c6" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#ffe6cc;strokeColor=#d79b00;html=1;" value="S_ISSUE&lt;br&gt;hold issue_req until the AGU&lt;br&gt;accepts (ack) or rejects (fail)" vertex="1">
+          <mxGeometry height="80" width="250" x="900" y="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c7" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#ffe6cc;strokeColor=#d79b00;html=1;" value="S_WAIT&lt;br&gt;ready (mode 0) or&lt;br&gt;not pending / busy (mode 1)" vertex="1">
+          <mxGeometry height="80" width="250" x="900" y="200" as="geometry" />
+        </mxCell>
+        <mxCell id="c8" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" value="S_DRAIN&lt;br&gt;last instruction issued:&lt;br&gt;wait for no load / store in flight" vertex="1">
+          <mxGeometry height="80" width="250" x="610" y="360" as="geometry" />
+        </mxCell>
+        <mxCell id="c9" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#f8cecc;strokeColor=#b85450;html=1;" value="ERROR&lt;br&gt;latch err_code, busy = 0&lt;br&gt;back to S_IDLE" vertex="1">
+          <mxGeometry height="80" width="220" x="330" y="360" as="geometry" />
+        </mxCell>
+        <mxCell id="c10" edge="1" parent="1" source="c3" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c4" value="START, pc = 0">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c11" edge="1" parent="1" source="c4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c5" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c12" edge="1" parent="1" source="c5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;exitX=0.5;exitY=0;entryX=0.5;entryY=0;" target="c4" value="SET_DDR_HI / LO / SHAPE:&#xa;write AGU table, pc + 1">
+          <mxGeometry relative="1" x="-0.0625" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="700" y="100" />
+              <mxPoint x="420" y="100" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="c13" edge="1" parent="1" source="c5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c6" value="VLOAD / VLOAD_PAIR / VSTORE">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c14" edge="1" parent="1" source="c5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" target="c7" value="WAIT">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c15" edge="1" parent="1" source="c6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;exitX=0.5;exitY=0;entryX=0.8;entryY=0;" target="c4" value="ack: pc + 1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c16" edge="1" parent="1" source="c7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;exitX=0.5;exitY=1;entryX=0.8;entryY=1;" target="c4" value="condition true: pc + 1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c17" edge="1" parent="1" source="c5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;exitX=0.5;exitY=1;entryX=0.3;entryY=0;" target="c8" value="pc + 1 == INST_COUNT">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c18" edge="1" parent="1" source="c8" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" target="c3" value="quiet: DONE = 1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c19" edge="1" parent="1" source="c6" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;dashed=1;exitX=1;exitY=0.5;entryX=0.5;entryY=1;" target="c9" value="fail: ERR_DESC / ERR_BOUNDS">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c20" edge="1" parent="1" source="c5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;dashed=1;exitX=0;exitY=1;entryX=0.8;entryY=0;" target="c9" value="unknown opcode: ERR_ILLEGAL_OP">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c21" parent="1" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=12;html=1;" value="A DMA error in any state raises ERR_DMA.  Only the first error is latched; CLR_ERR clears it.&lt;br&gt;Load / store issue is non-blocking: the decoder moves on as soon as the AGU accepts the request.&lt;br&gt;Instruction memory is write-protected while the processor is BUSY." vertex="1">
+          <mxGeometry height="70" width="900" x="40" y="520" as="geometry" />
+        </mxCell>
+        <mxCell id="c22" parent="1" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" value="AGU issue rules" vertex="1">
+          <mxGeometry height="24" width="400" x="40" y="620" as="geometry" />
+        </mxCell>
+        <mxCell id="c23" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" value="Instruction" vertex="1">
+          <mxGeometry height="32" width="180" x="40" y="650" as="geometry" />
+        </mxCell>
+        <mxCell id="c24" parent="1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" value="Accepted when" vertex="1">
+          <mxGeometry height="32" width="760" x="220" y="650" as="geometry" />
+        </mxCell>
+        <mxCell id="c25" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" value="VLOAD d, pool" vertex="1">
+          <mxGeometry height="32" width="180" x="40" y="682" as="geometry" />
+        </mxCell>
+        <mxCell id="c26" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" value="d valid, pool is A or B, 1..256 words, that load channel not pending" vertex="1">
+          <mxGeometry height="32" width="760" x="220" y="682" as="geometry" />
+        </mxCell>
+        <mxCell id="c27" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" value="VLOAD_PAIR dA, dB" vertex="1">
+          <mxGeometry height="32" width="180" x="40" y="714" as="geometry" />
+        </mxCell>
+        <mxCell id="c28" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" value="both valid, both 1..256 words, channels A and B both free (start together)" vertex="1">
+          <mxGeometry height="32" width="760" x="220" y="714" as="geometry" />
+        </mxCell>
+        <mxCell id="c29" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" value="VSTORE d" vertex="1">
+          <mxGeometry height="32" width="180" x="40" y="746" as="geometry" />
+        </mxCell>
+        <mxCell id="c30" parent="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" value="d valid, 1..256 words, result_dirty set, write channel not busy" vertex="1">
+          <mxGeometry height="32" width="760" x="220" y="746" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page4" name="4 Instructions">
+    <mxGraphModel dx="1400" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1000" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="c2" value="Instruction set (32-bit): [31:27] opcode | [26:23] descriptor | [22:0] operands" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=18;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="10" width="1200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c3" value="Instruction" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="60" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c4" value="Opcode" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="60" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c5" value="Fields" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="60" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c6" value="Effect" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="60" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c7" value="SET_DDR_HI" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="100" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c8" value="10000" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="100" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c9" value="desc [26:23], value [15:0]" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="100" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c10" value="ddr_base[31:16] = value, clears ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="100" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c11" value="SET_DDR_LO" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="140" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c12" value="10001" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="140" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c13" value="desc [26:23], value [15:0]" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="140" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c14" value="ddr_base[15:0] = value, clears ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="140" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c15" value="SET_SHAPE" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="180" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c16" value="10100" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="180" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c17" value="desc [26:23], rows [21:11], length [10:0]" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="180" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c18" value="sets rows and length, valid = 1, clears ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#dae8fc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="180" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c19" value="VLOAD" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="220" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c20" value="11000" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="220" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c21" value="desc [26:23], pool [22:21] (00 = A, 01 = B)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="220" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c22" value="DDR to the pool at local_base; writes pool, local_base; pending, then ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="220" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c23" value="VLOAD_PAIR" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="260" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c24" value="11001" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="260" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c25" value="descA [26:23], descB [22:19]" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="260" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c26" value="both input DMAs start together: descA to POOL_A, descB to POOL_B" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="260" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c27" value="VSTORE" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="300" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c28" value="11010" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="300" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c29" value="desc [26:23]" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="300" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c30" value="waits for result_dirty, drains POOL_RESULT to ddr_base, busy until done" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#d5e8d4;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="300" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c31" value="WAIT" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="340" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c32" value="11101" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="340" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c33" value="desc [26:23], mode [22]" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="340" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c34" value="stall until ready (0) or not pending / busy (1)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#ffe6cc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="340" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c35" value="compute, SET_SCALAR_*, SLOAD, SSTORE" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#eeeeee;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="380" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c36" value="other" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#eeeeee;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="380" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c37" value="-" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#eeeeee;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="380" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c38" value="not implemented: ERR_ILLEGAL_OP" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#eeeeee;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="380" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c39" value="SET_LBASE, SET_VROWS (removed)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#f8cecc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="420" width="250" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c40" value="10010, 10011" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#f8cecc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="270" y="420" width="120" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c41" value="-" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#f8cecc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="420" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c42" value="removed: pool is implied, local_base comes from the id; ERR_ILLEGAL_OP" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;fillColor=#f8cecc;html=1;" vertex="1" parent="1">
+          <mxGeometry x="810" y="420" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c43" value="Error codes" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="480" width="300" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c44" value="Code" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="510" width="60" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c45" value="Name" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="510" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c46" value="Cause" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="510" width="600" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c47" value="1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="540" width="60" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c48" value="ERR_ILLEGAL_OP" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="540" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c49" value="unknown or unimplemented opcode" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="540" width="600" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c50" value="2" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="570" width="60" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c51" value="ERR_DESC" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="570" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c52" value="descriptor not configured, or VLOAD into the result pool" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="570" width="600" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c53" value="3" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="600" width="60" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c54" value="ERR_DMA" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="600" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c55" value="a DMA config master reported an error" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="600" width="600" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c56" value="4" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="630" width="60" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c57" value="ERR_BOUNDS" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="630" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c58" value="rows * length is 0 or above 256" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="630" width="600" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c59" value="5" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="660" width="60" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c60" value="ERR_OVERRUN" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="80" y="660" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c61" value="INST_COUNT larger than the instruction memory" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="660" width="600" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c62" value="Pool chosen by the instruction" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="480" width="500" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c63" value="Instruction" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="510" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c64" value="Pool" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="510" width="400" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c65" value="VLOAD d, pool" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="540" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c66" value="from the pool field (A or B)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="540" width="400" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c67" value="VLOAD_PAIR dA, dB" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="570" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c68" value="dA to POOL_A, dB to POOL_B" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="570" width="400" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c69" value="VSTORE d" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="600" width="200" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c70" value="POOL_RESULT" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="600" width="400" height="30" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page5" name="5 Data flow">
+    <mxGraphModel dx="1400" dy="900" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1100" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="c2" value="Data flow of the A + B program (16 words)" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=18;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="10" width="900" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="c3" value="Program (12 instructions)&lt;br&gt;SET_DDR_HI / LO / SHAPE  d0 (A)&lt;br&gt;SET_DDR_HI / LO / SHAPE  d1 (B)&lt;br&gt;SET_DDR_HI / LO / SHAPE  d2 (R)&lt;br&gt;VLOAD_PAIR d0, d1&lt;br&gt;VSTORE d2&lt;br&gt;WAIT d2, mode 1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="60" width="330" height="160" as="geometry" />
+        </mxCell>
+        <mxCell id="c4" value="1  Setup&lt;br&gt;the AGU table holds ddr_base, rows, length&lt;br&gt;for d0, d1, d2 (valid = 1)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="60" width="300" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="c5" value="2  VLOAD_PAIR d0, d1&lt;br&gt;AGU: d0 to pool A slot 0 (base 0)&lt;br&gt;d1 to pool B slot 1 (base 256)&lt;br&gt;both DMAs start together" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#ffe6cc;strokeColor=#d79b00;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="170" width="300" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="c6" value="3  Loads&lt;br&gt;DDR to DMA A to POOL_A&lt;br&gt;DDR to DMA B to POOL_B&lt;br&gt;pending = 0, ready = 1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="300" width="300" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="c7" value="4  Compute&lt;br&gt;both inputs filled: DPU reads A[i], B[i]&lt;br&gt;writes A[i] + B[i] into POOL_RESULT&lt;br&gt;compute_done -&amp;gt; result_dirty = 1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="430" width="300" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="c8" value="5  VSTORE d2&lt;br&gt;AGU latches ddr_base, words, result base&lt;br&gt;output buffer drains through the FIFO&lt;br&gt;to the write DMA, then DDR" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#ffe6cc;strokeColor=#d79b00;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="560" width="300" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="c9" value="6  Finish&lt;br&gt;store done: busy = 0&lt;br&gt;decoder DRAIN: DONE = 1&lt;br&gt;PS reads the result from DDR" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="450" y="690" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="c10" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c3" target="c4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c11" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c4" target="c5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c12" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c5" target="c6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c13" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c6" target="c7">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c14" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c7" target="c8">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c15" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c8" target="c9">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c16" value="Descriptor state" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="60" width="400" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c17" value="id" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="90" width="70" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c18" value="pool" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="920" y="90" width="90" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c19" value="local_base" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="90" width="110" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c20" value="after setup" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1120" y="90" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c21" value="after run" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#dae8fc;strokeColor=#6c8ebf;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="90" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c22" value="d0" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="122" width="70" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c23" value="A" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="920" y="122" width="90" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c24" value="0" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="122" width="110" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c25" value="valid" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1120" y="122" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c26" value="ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="122" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c27" value="d1" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="154" width="70" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c28" value="B" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="920" y="154" width="90" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c29" value="256" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="154" width="110" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c30" value="valid" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1120" y="154" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c31" value="ready" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="154" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c32" value="d2" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="186" width="70" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c33" value="RESULT" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="920" y="186" width="90" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c34" value="0 (res_base)" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="186" width="110" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c35" value="valid" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1120" y="186" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c36" value="busy = 0" style="rounded=0;whiteSpace=wrap;html=1;align=left;spacingLeft=6;fillColor=#ffffff;strokeColor=#999999;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1240" y="186" width="120" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="c37" value="Memory view" style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=14;fontStyle=1;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="260" width="400" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c38" value="POOL_A&lt;br&gt;slot 0: vector A" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="300" width="200" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="c39" value="POOL_B&lt;br&gt;slot 1: vector B" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="390" width="200" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="c40" value="POOL_RESULT&lt;br&gt;slot 0: A + B" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#d5e8d4;strokeColor=#82b366;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1250" y="345" width="200" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="c41" value="DPU&lt;br&gt;A + B" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fillColor=#fff2cc;strokeColor=#d6b656;html=1;" vertex="1" parent="1">
+          <mxGeometry x="1085" y="345" width="120" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="c42" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c38" target="c41">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c43" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c39" target="c41">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c44" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;labelBackgroundColor=default;fontSize=11;" edge="1" parent="1" source="c41" target="c40">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="c45" value="Current limit: there is no compute instruction with its own source and destination ids yet.&lt;br&gt;The implicit A + B writes its result at the slot of the input-A descriptor, and VSTORE reads it from there." style="text;html=1;strokeColor=none;fillColor=none;whiteSpace=wrap;verticalAlign=top;align=left;fontSize=12;html=1;" vertex="1" parent="1">
+          <mxGeometry x="850" y="500" width="700" height="60" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

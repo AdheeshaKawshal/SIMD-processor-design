@@ -1,97 +1,113 @@
+/*
+ * Simple SIMD processor test (Zybo Z7 / Zynq-7000).
+ *
+ * Writes a small program (raw instruction words built from opcodes) into the
+ * instruction memory, runs it, and prints the result stored in DDR.
+ *
+ *   R[i] = A[i] + B[i]      (64-bit words)
+ *
+ * Instruction format:  [31:27] opcode | [26:23] descriptor | [22:0] operands
+ */
 #include "xil_io.h"
 #include "xil_cache.h"
 #include "xil_printf.h"
 #include "xil_types.h"
 
-#define REG            0x40000000
+#define REG             0x40000000u     /* base address of S_AXI of SIMD_top */
+#define PROC_CTRL       0x80            /* bit0 START, bit3 CLR_ERR */
+#define PROC_STATUS     0x84            /* bit0 idle, bit1 busy, bit2 done, bit3 error */
+#define PROC_INST_COUNT 0x88
+#define PROC_ERR_CODE   0x90
+#define INSTR_BASE      0x800
 
-#define RD_CONTROL     0x00
-#define RD_SRC_ADDR    0x04
-#define RD_LENGTH      0x08   // bytes
-#define RD_STATUS      0x0C   // bit0 DONE, bit2 ERR
-#define WR_DST_ADDR    0x14
-#define WR_LENGTH      0x18
-#define WR_STATUS      0x1C
-#define COMPUTE_STATUS 0x20
+/* opcodes */
+#define SET_DDR_HI      0x10u
+#define SET_DDR_LO      0x11u
+#define SET_LBASE       0x12u
+#define SET_VROWS       0x13u
+#define SET_VLENGTH     0x14u
+#define VLOAD_PAIR      0x19u
+#define VSTORE          0x1Au
+#define WAIT            0x1Du
 
-#define RX_BASE        0x40   // regs 16..23: first 8 S_AXIS beats (low 32 bits)
-#define RX_N           8
+/* DDR buffers */
+#define A_ADDR          0x10000000u
+#define B_ADDR          0x10100000u
+#define R_ADDR          0x11000000u
+#define N               16              /* number of 64-bit words */
 
-#define ST_DONE 0x1
-#define ST_ERR  0x4
+#define W(o, v)  Xil_Out32(REG + (o), (v))
+#define R(o)     Xil_In32(REG + (o))
 
-#define SRC_ADDR 0x10000000
-#define DST_ADDR 0x11000000
-#define MARKER   0xDEADBEEFDEADBEEFULL
-#define N        16           // number of 64-bit elements
+/* instruction = opcode, descriptor, operand */
+#define INSTR(op, d, x)  (((op) << 27) | ((d) << 23) | (x))
 
-#define W(o,v)  Xil_Out32(REG + (o), (v))
-#define R(o)    Xil_In32(REG + (o))
-
-static void p64(u64 v) { xil_printf("%08x%08x", (u32)(v >> 32), (u32)v); }
-
-// Wait for DONE (bit0); returns 0 on success, -1 on error/timeout.
-static int wait_done(u32 off, const char *name)
-{
-    for (u32 t = 0; t < 2000000; t++) {
-        u32 s = R(off);
-        if (s & ST_DONE) return 0;
-        if ((off == RD_STATUS || off == WR_STATUS) && (s & ST_ERR)) {
-            xil_printf("%s ERROR status=%08x\r\n", name, s);
-            return -1;
-        }
-    }
-    xil_printf("%s TIMEOUT\r\n", name);
-    return -1;
-}
+/* pool = which DMA the descriptor uses: 0 = A, 1 = B, 2 = result */
+#define LBASE(d, pool)   INSTR(SET_LBASE, d, (pool) << 21)
 
 int main(void)
 {
-    volatile u64 *src = (u64 *)SRC_ADDR;
-    volatile u64 *dst = (u64 *)DST_ADDR;
-    u32 len = N * 8;
+    volatile u64 *a = (u64 *)A_ADDR;
+    volatile u64 *b = (u64 *)B_ADDR;
+    volatile u64 *r = (u64 *)R_ADDR;
 
-    xil_printf("\r\n--- SIMD copy test (%d elements) ---\r\n", N);
+    /* the program: d0 = A, d1 = B, d2 = result */
+    const u32 prog[] = {
+        /* d0: vector A */
+        INSTR(SET_DDR_HI,  0, A_ADDR >> 16),
+        INSTR(SET_DDR_LO,  0, A_ADDR & 0xFFFF),
+        LBASE(0, 0),
+        INSTR(SET_VROWS,   0, 1),
+        INSTR(SET_VLENGTH, 0, N),
+        /* d1: vector B */
+        INSTR(SET_DDR_HI,  3, B_ADDR >> 16),
+        INSTR(SET_DDR_LO,  3, B_ADDR & 0xFFFF),
+        LBASE(3, 1),
+        INSTR(SET_VROWS,   3, 1),
+        INSTR(SET_VLENGTH, 3, N),
+        /* d2: result */
+        INSTR(SET_DDR_HI,  2, R_ADDR >> 16),
+        INSTR(SET_DDR_LO,  2, R_ADDR & 0xFFFF),
+        LBASE(2, 2),
+        INSTR(SET_VROWS,   2, 1),
+        INSTR(SET_VLENGTH, 2, N),
+        /* run */
+        (VLOAD_PAIR << 27) | (0 << 23) | (3 << 19),   /* load A (d0) and B (d1) */
+        INSTR(VSTORE, 2, 0),                          /* store result (d2) */
+        (WAIT << 27) | (2 << 23) | (1 << 22),         /* wait for the store to finish */
+    };
+    const int count = sizeof(prog) / sizeof(prog[0]);
 
+    /* input data, clear the result */
     for (int i = 0; i < N; i++) {
-        src[i] = ((u64)(0x5A000000u + i) << 32) | (u32)(0xA5FFFF00u + i * 3);
-        dst[i] = MARKER;
+        a[i] = i;
+        b[i] = 100 + i;
+        r[i] = 0;
     }
-    Xil_DCacheFlushRange(SRC_ADDR, len);
-    Xil_DCacheFlushRange(DST_ADDR, len);
+    Xil_DCacheFlushRange(A_ADDR, N * 8);
+    Xil_DCacheFlushRange(B_ADDR, N * 8);
+    Xil_DCacheFlushRange(R_ADDR, N * 8);
 
-    W(RD_SRC_ADDR, SRC_ADDR);  W(RD_LENGTH, len);
-    W(WR_DST_ADDR, DST_ADDR);  W(WR_LENGTH, len);
-    W(RD_CONTROL, 1);
+    /* write program, start, wait */
+    for (int i = 0; i < count; i++)
+        W(INSTR_BASE + 4 * i, prog[i]);
+    W(PROC_INST_COUNT, count);
+    W(PROC_CTRL, 1);
 
-    if (wait_done(RD_STATUS,      "READ DMA") ||
-        wait_done(COMPUTE_STATUS, "COMPUTE")  ||
-        wait_done(WR_STATUS,      "WRITE DMA")) {
-        xil_printf("aborted\r\n");
+    u32 st;
+    do { st = R(PROC_STATUS); } while (!(st & 0xC));   /* DONE or ERROR */
+
+    if (st & 0x8) {
+        xil_printf("ERROR, code %d\r\n", R(PROC_ERR_CODE));
+        W(PROC_CTRL, 0x8);
         while (1);
     }
 
-    Xil_DCacheInvalidateRange(DST_ADDR, len);
+    /* the result is in DDR at R_ADDR */
+    Xil_DCacheInvalidateRange(R_ADDR, N * 8);
+    for (int i = 0; i < N; i++)
+        xil_printf("R[%d] = %d   (A=%d + B=%d)\r\n",
+                   i, (u32)r[i], (u32)a[i], (u32)b[i]);
 
-    int errors = 0;
-    for (int i = 0; i < N; i++) {
-        u64 exp = src[i], got = dst[i];
-        xil_printf("[%02d] exp=", i); p64(exp);
-        xil_printf(" got=");          p64(got);
-        if (exp == got) xil_printf("  MATCH\r\n");
-        else          { xil_printf("  MISMATCH\r\n"); errors++; }
-    }
-
-    xil_printf("Result: %d/%d match, %d mismatch -> %s\r\n",
-               N - errors, N, errors, errors ? "FAIL" : "PASS");
-
-    // First 8 beats seen on the input stream (low 32 bits), captured in RTL
-    xil_printf("\r\nS_AXIS capture (low 32 bits of first %d beats):\r\n", RX_N);
-    for (int k = 0; k < RX_N; k++) {
-        u32 exp = (u32)src[k];
-        u32 got = R(RX_BASE + 4 * k);
-        xil_printf("[%d] exp=%08x got=%08x  %s\r\n", k, exp, got,
-                   exp == got ? "MATCH" : "MISMATCH");
-    }
     while (1);
 }

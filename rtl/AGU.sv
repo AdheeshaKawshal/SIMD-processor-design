@@ -5,39 +5,57 @@
 // Descriptor table + DMA issue engine. All three DMA channels are controlled
 // from here, driven only by what the decoder executes (SET_* / VLOAD / VSTORE).
 //
-//  * 16 descriptors. The decoder writes { ddr_base, rows, length } (SET_* instructions);
-//    the AGU fills in { pool, local_base } when a transfer is issued:
-//        { pool, local_base, ddr_base, rows, length } + { valid, pending, ready, busy }
+//  * 16 descriptors = vector / matrix registers. The program writes
+//        SET_DDR_HI/LO  ddr_base   DRAM address of the first element
+//        SET_SHAPE      rows, cols (16-bit elements; a row is padded to whole 64-bit words)
+//        SET_LBASE      lbase      BRAM word address where the data starts (manual placement);
+//                                  it is an address only, the size comes from SET_SHAPE
+//        SET_STRIDE     stride     DRAM row pitch in 64-bit words (0 = rows are contiguous)
+//    The hardware derives and keeps
+//        words = rows * ceil(cols / 4)   footprint in BRAM words
+//    and the status bits { valid, pending, ready, busy, computing, shape_busy }.
+//  * words is computed ONCE, when SET_SHAPE runs, by a shared shift-and-add unit
+//    (no multiplier / DSP): one cycle per bit of `rows`, and it stops early as soon as
+//    the total exceeds the buffer depth (the descriptor is then flagged out-of-bounds).
+//    While it runs the descriptor is `shape_busy`; an instruction that uses it waits.
 //  * The pool is implied by the instruction that uses the descriptor:
 //        VLOAD d,pool  -> pool A or B, from the instruction's pool field
 //        VLOAD_PAIR    -> descriptor A goes to pool A, descriptor B to pool B
-//        VSTORE        -> result pool
+//        VSTORE        -> result pool (only a compute result, see the DFU)
 //    and selects the DMA channel:
 //        POOL_A      (00) -> channel A : read DMA 0 -> input_buffer A
 //        POOL_B      (01) -> channel B : read DMA 1 -> input_buffer B
 //        POOL_RESULT (10) -> channel S : output_buffer -> write DMA
-//  * The descriptor id is the vector register name: each pool is split into
-//    SLOT_WORDS-word slots and local_base = slot(id) * SLOT_WORDS, with
-//    slot(id) = id[1:0]. A vector therefore holds at most SLOT_WORDS words.
-//    The result of a compute is placed at `res_base` (see SIMD_wrapper.sv).
+//  * Placement is the programmer's: a descriptor occupies [lbase, lbase + words) of the
+//    buffer of its pool. The AGU only checks lbase + words <= buffer depth, and holds a
+//    request back while its region overlaps what the running compute (or a running store)
+//    is using. Overlap between two idle descriptors is allowed on purpose (buffer reuse).
+//  * Tiles: with a stride the descriptor is a tile of a bigger DRAM matrix. A load / store is then
+//    sequenced row by row: one DMA transaction of cols_words words per tile row, the DRAM address
+//    advancing by the pitch (an add, no multiply) and the BRAM address by cols_words, so the tile
+//    is packed in the BRAM. Without a stride (0, or stride == cols_words, or a single row) the
+//    whole footprint moves in one transaction. A row starts only when the previous one is complete.
 //  * Issue engine: the decoder presents one request (VLOAD / VLOAD_PAIR / VSTORE)
 //    and holds it until `issue_ack` (accepted this cycle) or `issue_fail`
 //    (bad descriptor or transfer size). A request is accepted only when every
 //    channel it needs is free; VLOAD_PAIR starts channel A and B in the same cycle.
-//  * On accept, the descriptor's DRAM base and word count (rows * length) are
-//    latched per channel, so the cfg masters see stable values during the
-//    transfer, and a one-cycle start pulse is generated for the channel.
+//  * On accept, the descriptor's DRAM base, word count and BRAM base are latched per
+//    channel, so the cfg masters see stable values during the transfer, and a one-cycle
+//    start pulse is generated for the channel.
 //  * Hardware-maintained status bits per descriptor:
 //        valid    set by SET_SHAPE
 //        pending  a load is in flight    (set at issue, cleared at in_*_done)
-//        ready    the load has completed (set at in_*_done, cleared on re-config / new load)
+//        ready    the data is in the BRAM (set at in_*_done / compute done, cleared on re-config / new load)
 //        busy     a store is in flight   (set at issue, cleared at wr_done)
-//    plus one global `result_dirty` (compute finished, result not stored yet).
+//        computing the DFU is producing this descriptor (set at compute start, cleared at done)
+//  * The DFU reads srcA / srcB / dst through the look_* / l?_* ports and reports
+//    compute start / done (dfu_go / dfu_done).
 //////////////////////////////////////////////////////////////////////////////////
 module AGU #(
     parameter ADDR_WIDTH     = 32,   // DRAM address width
     parameter DESC_ID_W      = 4,    // 16 descriptors
-    parameter MEM_ADDR_WIDTH = 10    // input/output buffer depth = 2**MEM_ADDR_WIDTH words
+    parameter MEM_ADDR_WIDTH = 10,   // input/output buffer depth = 2**MEM_ADDR_WIDTH words
+    parameter WORDS_W        = MEM_ADDR_WIDTH + 1   // a full-depth transfer needs one more bit
 )(
     input  logic                        clk,
     input  logic                        rst_n,
@@ -46,12 +64,13 @@ module AGU #(
     input  logic                        cfg_we,
     input  logic [DESC_ID_W-1:0]         cfg_desc,
     input  logic [2:0]                   cfg_field,       // FIELD_*
-    input  logic [15:0]                  cfg_value,       // FIELD_DDR_HI / FIELD_DDR_LO
-    input  logic [10:0]                  cfg_rows,        // FIELD_SHAPE
-    input  logic [10:0]                  cfg_length,      // FIELD_SHAPE
+    input  logic [15:0]                  cfg_value,       // SET_DDR_HI / SET_DDR_LO / SET_LBASE
+    input  logic [10:0]                  cfg_rows,        // SET_SHAPE
+    input  logic [10:0]                  cfg_cols,        // SET_SHAPE
+    output logic                        cfg_busy,        // the footprint unit is running: SET_SHAPE must wait
 
     // ---------------- DMA issue request (from decoder) ----------------
-    input  logic                        flags_clr,       // new program: clear pending/busy/ready/dirty
+    input  logic                        flags_clr,       // new program: clear pending/busy/ready/computing
     input  logic                        issue_req,       // held by the decoder until ack or fail
     input  logic [1:0]                   issue_kind,      // K_VLOAD / K_PAIR / K_VSTORE
     input  logic [DESC_ID_W-1:0]         issue_desc_a,    // VLOAD / VSTORE desc, or the pool-A desc of a pair
@@ -64,17 +83,61 @@ module AGU #(
 
     // ---------------- per-channel DMA parameters (latched at issue) ----------------
     output logic  [ADDR_WIDTH-1:0]        cha_ddr_base,    // channel A: Input A DMA
-    output logic  [MEM_ADDR_WIDTH-1:0]    cha_words,
+    output logic  [WORDS_W-1:0]           cha_words,
     output logic  [ADDR_WIDTH-1:0]        chb_ddr_base,    // channel B: Input B DMA
-    output logic  [MEM_ADDR_WIDTH-1:0]    chb_words,
+    output logic  [WORDS_W-1:0]           chb_words,
     output logic  [ADDR_WIDTH-1:0]        st_ddr_base,     // channel S: Output DMA
-    output logic  [MEM_ADDR_WIDTH-1:0]    st_words,
+    output logic  [WORDS_W-1:0]           st_words,
 
     // ---------------- per-channel BRAM start address (latched at issue) ----------------
     output logic  [MEM_ADDR_WIDTH-1:0]    cha_base,        // first word in input_buffer A
     output logic  [MEM_ADDR_WIDTH-1:0]    chb_base,        // first word in input_buffer B
     output logic  [MEM_ADDR_WIDTH-1:0]    st_base,         // first word in output_buffer
-    input  logic  [MEM_ADDR_WIDTH-1:0]    res_base,        // where the last compute put its result
+
+    // ---------------- DFU (compute) side ----------------
+    // lookup ports: the DFU reads srcA / srcB / dst descriptors by id
+    input  logic [DESC_ID_W-1:0]         look_a,
+    input  logic [DESC_ID_W-1:0]         look_b,
+    input  logic [DESC_ID_W-1:0]         look_d,
+    output logic                        la_valid,
+    output logic                        la_ready,
+    output logic                        la_pending,
+    output logic                        la_sbusy,
+    output logic [1:0]                  la_pool,
+    output logic [MEM_ADDR_WIDTH-1:0]   la_base,
+    output logic [10:0]                 la_rows,
+    output logic [10:0]                 la_cols,
+    output logic [WORDS_W-1:0]          la_words,
+    output logic                        lb_valid,
+    output logic                        lb_ready,
+    output logic                        lb_pending,
+    output logic                        lb_sbusy,
+    output logic [1:0]                  lb_pool,
+    output logic [MEM_ADDR_WIDTH-1:0]   lb_base,
+    output logic [10:0]                 lb_rows,
+    output logic [10:0]                 lb_cols,
+    output logic [WORDS_W-1:0]          lb_words,
+    output logic                        ld_pending,
+    output logic                        ld_busy,
+    output logic                        ld_sbusy,
+    output logic [15:0]                 ld_lbase,        // dst: where SET_LBASE put the result
+    output logic                        comp_hold,       // the dst region is still being drained by a store
+    // compute accepted / finished (dst becomes "computing" / "ready")
+    input  logic                        dfu_go,
+    input  logic [DESC_ID_W-1:0]         dfu_go_dst,
+    input  logic [10:0]                 dfu_go_rows,
+    input  logic [10:0]                 dfu_go_cols,
+    input  logic [WORDS_W-1:0]          dfu_go_words,
+    input  logic                        dfu_done,
+    input  logic [DESC_ID_W-1:0]         dfu_done_dst,
+    // regions the running compute reads / writes: a load or store must not touch them
+    input  logic                        dfu_busy,
+    input  logic [MEM_ADDR_WIDTH-1:0]   dfu_a_base,
+    input  logic [WORDS_W-1:0]          dfu_a_words,
+    input  logic [MEM_ADDR_WIDTH-1:0]   dfu_b_base,
+    input  logic [WORDS_W-1:0]          dfu_b_words,
+    input  logic [MEM_ADDR_WIDTH-1:0]   dfu_d_base,
+    input  logic [WORDS_W-1:0]          dfu_d_words,
 
     // ---------------- channel start pulses ----------------
     output logic                        cha_start,       // registered: start input buffer A + read DMA A
@@ -85,8 +148,9 @@ module AGU #(
     // ---------------- completion / status ----------------
     input  logic                        in_a_done,       // input_buffer A completely filled
     input  logic                        in_b_done,       // input_buffer B completely filled
+    input  logic                        dma_a_done,      // read DMA A config master finished (DMA idle again)
+    input  logic                        dma_b_done,      // read DMA B config master finished
     input  logic                        wr_done,         // write DMA finished
-    input  logic                        compute_done,    // DPU finished, result is in the output buffer
 
     output logic                        any_pending,     // a load is in flight (channel A or B)
     output logic                        any_busy,        // a store is in flight
@@ -98,6 +162,8 @@ module AGU #(
     // cfg_field encoding, equal to opcode[2:0] of the SET_* instructions (keep in sync with decoder.sv)
     localparam [2:0] FIELD_DDR_HI  = 3'd0;
     localparam [2:0] FIELD_DDR_LO  = 3'd1;
+    localparam [2:0] FIELD_LBASE   = 3'd2;
+    localparam [2:0] FIELD_STRIDE  = 3'd3;
     localparam [2:0] FIELD_SHAPE   = 3'd4;
 
     // issue_kind encoding (keep in sync with decoder.sv)
@@ -115,84 +181,188 @@ module AGU #(
 
     localparam NUM_DESC = 1 << DESC_ID_W;
 
-    // each pool is split into 4 slots; the descriptor id picks the slot
-    localparam SLOT_W     = MEM_ADDR_WIDTH - 2;
-    localparam [31:0] SLOT_WORDS = 32'd1 << SLOT_W;
+    // buffer depth in words; address arithmetic uses 18 bits (lbase is 16 bits, words <= depth)
+    localparam [17:0] DEPTH = 18'd1 << MEM_ADDR_WIDTH;
 
-    function automatic logic [MEM_ADDR_WIDTH-1:0] slot_base(input logic [DESC_ID_W-1:0] id);
-        slot_base = {id[1:0], {SLOT_W{1'b0}}};
+    // two word ranges [lo1, lo1+n1) and [lo2, lo2+n2) share at least one word
+    function automatic logic overlap(input logic [17:0] lo1, input logic [17:0] n1,
+                                     input logic [17:0] lo2, input logic [17:0] n2);
+        overlap = (lo1 < lo2 + n2) && (lo2 < lo1 + n1);
     endfunction
 
     // ------------------------------------------------------------------
     // Descriptor table
     // ------------------------------------------------------------------
-    logic [ADDR_WIDTH-1:0] desc_ddr_base   [0:NUM_DESC-1];
-    logic [MEM_ADDR_WIDTH-1:0] desc_local_base [0:NUM_DESC-1];   // written at issue
-    logic [1:0]            desc_pool       [0:NUM_DESC-1];       // written at issue
-    logic [10:0]           desc_rows       [0:NUM_DESC-1];
-    logic [10:0]           desc_length     [0:NUM_DESC-1];
+    logic [ADDR_WIDTH-1:0] desc_ddr_base [0:NUM_DESC-1];
+    logic [15:0]           desc_lbase    [0:NUM_DESC-1];     // SET_LBASE
+    logic [15:0]           desc_stride   [0:NUM_DESC-1];     // SET_STRIDE: DRAM row pitch in words, 0 = contiguous
+    logic [1:0]            desc_pool     [0:NUM_DESC-1];     // written at issue
+    logic [10:0]           desc_rows     [0:NUM_DESC-1];
+    logic [10:0]           desc_cols     [0:NUM_DESC-1];
+    logic [WORDS_W-1:0]    desc_words    [0:NUM_DESC-1];     // footprint, written by the shape unit
 
-    logic [NUM_DESC-1:0]   desc_valid, desc_pending, desc_ready, desc_busy;
+    logic [NUM_DESC-1:0]   desc_valid, desc_pending, desc_ready, desc_busy, desc_computing;
+    logic [NUM_DESC-1:0]   desc_sbusy;     // footprint still being computed
+    logic [NUM_DESC-1:0]   desc_oob;       // footprint larger than the buffer
+
+    // lookup ports for the DFU
+    assign la_valid   = desc_valid[look_a];
+    assign la_ready   = desc_ready[look_a];
+    assign la_pending = desc_pending[look_a];
+    assign la_sbusy   = desc_sbusy[look_a];
+    assign la_pool    = desc_pool[look_a];
+    assign la_base    = desc_lbase[look_a][MEM_ADDR_WIDTH-1:0];
+    assign la_rows    = desc_rows[look_a];
+    assign la_cols    = desc_cols[look_a];
+    assign la_words   = desc_words[look_a];
+    assign lb_valid   = desc_valid[look_b];
+    assign lb_ready   = desc_ready[look_b];
+    assign lb_pending = desc_pending[look_b];
+    assign lb_sbusy   = desc_sbusy[look_b];
+    assign lb_pool    = desc_pool[look_b];
+    assign lb_base    = desc_lbase[look_b][MEM_ADDR_WIDTH-1:0];
+    assign lb_rows    = desc_rows[look_b];
+    assign lb_cols    = desc_cols[look_b];
+    assign lb_words   = desc_words[look_b];
+    assign ld_pending = desc_pending[look_d];
+    assign ld_busy    = desc_busy[look_d];
+    assign ld_sbusy   = desc_sbusy[look_d];
+    assign ld_lbase   = desc_lbase[look_d];
+
+    // ------------------------------------------------------------------
+    // Footprint unit: words = rows * ceil(cols / 4), one shared shift-and-add engine
+    //   for each set bit i of rows:  words += cw << i       (cw = words per row)
+    // One cycle per bit of rows; leaves early when the total no longer fits the buffer.
+    // ------------------------------------------------------------------
+    logic                  su_busy;
+    logic [DESC_ID_W-1:0]  su_id;
+    logic [10:0]           su_r;           // rows, shifted right each step
+    logic [23:0]           su_cw;          // words per row, shifted left each step
+    logic [23:0]           su_acc;
+
+    wire [23:0] su_acc_n = su_acc + (su_r[0] ? su_cw : 24'd0);
+    wire        su_over  = (su_acc_n > {6'd0, DEPTH});
+    wire        su_last  = (su_r[10:1] == 10'd0);
+
+    assign cfg_busy = su_busy;
 
     // ------------------------------------------------------------------
     // Issue engine: check the request, pick the channel(s)
     // ------------------------------------------------------------------
     logic  cha_pending, chb_pending, st_busy;     // channel in flight
-    logic  result_dirty;                          // compute done, result not stored yet
+    // a load channel is free again only when the buffer is filled AND its DMA config master is
+    // idle: a new start pulse while the master is still finishing would be lost
+    logic  cha_buf_ok, cha_dma_ok, chb_buf_ok, chb_dma_ok;
+    wire   cha_fin = cha_pending && (cha_buf_ok || in_a_done) && (cha_dma_ok || dma_a_done);
+    wire   chb_fin = chb_pending && (chb_buf_ok || in_b_done) && (chb_dma_ok || dma_b_done);
     logic  [DESC_ID_W-1:0] cha_desc, chb_desc, st_desc;   // descriptor each channel is working on
+    // tile sequencing per channel: rows still to transfer (1 for a contiguous transfer), words
+    // per transaction and the DRAM pitch in bytes
+    logic  [10:0]          cha_rows_left, chb_rows_left, st_rows_left;
+    logic  [WORDS_W-1:0]   cha_row_words, chb_row_words, st_row_words;
+    logic  [ADDR_WIDTH-1:0] cha_pitch, chb_pitch, st_pitch;
+    // the whole region a running store reads (st_base / st_words follow the current row)
+    logic  [MEM_ADDR_WIDTH-1:0] st_reg_base;
+    logic  [WORDS_W-1:0]        st_reg_words;
 
     wire        vld_a  = desc_valid[issue_desc_a];
     wire        vld_b  = desc_valid[issue_desc_b];
 
-    wire [31:0] words_a_full = desc_rows[issue_desc_a] * desc_length[issue_desc_a];
-    wire [31:0] words_b_full = desc_rows[issue_desc_b] * desc_length[issue_desc_b];
-    wire        len_ok_a = (words_a_full != 0) && (words_a_full <= SLOT_WORDS);   // must fit one slot
-    wire        len_ok_b = (words_b_full != 0) && (words_b_full <= SLOT_WORDS);
+    // region of the two descriptors a request can name
+    wire [17:0] lbase_a = {2'b00, desc_lbase[issue_desc_a]};
+    wire [17:0] lbase_b = {2'b00, desc_lbase[issue_desc_b]};
+    wire [17:0] words_a = {{(18-WORDS_W){1'b0}}, desc_words[issue_desc_a]};
+    wire [17:0] words_b = {{(18-WORDS_W){1'b0}}, desc_words[issue_desc_b]};
+
+    // tile transfers: words per row, and whether the DRAM rows are apart (one transaction per row)
+    function automatic logic [9:0] cw_of(input logic [10:0] cols);
+        cw_of = ({1'b0, cols} + 12'd3) >> 2;
+    endfunction
+    wire [9:0]  cw_a = cw_of(desc_cols[issue_desc_a]);
+    wire [9:0]  cw_b = cw_of(desc_cols[issue_desc_b]);
+    wire [15:0] stride_a = desc_stride[issue_desc_a];
+    wire [15:0] stride_b = desc_stride[issue_desc_b];
+    wire        strided_a = (desc_rows[issue_desc_a] > 11'd1) && (stride_a != 16'd0) && (stride_a != {6'd0, cw_a});
+    wire        strided_b = (desc_rows[issue_desc_b] > 11'd1) && (stride_b != 16'd0) && (stride_b != {6'd0, cw_b});
+    // rows of a tile must not overlap in DRAM: the pitch is at least one row
+    wire        stride_ok_a = (desc_rows[issue_desc_a] <= 11'd1) || (stride_a == 16'd0) || (stride_a >= {6'd0, cw_a});
+    wire        stride_ok_b = (desc_rows[issue_desc_b] <= 11'd1) || (stride_b == 16'd0) || (stride_b >= {6'd0, cw_b});
+
+    wire        len_ok_a = (words_a != 18'd0) && !desc_oob[issue_desc_a] && (lbase_a + words_a <= DEPTH) && stride_ok_a;
+    wire        len_ok_b = (words_b != 18'd0) && !desc_oob[issue_desc_b] && (lbase_b + words_b <= DEPTH) && stride_ok_b;
 
     wire is_pair   = (issue_kind == K_PAIR);
     wire is_vstore = (issue_kind == K_VSTORE);
     wire is_vload  = !is_pair && !is_vstore;
 
+    // a descriptor that still has its footprint under computation is not usable yet: wait
+    wire shape_wait = desc_sbusy[issue_desc_a] || (is_pair && desc_sbusy[issue_desc_b]);
+
     logic req_valid;      // descriptor(s) configured and the pool legal for this request
-    logic req_len_ok;     // transfer size(s) within the buffer
-    logic req_free;       // every channel the request needs is idle (and, for a store, a result exists)
+    logic req_len_ok;     // region(s) within the buffer
+    logic req_free;       // every channel the request needs is idle (and, for a store, the result is ready)
+
+    // a load must not overwrite a region the running compute is reading,
+    // a store must not read a region the running compute is writing
+    wire hz_a_a = dfu_busy && overlap(lbase_a, words_a, {{(18-MEM_ADDR_WIDTH){1'b0}}, dfu_a_base},
+                                                         {{(18-WORDS_W){1'b0}}, dfu_a_words});   // desc_a into pool A
+    wire hz_b_a = dfu_busy && overlap(lbase_a, words_a, {{(18-MEM_ADDR_WIDTH){1'b0}}, dfu_b_base},
+                                                         {{(18-WORDS_W){1'b0}}, dfu_b_words});   // desc_a into pool B (VLOAD)
+    wire hz_b_b = dfu_busy && overlap(lbase_b, words_b, {{(18-MEM_ADDR_WIDTH){1'b0}}, dfu_b_base},
+                                                         {{(18-WORDS_W){1'b0}}, dfu_b_words});   // desc_b into pool B (pair)
+    wire hz_st  = dfu_busy && overlap(lbase_a, words_a, {{(18-MEM_ADDR_WIDTH){1'b0}}, dfu_d_base},
+                                                         {{(18-WORDS_W){1'b0}}, dfu_d_words});   // store vs compute result
+
     always_comb begin
         case (issue_kind)
             K_PAIR: begin
                 req_valid  = vld_a && vld_b;
                 req_len_ok = len_ok_a && len_ok_b;
-                req_free   = !cha_pending && !chb_pending;
+                req_free   = !cha_pending && !chb_pending && !hz_a_a && !hz_b_b
+                          && !desc_computing[issue_desc_a] && !desc_computing[issue_desc_b];
             end
             K_VSTORE: begin
-                req_valid  = vld_a;
+                // only a compute result can be stored: wait while it is still being produced
+                req_valid  = vld_a && (desc_pool[issue_desc_a] == POOL_RESULT)
+                          && (desc_ready[issue_desc_a] || desc_computing[issue_desc_a]);
                 req_len_ok = len_ok_a;
-                req_free   = result_dirty && !st_busy;
+                req_free   = desc_ready[issue_desc_a] && !st_busy && !hz_st;
             end
             default: begin   // K_VLOAD: the pool field decides channel A or B
                 req_valid  = vld_a && ((issue_pool == POOL_A) || (issue_pool == POOL_B));
                 req_len_ok = len_ok_a;
-                req_free   = (issue_pool == POOL_A) ? !cha_pending : !chb_pending;
+                req_free   = !desc_computing[issue_desc_a]
+                          && ((issue_pool == POOL_A) ? (!cha_pending && !hz_a_a)
+                                                     : (!chb_pending && !hz_b_a));
             end
         endcase
     end
 
-    assign issue_fail      = issue_req && (!req_valid || !req_len_ok);
+    assign issue_fail      = issue_req && !shape_wait && (!req_valid || !req_len_ok);
     assign issue_fail_code = !req_valid ? ERR_DESC : ERR_BOUNDS;
-    assign issue_ack       = issue_req && req_valid && req_len_ok && req_free;
+    assign issue_ack       = issue_req && !shape_wait && req_valid && req_len_ok && req_free;
 
     wire go_a = issue_ack && (is_pair || (is_vload && issue_pool == POOL_A));
     wire go_b = issue_ack && (is_pair || (is_vload && issue_pool == POOL_B));
     assign st_go = issue_ack && is_vstore;
 
     // channel B takes desc_b for a pair, otherwise the single descriptor
-    wire [DESC_ID_W-1:0] src_b       = is_pair ? issue_desc_b : issue_desc_a;
-    wire [31:0]          words_b_src = is_pair ? words_b_full : words_a_full;
+    wire [DESC_ID_W-1:0] src_b = is_pair ? issue_desc_b : issue_desc_a;
+    wire                 strided_src_b = is_pair ? strided_b : strided_a;
+    wire [9:0]           cw_src_b      = is_pair ? cw_b      : cw_a;
+    wire [15:0]          stride_src_b  = is_pair ? stride_b  : stride_a;
+
+    // a compute result may not be written while a store still drains an overlapping region
+    assign comp_hold = st_busy && overlap({2'b00, desc_lbase[look_d]},
+                                          {{(18-WORDS_W){1'b0}}, desc_words[look_a]},
+                                          {{(18-MEM_ADDR_WIDTH){1'b0}}, st_reg_base},
+                                          {{(18-WORDS_W){1'b0}}, st_reg_words});
 
     assign any_pending  = cha_pending || chb_pending;
     assign any_busy     = st_busy;
     assign wait_ready   = desc_ready[wait_desc];
     assign wait_pending = desc_pending[wait_desc];
-    assign wait_busy    = desc_busy[wait_desc];
+    assign wait_busy    = desc_busy[wait_desc] || desc_computing[wait_desc];
 
     // ------------------------------------------------------------------
     // Descriptor table + channel state
@@ -200,20 +370,44 @@ module AGU #(
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             for (int d = 0; d < NUM_DESC; d = d + 1) begin
-                desc_ddr_base[d]   <= '0;
-                desc_local_base[d] <= '0;
-                desc_pool[d]       <= POOL_A;
-                desc_rows[d]       <= 11'd1;      // a plain vector has 1 row
-                desc_length[d]     <= '0;
+                desc_ddr_base[d] <= '0;
+                desc_lbase[d]    <= '0;
+                desc_stride[d]   <= '0;
+                desc_pool[d]     <= POOL_A;
+                desc_rows[d]     <= 11'd1;      // a plain vector has 1 row
+                desc_cols[d]     <= '0;
+                desc_words[d]    <= '0;
             end
-            desc_valid   <= '0;
-            desc_pending <= '0;
-            desc_ready   <= '0;
-            desc_busy    <= '0;
-            result_dirty <= 1'b0;
+            desc_valid     <= '0;
+            desc_pending   <= '0;
+            desc_ready     <= '0;
+            desc_busy      <= '0;
+            desc_computing <= '0;
+            desc_sbusy     <= '0;
+            desc_oob       <= '0;
+            su_busy      <= 1'b0;
+            su_id        <= '0;
+            su_r         <= '0;
+            su_cw        <= '0;
+            su_acc       <= '0;
             cha_pending  <= 1'b0;
             chb_pending  <= 1'b0;
+            cha_buf_ok   <= 1'b0;
+            cha_dma_ok   <= 1'b0;
+            chb_buf_ok   <= 1'b0;
+            chb_dma_ok   <= 1'b0;
             st_busy      <= 1'b0;
+            cha_rows_left <= '0;
+            chb_rows_left <= '0;
+            st_rows_left  <= '0;
+            cha_row_words <= '0;
+            chb_row_words <= '0;
+            st_row_words  <= '0;
+            cha_pitch     <= '0;
+            chb_pitch     <= '0;
+            st_pitch      <= '0;
+            st_reg_base   <= '0;
+            st_reg_words  <= '0;
             cha_desc     <= '0;
             chb_desc     <= '0;
             st_desc      <= '0;
@@ -232,39 +426,105 @@ module AGU #(
         end else begin
             // start pulses reach the DMA cfg masters one cycle after issue, when
             // the latched address / length below are visible
-            cha_start <= go_a;
-            chb_start <= go_b;
-            st_start  <= st_go;
+            cha_start <= go_a || (cha_fin && cha_rows_left > 11'd1);
+            chb_start <= go_b || (chb_fin && chb_rows_left > 11'd1);
+            st_start  <= st_go || (wr_done && st_busy && st_rows_left > 11'd1);
 
             // ---- SET_* writes ----
             if (cfg_we) begin
                 case (cfg_field)
                     FIELD_DDR_HI:  desc_ddr_base[cfg_desc][ADDR_WIDTH-1:16] <= cfg_value;
                     FIELD_DDR_LO:  desc_ddr_base[cfg_desc][15:0]            <= cfg_value;
+                    FIELD_LBASE:   desc_lbase[cfg_desc]                     <= cfg_value;
+                    FIELD_STRIDE:  desc_stride[cfg_desc]                    <= cfg_value;
                     FIELD_SHAPE: begin
-                        desc_rows[cfg_desc]   <= cfg_rows;
-                        desc_length[cfg_desc] <= cfg_length;
-                        desc_valid[cfg_desc]  <= 1'b1;
+                        // the decoder only issues SET_SHAPE while the footprint unit is idle
+                        desc_rows[cfg_desc]  <= cfg_rows;
+                        desc_cols[cfg_desc]  <= cfg_cols;
+                        desc_words[cfg_desc] <= '0;
+                        desc_oob[cfg_desc]   <= 1'b0;
+                        desc_valid[cfg_desc] <= 1'b1;
+                        desc_sbusy[cfg_desc] <= 1'b1;
+                        su_busy <= 1'b1;
+                        su_id   <= cfg_desc;
+                        su_r    <= cfg_rows;
+                        su_cw   <= ({13'd0, cfg_cols} + 24'd3) >> 2;    // words per row
+                        su_acc  <= '0;
                     end
                     default: ;
                 endcase
                 desc_ready[cfg_desc] <= 1'b0;     // re-configured: old data no longer matches
             end
 
+            // ---- footprint unit: one bit of rows per cycle ----
+            if (su_busy) begin
+                if (su_over) begin
+                    desc_oob[su_id]   <= 1'b1;            // does not fit the buffer: stop now
+                    desc_words[su_id] <= '0;
+                    desc_sbusy[su_id] <= 1'b0;
+                    su_busy           <= 1'b0;
+                end else if (su_last) begin
+                    desc_words[su_id] <= su_acc_n[WORDS_W-1:0];
+                    desc_sbusy[su_id] <= 1'b0;
+                    su_busy           <= 1'b0;
+                end else begin
+                    su_acc <= su_acc_n;
+                    su_r   <= su_r >> 1;
+                    su_cw  <= su_cw << 1;
+                end
+            end
+
             // ---- completion (a channel only completes what it issued) ----
+            // the descriptor is ready as soon as its data is in the buffer; the channel
+            // itself stays busy until the DMA config master is idle as well
+            // (a tile is ready only when its last row is in the buffer)
             if (in_a_done && cha_pending) begin
-                cha_pending               <= 1'b0;
-                desc_pending[cha_desc]    <= 1'b0;
-                desc_ready[cha_desc]      <= 1'b1;
+                if (cha_rows_left == 11'd1) begin
+                    desc_pending[cha_desc]    <= 1'b0;
+                    desc_ready[cha_desc]      <= 1'b1;
+                end
+                cha_buf_ok                <= 1'b1;
             end
             if (in_b_done && chb_pending) begin
-                chb_pending               <= 1'b0;
-                desc_pending[chb_desc]    <= 1'b0;
-                desc_ready[chb_desc]      <= 1'b1;
+                if (chb_rows_left == 11'd1) begin
+                    desc_pending[chb_desc]    <= 1'b0;
+                    desc_ready[chb_desc]      <= 1'b1;
+                end
+                chb_buf_ok                <= 1'b1;
+            end
+            if (dma_a_done && cha_pending) cha_dma_ok <= 1'b1;
+            if (dma_b_done && chb_pending) chb_dma_ok <= 1'b1;
+            if (cha_fin) begin
+                cha_buf_ok  <= 1'b0;
+                cha_dma_ok  <= 1'b0;
+                if (cha_rows_left > 11'd1) begin           // next tile row: DRAM +pitch, BRAM +row
+                    cha_rows_left <= cha_rows_left - 11'd1;
+                    cha_ddr_base  <= cha_ddr_base + cha_pitch;
+                    cha_base      <= cha_base + cha_row_words[MEM_ADDR_WIDTH-1:0];
+                end else begin
+                    cha_pending <= 1'b0;
+                end
+            end
+            if (chb_fin) begin
+                chb_buf_ok  <= 1'b0;
+                chb_dma_ok  <= 1'b0;
+                if (chb_rows_left > 11'd1) begin
+                    chb_rows_left <= chb_rows_left - 11'd1;
+                    chb_ddr_base  <= chb_ddr_base + chb_pitch;
+                    chb_base      <= chb_base + chb_row_words[MEM_ADDR_WIDTH-1:0];
+                end else begin
+                    chb_pending <= 1'b0;
+                end
             end
             if (wr_done && st_busy) begin
-                st_busy                   <= 1'b0;
-                desc_busy[st_desc]        <= 1'b0;
+                if (st_rows_left > 11'd1) begin            // next tile row
+                    st_rows_left <= st_rows_left - 11'd1;
+                    st_ddr_base  <= st_ddr_base + st_pitch;
+                    st_base      <= st_base + st_row_words[MEM_ADDR_WIDTH-1:0];
+                end else begin
+                    st_busy                   <= 1'b0;
+                    desc_busy[st_desc]        <= 1'b0;
+                end
             end
 
             // ---- issue: latch what each started channel needs ----
@@ -272,10 +532,12 @@ module AGU #(
                 cha_pending                   <= 1'b1;
                 cha_desc                      <= issue_desc_a;
                 cha_ddr_base                  <= desc_ddr_base[issue_desc_a];
-                cha_words                     <= words_a_full[MEM_ADDR_WIDTH-1:0];
-                cha_base                      <= slot_base(issue_desc_a);
+                cha_rows_left                 <= strided_a ? desc_rows[issue_desc_a] : 11'd1;
+                cha_row_words                 <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
+                cha_words                     <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
+                cha_pitch                     <= {{(ADDR_WIDTH-19){1'b0}}, stride_a, 3'b000};
+                cha_base                      <= desc_lbase[issue_desc_a][MEM_ADDR_WIDTH-1:0];
                 desc_pool[issue_desc_a]       <= POOL_A;
-                desc_local_base[issue_desc_a] <= slot_base(issue_desc_a);
                 desc_pending[issue_desc_a]    <= 1'b1;
                 desc_ready[issue_desc_a]      <= 1'b0;
             end
@@ -283,10 +545,12 @@ module AGU #(
                 chb_pending                   <= 1'b1;
                 chb_desc                      <= src_b;
                 chb_ddr_base                  <= desc_ddr_base[src_b];
-                chb_words                     <= words_b_src[MEM_ADDR_WIDTH-1:0];
-                chb_base                      <= slot_base(src_b);
+                chb_rows_left                 <= strided_src_b ? desc_rows[src_b] : 11'd1;
+                chb_row_words                 <= strided_src_b ? {{(WORDS_W-10){1'b0}}, cw_src_b} : desc_words[src_b];
+                chb_words                     <= strided_src_b ? {{(WORDS_W-10){1'b0}}, cw_src_b} : desc_words[src_b];
+                chb_pitch                     <= {{(ADDR_WIDTH-19){1'b0}}, stride_src_b, 3'b000};
+                chb_base                      <= desc_lbase[src_b][MEM_ADDR_WIDTH-1:0];
                 desc_pool[src_b]              <= POOL_B;
-                desc_local_base[src_b]        <= slot_base(src_b);
                 desc_pending[src_b]           <= 1'b1;
                 desc_ready[src_b]             <= 1'b0;
             end
@@ -294,26 +558,48 @@ module AGU #(
                 st_busy                       <= 1'b1;
                 st_desc                       <= issue_desc_a;
                 st_ddr_base                   <= desc_ddr_base[issue_desc_a];
-                st_words                      <= words_a_full[MEM_ADDR_WIDTH-1:0];
-                st_base                       <= res_base;
-                desc_pool[issue_desc_a]       <= POOL_RESULT;
-                desc_local_base[issue_desc_a] <= res_base;
+                st_rows_left                  <= strided_a ? desc_rows[issue_desc_a] : 11'd1;
+                st_row_words                  <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
+                st_words                      <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
+                st_pitch                      <= {{(ADDR_WIDTH-19){1'b0}}, stride_a, 3'b000};
+                st_base                       <= desc_lbase[issue_desc_a][MEM_ADDR_WIDTH-1:0];
+                st_reg_base                   <= desc_lbase[issue_desc_a][MEM_ADDR_WIDTH-1:0];
+                st_reg_words                  <= desc_words[issue_desc_a];
                 desc_busy[issue_desc_a]       <= 1'b1;
             end
 
-            // ---- result flag: set by compute, consumed by VSTORE ----
-            if (compute_done) result_dirty <= 1'b1;
-            if (st_go)        result_dirty <= 1'b0;
+            // ---- compute (DFU): dst becomes a result descriptor (its base is its own SET_LBASE) ----
+            if (dfu_go) begin
+                desc_pool[dfu_go_dst]       <= POOL_RESULT;
+                desc_rows[dfu_go_dst]       <= dfu_go_rows;
+                desc_cols[dfu_go_dst]       <= dfu_go_cols;
+                desc_words[dfu_go_dst]      <= dfu_go_words;
+                desc_oob[dfu_go_dst]        <= 1'b0;
+                desc_valid[dfu_go_dst]      <= 1'b1;
+                desc_computing[dfu_go_dst]  <= 1'b1;
+                desc_ready[dfu_go_dst]      <= 1'b0;
+            end
+            if (dfu_done) begin
+                desc_computing[dfu_done_dst] <= 1'b0;
+                desc_ready[dfu_done_dst]     <= 1'b1;
+            end
 
             // ---- new program: forget any in-flight state from an aborted run ----
             if (flags_clr) begin
-                desc_pending <= '0;
-                desc_ready   <= '0;
-                desc_busy    <= '0;
-                cha_pending  <= 1'b0;
-                chb_pending  <= 1'b0;
-                st_busy      <= 1'b0;
-                result_dirty <= 1'b0;
+                desc_pending   <= '0;
+                desc_ready     <= '0;
+                desc_busy      <= '0;
+                desc_computing <= '0;
+                cha_pending    <= 1'b0;
+                chb_pending    <= 1'b0;
+                cha_buf_ok     <= 1'b0;
+                cha_dma_ok     <= 1'b0;
+                chb_buf_ok     <= 1'b0;
+                chb_dma_ok     <= 1'b0;
+                cha_rows_left  <= '0;
+                chb_rows_left  <= '0;
+                st_rows_left   <= '0;
+                st_busy        <= 1'b0;
             end
         end
     end

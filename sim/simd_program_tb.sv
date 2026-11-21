@@ -6,9 +6,10 @@
 //     1. writes a program into instruction memory (0x800 + 4*i),
 //     2. writes PROC_INST_COUNT and PROC_CTRL.START,
 //     3. polls PROC_STATUS until DONE / ERROR.
-//   The program configures descriptors (SET_*), loads vector A and vector B
-//   (VLOAD_PAIR, or two VLOADs + WAIT), the DPU adds them, VSTORE writes
-//   the result back to "DRAM".
+//   The program configures descriptors (SET_DDR, SET_LBASE, SET_SHAPE rows x cols), loads
+//   matrix A and matrix B (VLOAD_PAIR, or two VLOADs + WAIT), VADD / VSUB computes the
+//   result (the DFU generates the BRAM addresses, the DPU works on four 16-bit lanes per
+//   word), VSTORE writes it back to "DRAM".
 //
 //   DMA side (behavioral models of the three AXI DMA IPs, with random behaviour):
 //     mm2s_dma_model x2 : AXI-Lite slave (CR/SA/LENGTH/SR) + AXI-Stream source that
@@ -17,8 +18,9 @@
 //                         array. Random tready drops, not ready until programmed.
 //     All three also stall their AXI-Lite ready signals at random (p_lite).
 //
-//   Checks: result in DRAM == A + B (64-bit wrap) for every word, nothing written past
-//   the end, AXIS rules on the DUT's output stream, error codes for bad programs.
+//   Checks: result in DRAM == A (+/-) B lane by lane (16-bit wrap) for every word, nothing
+//   written past the end, AXIS rules on the DUT's output stream, error codes for bad programs,
+//   footprint unit (cycles and word count), manual placement and buffer-overwrite hazards.
 //   A log of the key internal events (decode, issue, DMA start/done, compute) is printed
 //   so you can follow how each module reacts.
 //
@@ -268,8 +270,13 @@ module simd_program_tb;
     localparam [15:0] INSTR_BASE      = 16'h0800;
 
     // ---- opcodes / pools (architecture/simd_memory_isa.md) ----
-    localparam [4:0] OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_SHAPE = 5'b10100,
-                     OP_REMOVED_LBASE = 5'b10010,   // SET_LBASE no longer exists: illegal opcode
+    localparam [4:0] OP_VADD = 5'b00000, OP_VSUB = 5'b00001,     // vector ops: flat over the footprint
+                     OP_MADD = 5'b00010, OP_MSUB = 5'b00011,     // matrix ops: row by row, padding lanes = 0
+                     OP_MMUL_UNIMPL = 5'b00100,     // reserved compute opcode, not implemented: illegal opcode
+                     OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_SHAPE = 5'b10100,
+                     OP_SET_LBASE   = 5'b10010,
+                     OP_SET_STRIDE  = 5'b10011,
+                     OP_SET_SCALAR_UNIMPL = 5'b10101, // SET_SCALAR_HI is not implemented: illegal opcode
                      OP_VLOAD       = 5'b11000, OP_VLOAD_PAIR  = 5'b11001, OP_VSTORE    = 5'b11010,
                      OP_WAIT        = 5'b11101;
     localparam [1:0] POOL_A = 2'b00, POOL_B = 2'b01, POOL_R = 2'b10;
@@ -314,7 +321,7 @@ module simd_program_tb;
     wire [31:0] wr_rdata;  wire [1:0] wr_rresp; wire wr_rvalid; wire wr_rready;
     wire [63:0] wr_tdata;  wire [7:0] wr_tkeep; wire wr_tvalid; wire wr_tready; wire wr_tlast;
 
-    SIMD_wrapper dut (
+    SIMD_wrapper #(.INSTRUCTION_COUNT(64)) dut (
         .s_axi_aclk(clk), .s_axi_aresetn(rstn),
         .s_axi_awaddr(s_awaddr), .s_axi_awprot(3'b0), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
@@ -415,8 +422,8 @@ module simd_program_tb;
     function automatic [31:0] i_set(input [4:0] op, input [3:0] d, input [15:0] v);
         i_set = {op, d, 7'b0, v};
     endfunction
-    function automatic [31:0] i_shape(input [3:0] d, input [10:0] rows, input [10:0] len);
-        i_shape = {OP_SET_SHAPE, d, 1'b0, rows, len};
+    function automatic [31:0] i_shape(input [3:0] d, input [10:0] rows, input [10:0] cols);
+        i_shape = {OP_SET_SHAPE, d, 1'b0, rows, cols};
     endfunction
     function automatic [31:0] i_vload(input [3:0] d, input [1:0] pool);
         i_vload = {OP_VLOAD, d, pool, 21'b0};
@@ -430,14 +437,24 @@ module simd_program_tb;
     function automatic [31:0] i_wait(input [3:0] d, input mode);
         i_wait = {OP_WAIT, d, mode, 22'b0};
     endfunction
+    // compute: dst [26:23], srcA [22:19], srcB [18:15]
+    function automatic [31:0] i_comp(input [4:0] op, input [3:0] dst, input [3:0] sa, input [3:0] sb);
+        i_comp = {op, dst, sa, sb, 15'b0};
+    endfunction
 
     function automatic string disasm(input [31:0] ir);
         case (ir[31:27])
             OP_SET_DDR_HI:  return $sformatf("SET_DDR_HI   d%0d, 0x%04h", ir[26:23], ir[15:0]);
             OP_SET_DDR_LO:  return $sformatf("SET_DDR_LO   d%0d, 0x%04h", ir[26:23], ir[15:0]);
-            OP_SET_SHAPE:   return $sformatf("SET_SHAPE    d%0d, rows=%0d, length=%0d", ir[26:23], ir[21:11], ir[10:0]);
+            OP_SET_LBASE:   return $sformatf("SET_LBASE    d%0d, base=%0d", ir[26:23], ir[15:0]);
+            OP_SET_STRIDE:  return $sformatf("SET_STRIDE   d%0d, pitch=%0d words", ir[26:23], ir[15:0]);
+            OP_SET_SHAPE:   return $sformatf("SET_SHAPE    d%0d, rows=%0d, cols=%0d", ir[26:23], ir[21:11], ir[10:0]);
             OP_VLOAD:       return $sformatf("VLOAD        d%0d, pool=%0d", ir[26:23], ir[22:21]);
             OP_VLOAD_PAIR:  return $sformatf("VLOAD_PAIR   d%0d, d%0d", ir[26:23], ir[22:19]);
+            OP_VADD:        return $sformatf("VADD         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
+            OP_VSUB:        return $sformatf("VSUB         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
+            OP_MADD:        return $sformatf("MADD         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
+            OP_MSUB:        return $sformatf("MSUB         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
             OP_VSTORE:      return $sformatf("VSTORE       d%0d", ir[26:23]);
             OP_WAIT:        return $sformatf("WAIT         d%0d, mode %0d", ir[26:23], ir[22]);
             default:        return $sformatf("??? (opcode %b)", ir[31:27]);
@@ -445,20 +462,41 @@ module simd_program_tb;
     endfunction
 
     // ---- program under construction ----
-    logic [31:0] prog [0:31];
+    logic [31:0] prog [0:63];
     int          plen;
 
     task automatic emit(input [31:0] w);
         begin prog[plen] = w; plen = plen + 1; end
     endtask
 
-    // 3 instructions: a complete descriptor (the pool comes from the instruction that uses it)
-    task automatic emit_desc(input [3:0] d, input [31:0] ddr, input int len);
+    // a matrix descriptor: DRAM address, BRAM placement, shape (rows x cols 16-bit elements).
+    // SET_SHAPE is last on purpose: the next instruction may use the descriptor right away,
+    // so the footprint unit's per-descriptor wait is exercised.
+    task automatic emit_mat(input [3:0] d, input [31:0] ddr, input int rows, input int cols, input int base,
+                            input int stride = 0);
         begin
             emit(i_set(OP_SET_DDR_HI, d, ddr[31:16]));
             emit(i_set(OP_SET_DDR_LO, d, ddr[15:0]));
-            emit(i_shape(d, 11'd1, len[10:0]));
+            emit(i_set(OP_SET_LBASE, d, base[15:0]));
+            emit(i_set(OP_SET_STRIDE, d, stride[15:0]));     // 0 = contiguous rows (descriptors keep their stride)
+            emit(i_shape(d, rows[10:0], cols[10:0]));
         end
+    endtask
+
+    // a compute result: only where it is stored in DRAM and where it lives in the output buffer,
+    // its shape comes from the compute
+    task automatic emit_dst(input [3:0] d, input [31:0] ddr, input int base, input int stride = 0);
+        begin
+            emit(i_set(OP_SET_DDR_HI, d, ddr[31:16]));
+            emit(i_set(OP_SET_DDR_LO, d, ddr[15:0]));
+            emit(i_set(OP_SET_LBASE, d, base[15:0]));
+            emit(i_set(OP_SET_STRIDE, d, stride[15:0]));
+        end
+    endtask
+
+    // a vector of `len` 64-bit words (= 4 * len 16-bit elements), placed at BRAM word 0
+    task automatic emit_desc(input [3:0] d, input [31:0] ddr, input int len);
+        emit_mat(d, ddr, 1, 4 * len, 0);
     endtask
 
     task automatic print_program(input string name);
@@ -515,6 +553,7 @@ module simd_program_tb;
     logic        out_prev_last;
     logic [7:0]  out_prev_keep;
     int          stall_in_a = 0, stall_in_b = 0, stall_out = 0;
+    int          n_start_a = 0, n_start_b = 0, n_start_w = 0;     // DMA transactions started per channel
 
     always @(posedge clk) if (rstn) begin
         // AXIS: once tvalid is up the DUT must hold everything until it is accepted
@@ -531,20 +570,29 @@ module simd_program_tb;
         if (wr_tvalid  && !wr_tready)  stall_out  = stall_out  + 1;   // write DMA back-pressures DUT
     end
 
+    always @(posedge clk) if (rstn) begin
+        if (dut.cha_start) n_start_a = n_start_a + 1;
+        if (dut.chb_start) n_start_b = n_start_b + 1;
+        if (dut.st_start)  n_start_w = n_start_w + 1;
+    end
+
     // event log: follow the program through decoder, AGU, DMA cfg masters, buffers, DPU
     always @(posedge clk) if (rstn) begin
         if (dut.u_decoder.state == 3'd2)                      // S_EXEC: one cycle per instruction
             $display("[%0t] DECODER   pc=%0d  %08h  %0s", $time, dut.u_decoder.pc, dut.u_decoder.ir,
                      disasm(dut.u_decoder.ir));
         if (dut.u_agu.go_a)
-            $display("[%0t] AGU       issue load  -> input A   desc %0d  ddr=0x%08h  words=%0d", $time,
-                     dut.u_agu.issue_desc_a, dut.u_agu.desc_ddr_base[dut.u_agu.issue_desc_a], dut.u_agu.words_a_full);
+            $display("[%0t] AGU       issue load  -> input A   desc %0d  ddr=0x%08h  base=%0d  words=%0d", $time,
+                     dut.u_agu.issue_desc_a, dut.u_agu.desc_ddr_base[dut.u_agu.issue_desc_a],
+                     dut.u_agu.desc_lbase[dut.u_agu.issue_desc_a], dut.u_agu.desc_words[dut.u_agu.issue_desc_a]);
         if (dut.u_agu.go_b)
-            $display("[%0t] AGU       issue load  -> input B   desc %0d  ddr=0x%08h  words=%0d", $time,
-                     dut.u_agu.src_b, dut.u_agu.desc_ddr_base[dut.u_agu.src_b], dut.u_agu.words_b_src);
+            $display("[%0t] AGU       issue load  -> input B   desc %0d  ddr=0x%08h  base=%0d  words=%0d", $time,
+                     dut.u_agu.src_b, dut.u_agu.desc_ddr_base[dut.u_agu.src_b],
+                     dut.u_agu.desc_lbase[dut.u_agu.src_b], dut.u_agu.desc_words[dut.u_agu.src_b]);
         if (dut.u_agu.st_go)
-            $display("[%0t] AGU       issue store -> output    desc %0d  ddr=0x%08h  words=%0d", $time,
-                     dut.u_agu.issue_desc_a, dut.u_agu.desc_ddr_base[dut.u_agu.issue_desc_a], dut.u_agu.words_a_full);
+            $display("[%0t] AGU       issue store -> output    desc %0d  ddr=0x%08h  base=%0d  words=%0d", $time,
+                     dut.u_agu.issue_desc_a, dut.u_agu.desc_ddr_base[dut.u_agu.issue_desc_a],
+                     dut.u_agu.desc_lbase[dut.u_agu.issue_desc_a], dut.u_agu.desc_words[dut.u_agu.issue_desc_a]);
         if (dut.issue_fail)
             $display("[%0t] AGU       REJECTS request, code %0d", $time, dut.issue_fail_code);
         if (dut.cha_start)   $display("[%0t] CFG MASTER read A  start (programs DMA A)", $time);
@@ -554,67 +602,110 @@ module simd_program_tb;
         if (dut.in_b_xfer_done) $display("[%0t] MEMORY    input buffer B filled", $time);
         if (dut.rd_done)        $display("[%0t] CFG MASTER read A  done (DMA A idle)", $time);
         if (dut.rdb_done)       $display("[%0t] CFG MASTER read B  done (DMA B idle)", $time);
-        if (dut.compute_start)  $display("[%0t] DPU       start  (%0s, %0d words)", $time,
-                                         "A + B", dut.cha_words);
-        if (dut.compute_done)   $display("[%0t] DPU       done   (result in output buffer)", $time);
+        if (dut.compute_start)  $display("[%0t] DFU       start  (%0s d%0d = d%0d %0s d%0d, %0d words)", $time,
+                                         dut.comp_mat ? "matrix, row by row:" : "vector, flat:",
+                                         dut.comp_dst, dut.comp_a, dut.comp_op[0] ? "-" : "+", dut.comp_b,
+                                         dut.dfu_go_words);
+        if (dut.compute_done)   $display("[%0t] DFU       done   (d%0d result in output buffer)", $time, dut.dfu_done_dst);
         if (dut.out_xfer_start) $display("[%0t] MEMORY    output buffer starts draining to write DMA", $time);
         if (dut.out_xfer_done)  $display("[%0t] MEMORY    last output word accepted by write DMA", $time);
         if (dut.wr_done)        $display("[%0t] CFG MASTER write   done (write DMA idle)", $time);
     end
 
     // =========================================================================
-    // one A + B program run
+    // footprint unit monitor: words = rows * ceil(cols/4), one cycle per bit of rows
     // =========================================================================
-    task automatic test_ab(input string name, input int n, input bit use_pair,
-                           input int src_gap, input int sink_lo, input int lite,
-                           input [3:0] da = 4'd0, input [3:0] db = 4'd1, input [3:0] dr = 4'd2);
+    int su_cycles = 0;
+    int su_rows_q = 0;
+    int su_cols_q = 0;
+
+    function automatic int bitlen(input int r);
+        int n;
+        begin
+            n = 0;
+            while (r > 0) begin n = n + 1; r = r >> 1; end
+            return (n == 0) ? 1 : n;
+        end
+    endfunction
+
+    always @(posedge clk) if (rstn) begin
+        if (dut.u_agu.cfg_we && dut.u_agu.cfg_field == 3'd4) begin
+            su_cycles = 0;
+            su_rows_q = dut.u_agu.cfg_rows;
+            su_cols_q = dut.u_agu.cfg_cols;
+        end
+        if (dut.u_agu.su_busy) begin
+            su_cycles = su_cycles + 1;
+            if (dut.u_agu.su_over) begin
+                $display("[%0t] AGU       footprint d%0d: rows=%0d cols=%0d does not fit the buffer, stopped after %0d cycle(s)",
+                         $time, dut.u_agu.su_id, su_rows_q, su_cols_q, su_cycles);
+                if (su_cycles > bitlen(su_rows_q))
+                    fail($sformatf("footprint unit took %0d cycles for rows=%0d (bit length %0d)", su_cycles, su_rows_q, bitlen(su_rows_q)));
+            end else if (dut.u_agu.su_last) begin
+                $display("[%0t] AGU       footprint d%0d: rows=%0d cols=%0d -> %0d words in %0d cycle(s)",
+                         $time, dut.u_agu.su_id, su_rows_q, su_cols_q, dut.u_agu.su_acc_n, su_cycles);
+                if (su_cycles != bitlen(su_rows_q))
+                    fail($sformatf("footprint unit took %0d cycles for rows=%0d, expected %0d", su_cycles, su_rows_q, bitlen(su_rows_q)));
+                if (dut.u_agu.su_acc_n !== su_rows_q * ((su_cols_q + 3) / 4))
+                    fail($sformatf("footprint %0d words for rows=%0d cols=%0d, expected %0d", dut.u_agu.su_acc_n,
+                                   su_rows_q, su_cols_q, su_rows_q * ((su_cols_q + 3) / 4)));
+            end
+        end
+    end
+
+    // =========================================================================
+    // lane-wise reference: a buffer word is four independent 16-bit lanes
+    // =========================================================================
+    function automatic [63:0] lane_op(input [63:0] a, input [63:0] b, input bit sub);
+        logic [63:0] r;
+        begin
+            for (int l = 0; l < 4; l++)
+                r[16*l +: 16] = sub ? (a[16*l +: 16] - b[16*l +: 16]) : (a[16*l +: 16] + b[16*l +: 16]);
+            return r;
+        end
+    endfunction
+
+    // matrix reference: only the first `nvalid` lanes of the word belong to a column, the rest of the
+    // row padding is written as 0
+    function automatic [63:0] lane_op_m(input [63:0] a, input [63:0] b, input bit sub, input int nvalid);
+        logic [63:0] r;
+        begin
+            r = lane_op(a, b, sub);
+            for (int l = 0; l < 4; l++)
+                if (l >= nvalid) r[16*l +: 16] = 16'h0000;
+            return r;
+        end
+    endfunction
+
+    // valid lanes of word k of a row of `cols` elements (cw words per row)
+    function automatic int nvalid_of(input int k, input int cols);
+        int cw;
+        begin
+            cw = (cols + 3) / 4;
+            return (k == cw - 1) ? cols - 4 * (cw - 1) : 4;
+        end
+    endfunction
+
+    // =========================================================================
+    // common program run: load, start, wait for DONE
+    // =========================================================================
+    task automatic run_prog(input string name, input int max_polls, output bit ok);
         logic [31:0] st, v;
         bit          to;
         realtime     t0;
-        int          bad;
         begin
-            test_id = test_id + 1;
-            $display("\n==== test %0d: %0s ====", test_id, name);
-            $display("     words=%0d  %0s  src_gap=%0d%%  sink_lo=%0d%%  axi-lite stall=%0d%%  desc A=d%0d B=d%0d R=d%0d",
-                     n, use_pair ? "VLOAD_PAIR" : "VLOAD x2 + WAIT", src_gap, sink_lo, lite, da, db, dr);
-            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
-            stall_in_a = 0; stall_in_b = 0; stall_out = 0;
-
-            // vectors in DRAM; the result region is pre-filled so a missing write is visible
-            for (int i = 0; i < n; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
-                dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
-                exp_r[i]           = dram[A_BASE/8 + i] + dram[B_BASE/8 + i];
-            end
-            dram[R_BASE/8 + n] = 64'hDEAD_BEEF_DEAD_BEEF;      // guard word: must stay untouched
-
-            plen = 0;
-            emit_desc(da, A_BASE, n);
-            emit_desc(db, B_BASE, n);
-            emit_desc(dr, R_BASE, n);
-            if (use_pair) begin
-                emit(i_vload_pair(da, db));
-            end else begin
-                emit(i_vload(da, POOL_A));
-                emit(i_vload(db, POOL_B));
-                emit(i_wait(da, 1'b0));         // wait until A is ready
-                emit(i_wait(db, 1'b0));         // wait until B is ready
-            end
-            emit(i_vstore(dr));
-            emit(i_wait(dr, 1'b1));             // wait until the store finished
+            ok = 0;
             print_program(name);
-
             load_program(plen);
             axil_read(CSR_INST_COUNT, v);
             if (v !== plen) fail($sformatf("INST_COUNT readback %0d, expected %0d", v, plen));
-            axil_read(INSTR_BASE + 4 * 5, v);   // readback check of one instruction
-            if (v !== prog[5]) fail($sformatf("instruction readback %08h, expected %08h", v, prog[5]));
+            axil_read(INSTR_BASE + 4 * (plen - 1), v);   // readback check of the last instruction
+            if (v !== prog[plen-1]) fail($sformatf("instruction readback %08h, expected %08h", v, prog[plen-1]));
 
             $display("[%0t] PS        START", $time);
             t0 = $realtime;
             axil_write(CSR_PROC_CTRL, 32'h1);
-            wait_proc(200 + n * 40, st, to);
+            wait_proc(max_polls, st, to);
             if (to) begin
                 fail($sformatf("TIMEOUT waiting for DONE, status=%08h", st));
                 recover_reset();
@@ -624,31 +715,358 @@ module simd_program_tb;
             end else begin
                 $display("[%0t] PS        DONE after %0d cycles (status=%08h)", $time,
                          ($realtime - t0) / CLK_PERIOD, st);
+                ok = 1;
             end
+        end
+    endtask
 
-            // result check
+    // compare n result words in DRAM with the scoreboard; the word after them must be untouched
+    task automatic check_result(input string what, input int dram_word, input int exp_off, input int n);
+        int bad;
+        begin
             bad = 0;
             for (int i = 0; i < n; i++)
-                if (dram[R_BASE/8 + i] !== exp_r[i]) begin
+                if (dram[dram_word + i] !== exp_r[exp_off + i]) begin
                     bad = bad + 1;
                     if (bad <= 8)
-                        fail($sformatf("R[%0d] = %016h, expected %016h", i, dram[R_BASE/8 + i], exp_r[i]));
+                        fail($sformatf("%0s[%0d] = %016h, expected %016h", what, i, dram[dram_word + i], exp_r[exp_off + i]));
                 end
-            if (bad > 8) fail($sformatf("... %0d result mismatches in total", bad));
-            if (dram[R_BASE/8 + n] !== 64'hDEAD_BEEF_DEAD_BEEF) fail("write DMA wrote past the end of the result");
-            if (bad == 0) $display("     result OK: %0d words, R = A + B", n);
+            if (bad > 8) fail($sformatf("%0s: ... %0d result mismatches in total", what, bad));
+            if (dram[dram_word + n] !== 64'hDEAD_BEEF_DEAD_BEEF) fail($sformatf("%0s: write DMA wrote past the end of the result", what));
+            if (bad == 0) $display("     %0s OK: %0d words", what, n);
+        end
+    endtask
 
-            // descriptors must now record the pool and the BRAM slot chosen at issue
-            if (dut.u_agu.desc_pool[da] !== POOL_A || dut.u_agu.desc_local_base[da] !== {da[1:0], 8'd0})
-                fail($sformatf("d%0d: pool=%0d local_base=%0d, expected pool A base %0d", da,
-                               dut.u_agu.desc_pool[da], dut.u_agu.desc_local_base[da], {da[1:0], 8'd0}));
-            if (dut.u_agu.desc_pool[db] !== POOL_B || dut.u_agu.desc_local_base[db] !== {db[1:0], 8'd0})
-                fail($sformatf("d%0d: pool=%0d local_base=%0d, expected pool B base %0d", db,
-                               dut.u_agu.desc_pool[db], dut.u_agu.desc_local_base[db], {db[1:0], 8'd0}));
-            if (dut.u_agu.desc_pool[dr] !== POOL_R)
-                fail($sformatf("d%0d: pool=%0d, expected the result pool", dr, dut.u_agu.desc_pool[dr]));
+    // descriptor table after a run: pool, placement, shape, footprint
+    task automatic check_desc(input [3:0] d, input [1:0] pool, input int base, input int rows, input int cols, input int words);
+        begin
+            if (dut.u_agu.desc_pool[d] !== pool)
+                fail($sformatf("d%0d: pool=%0d, expected %0d", d, dut.u_agu.desc_pool[d], pool));
+            if (dut.u_agu.desc_lbase[d] !== base)
+                fail($sformatf("d%0d: lbase=%0d, expected %0d", d, dut.u_agu.desc_lbase[d], base));
+            if (dut.u_agu.desc_rows[d] !== rows || dut.u_agu.desc_cols[d] !== cols)
+                fail($sformatf("d%0d: shape %0dx%0d, expected %0dx%0d", d, dut.u_agu.desc_rows[d], dut.u_agu.desc_cols[d], rows, cols));
+            if (dut.u_agu.desc_words[d] !== words)
+                fail($sformatf("d%0d: footprint %0d words, expected %0d", d, dut.u_agu.desc_words[d], words));
+            if (dut.u_agu.desc_sbusy[d] !== 1'b0 || dut.u_agu.desc_computing[d] !== 1'b0)
+                fail($sformatf("d%0d: still shape_busy / computing after the program", d));
+        end
+    endtask
+
+    // =========================================================================
+    // one R = A (+/-) B program on a rows x cols matrix, placed by SET_LBASE
+    //   words per row = ceil(cols/4), footprint = rows * words per row
+    // =========================================================================
+    task automatic test_mat(input string name, input int rows, input int cols, input bit use_pair,
+                            input int src_gap, input int sink_lo, input int lite,
+                            input [3:0] da, input [3:0] db, input [3:0] dr, input bit sub,
+                            input int ba, input int bb, input int br, input bit tight = 1'b0,
+                            input int opmode = -1);          // -1: matrix op if rows > 1, 0: vector op, 1: matrix op
+        int  cw, n;
+        bit  ok, use_mat;
+        begin
+            test_id = test_id + 1;
+            cw = (cols + 3) / 4;
+            n  = rows * cw;
+            use_mat = (opmode < 0) ? (rows > 1) : (opmode == 1);
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            $display("     %0dx%0d elements = %0d words (%0d per row)  %0s  %0s  src_gap=%0d%%  sink_lo=%0d%%  axi-lite stall=%0d%%",
+                     rows, cols, n, cw, use_pair ? "VLOAD_PAIR" : "VLOAD x2 + WAIT",
+                     use_mat ? (sub ? "MSUB" : "MADD") : (sub ? "VSUB" : "VADD"),
+                     src_gap, sink_lo, lite);
+            $display("     desc A=d%0d@%0d B=d%0d@%0d R=d%0d@%0d", da, ba, db, bb, dr, br);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            stall_in_a = 0; stall_in_b = 0; stall_out = 0;
+            n_start_a = 0; n_start_b = 0; n_start_w = 0;
+
+            // matrices in DRAM; the result region is pre-filled so a missing write is visible
+            for (int i = 0; i < n; i++) begin
+                dram[A_BASE/8 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+                // matrix op: the unused lanes at the end of every row are written as 0
+                exp_r[i]           = use_mat ? lane_op_m(dram[A_BASE/8 + i], dram[B_BASE/8 + i], sub, nvalid_of(i % cw, cols))
+                                             : lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], sub);
+            end
+            dram[R_BASE/8 + n] = 64'hDEAD_BEEF_DEAD_BEEF;      // guard word: must stay untouched
+
+            plen = 0;
+            if (tight) begin
+                // two SET_SHAPE back to back: the second one has to wait for the footprint unit
+                emit_dst(da, A_BASE, ba);
+                emit_dst(db, B_BASE, bb);
+                emit_dst(dr, R_BASE, br);
+                emit(i_shape(da, rows[10:0], cols[10:0]));
+                emit(i_shape(db, rows[10:0], cols[10:0]));
+            end else begin
+                emit_mat(da, A_BASE, rows, cols, ba);
+                emit_mat(db, B_BASE, rows, cols, bb);
+                emit_dst(dr, R_BASE, br);                      // the result shape comes from the compute
+            end
+            if (use_pair) begin
+                emit(i_vload_pair(da, db));
+            end else begin
+                emit(i_vload(da, POOL_A));
+                emit(i_vload(db, POOL_B));
+                emit(i_wait(da, 1'b0));         // wait until A is ready
+                emit(i_wait(db, 1'b0));         // wait until B is ready
+            end
+            emit(i_comp(use_mat ? (sub ? OP_MSUB : OP_MADD) : (sub ? OP_VSUB : OP_VADD), dr, da, db));   // issues once both are loaded
+            emit(i_vstore(dr));
+            emit(i_wait(dr, 1'b1));             // wait until the store finished
+
+            run_prog(name, 300 + n * 40, ok);
+
+            check_result("R", R_BASE/8, 0, n);
+            if (ok) begin
+                check_desc(da, POOL_A, ba, rows, cols, n);
+                check_desc(db, POOL_B, bb, rows, cols, n);
+                check_desc(dr, POOL_R, br, rows, cols, n);
+                if (n_start_a != 1 || n_start_b != 1 || n_start_w != 1)
+                    fail($sformatf("contiguous matrix used %0d / %0d / %0d DMA transactions (A / B / store), expected 1 each",
+                                   n_start_a, n_start_b, n_start_w));
+            end
             $display("     stall cycles: DMA A back-pressured %0d, DMA B back-pressured %0d, write DMA not ready %0d",
                      stall_in_a, stall_in_b, stall_out);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // vector of n 64-bit words at BRAM word 0 (the pre-matrix interface)
+    task automatic test_ab(input string name, input int n, input bit use_pair,
+                           input int src_gap, input int sink_lo, input int lite,
+                           input [3:0] da = 4'd0, input [3:0] db = 4'd1, input [3:0] dr = 4'd2,
+                           input bit sub = 1'b0);
+        test_mat(name, 1, 4 * n, use_pair, src_gap, sink_lo, lite, da, db, dr, sub, 0, 0, 0);
+    endtask
+
+    // =========================================================================
+    // tiles of a bigger DRAM matrix: rows are `pitch` words apart in DRAM, the tile is packed in the BRAM
+    //   The big matrices are 32 rows x `pitch` words. A and R are strided; B and / or R can be a packed
+    //   (contiguous) copy instead. Every word outside the tile must stay untouched in DRAM.
+    //   One DMA transaction per tile row when the pitch is larger than a row, one in total otherwise.
+    // =========================================================================
+    logic [63:0] exp_big [0:2047];
+
+    task automatic test_tile(input string name, input int rows, input int cols, input int r0, input int c0w,
+                             input int pitch, input bit b_contig, input bit r_contig, input bit sub,
+                             input int src_gap, input int sink_lo, input int lite);
+        int  cw, n, tw, bign, bad, exp_a, exp_b, exp_w, ai, bi, ri, a_str, b_str, r_str;
+        bit  ok;
+        begin
+            test_id = test_id + 1;
+            cw   = (cols + 3) / 4;
+            n    = rows * cw;
+            tw   = r0 * pitch + c0w;                 // first tile word inside the big matrix
+            bign = 32 * pitch;
+            a_str = pitch;
+            b_str = b_contig ? 0 : pitch;
+            r_str = r_contig ? 0 : pitch;
+            exp_a = (rows > 1 && a_str != 0 && a_str != cw) ? rows : 1;
+            exp_b = (rows > 1 && b_str != 0 && b_str != cw) ? rows : 1;
+            exp_w = (rows > 1 && r_str != 0 && r_str != cw) ? rows : 1;
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            $display("     tile %0dx%0d elements = %0d words (%0d per row) at big-matrix row %0d, word %0d, pitch %0d words  %0s",
+                     rows, cols, n, cw, r0, c0w, pitch, sub ? "VSUB" : "VADD");
+            $display("     A %0s, B %0s, R %0s   expected DMA transactions A / B / store = %0d / %0d / %0d",
+                     "strided", b_contig ? "packed" : "strided", r_contig ? "packed" : "strided", exp_a, exp_b, exp_w);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            stall_in_a = 0; stall_in_b = 0; stall_out = 0;
+            n_start_a = 0; n_start_b = 0; n_start_w = 0;
+
+            for (int i = 0; i < bign; i++) begin
+                dram[A_BASE/8 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+                exp_big[i]         = 64'hDEAD_BEEF_DEAD_BEEF;
+            end
+            dram[R_BASE/8 + bign] = 64'hDEAD_BEEF_DEAD_BEEF;
+            for (int r = 0; r < rows; r++)
+                for (int k = 0; k < cw; k++) begin
+                    ai = tw + r * pitch + k;
+                    bi = b_contig ? (r * cw + k) : ai;
+                    ri = r_contig ? (r * cw + k) : ai;
+                    exp_big[ri] = lane_op_m(dram[A_BASE/8 + ai], dram[B_BASE/8 + bi], sub, nvalid_of(k, cols));
+                end
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE + 8 * tw,                   rows, cols, 0, a_str);
+            emit_mat(4'd1, B_BASE + (b_contig ? 0 : 8 * tw),  rows, cols, 0, b_str);
+            emit_dst(4'd2, R_BASE + (r_contig ? 0 : 8 * tw),  0, r_str);
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_comp(sub ? OP_MSUB : OP_MADD, 4'd2, 4'd0, 4'd1));
+            emit(i_vstore(4'd2));
+            emit(i_wait(4'd2, 1'b1));
+
+            run_prog(name, 800 + n * 80 + rows * 300, ok);
+
+            bad = 0;
+            for (int i = 0; i < bign; i++)
+                if (dram[R_BASE/8 + i] !== exp_big[i]) begin
+                    bad = bad + 1;
+                    if (bad <= 8)
+                        fail($sformatf("R big[%0d] (row %0d, word %0d) = %016h, expected %016h", i, i / pitch, i % pitch,
+                                       dram[R_BASE/8 + i], exp_big[i]));
+                end
+            if (bad > 8) fail($sformatf("... %0d mismatches in the result matrix in total", bad));
+            if (dram[R_BASE/8 + bign] !== 64'hDEAD_BEEF_DEAD_BEEF) fail("write DMA wrote past the end of the result matrix");
+            if (bad == 0) $display("     result matrix OK: %0d tile words stored, the other %0d words untouched", n, bign - n);
+            if (ok) begin
+                check_desc(4'd0, POOL_A, 0, rows, cols, n);
+                check_desc(4'd1, POOL_B, 0, rows, cols, n);
+                check_desc(4'd2, POOL_R, 0, rows, cols, n);
+                if (n_start_a != exp_a || n_start_b != exp_b || n_start_w != exp_w)
+                    fail($sformatf("DMA transactions A / B / store = %0d / %0d / %0d, expected %0d / %0d / %0d",
+                                   n_start_a, n_start_b, n_start_w, exp_a, exp_b, exp_w));
+                else
+                    $display("     DMA transactions A / B / store = %0d / %0d / %0d as expected", n_start_a, n_start_b, n_start_w);
+            end
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // =========================================================================
+    // two independent operations packed side by side in the same buffers
+    // =========================================================================
+    task automatic test_two_ops(input int src_gap, input int sink_lo, input int lite);
+        localparam int N = 8;                 // 4x8 elements = 8 words
+        localparam [31:0] OFS = 32'h0000_0400;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: two operations packed in the same buffers (bases 0 and 8) ====", test_id);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < N; i++) begin
+                dram[A_BASE/8 + i]       = {$urandom, $urandom};
+                dram[B_BASE/8 + i]       = {$urandom, $urandom};
+                dram[A_BASE/8 + 128 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + 128 + i] = {$urandom, $urandom};
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+                exp_r[i]     = lane_op(dram[A_BASE/8 + i],       dram[B_BASE/8 + i],       1'b0);
+                exp_r[N + i] = lane_op(dram[A_BASE/8 + 128 + i], dram[B_BASE/8 + 128 + i], 1'b1);
+            end
+            dram[R_BASE/8 + N]       = 64'hDEAD_BEEF_DEAD_BEEF;
+            dram[R_BASE/8 + 128 + N] = 64'hDEAD_BEEF_DEAD_BEEF;
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE,       4, 8, 0);          // op 1: A in pool A word 0
+            emit_mat(4'd1, B_BASE,       4, 8, 0);          //       B in pool B word 0
+            emit_mat(4'd3, A_BASE + OFS, 4, 8, 8);          // op 2: A in pool A word 8
+            emit_mat(4'd4, B_BASE + OFS, 4, 8, 8);          //       B in pool B word 8
+            emit_dst(4'd2, R_BASE,       0);                // results: output buffer word 0 and 8
+            emit_dst(4'd5, R_BASE + OFS, 8);
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_vload_pair(4'd3, 4'd4));
+            emit(i_comp(OP_MADD, 4'd2, 4'd0, 4'd1));        // d2 = d0 + d1
+            emit(i_comp(OP_MSUB, 4'd5, 4'd3, 4'd4));        // d5 = d3 - d4
+            emit(i_vstore(4'd2));
+            emit(i_vstore(4'd5));
+            emit(i_wait(4'd5, 1'b1));
+
+            run_prog("two packed operations", 600, ok);
+            check_result("R1 (add)", R_BASE/8,       0, N);
+            check_result("R2 (sub)", R_BASE/8 + 128, N, N);
+            if (ok) begin
+                check_desc(4'd0, POOL_A, 0, 4, 8, N);
+                check_desc(4'd3, POOL_A, 8, 4, 8, N);
+                check_desc(4'd1, POOL_B, 0, 4, 8, N);
+                check_desc(4'd4, POOL_B, 8, 4, 8, N);
+                check_desc(4'd2, POOL_R, 0, 4, 8, N);
+                check_desc(4'd5, POOL_R, 8, 4, 8, N);
+            end
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // =========================================================================
+    // buffer reuse: a second matrix is loaded over the region a compute is still reading
+    //   d3 (words 100..299) overlaps the part of d0 (words 0..199) the compute has not read yet,
+    //   so the VLOAD must wait for the first compute or the DMA would overtake the DFU
+    // =========================================================================
+    task automatic test_reuse_input(input int src_gap, input int sink_lo, input int lite);
+        localparam int ROWS = 10, COLS = 80, N = 200;       // 200 words: the compute outlasts the DMA
+        localparam [31:0] OFS = 32'h0000_1000;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: overwrite an input region right after the compute that reads it ====", test_id);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < N; i++) begin
+                dram[A_BASE/8 + i]       = {$urandom, $urandom};
+                dram[A_BASE/8 + 512 + i] = {$urandom, $urandom};      // OFS / 8 = 512
+                dram[B_BASE/8 + i]       = {$urandom, $urandom};
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 512 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+                exp_r[i]     = lane_op(dram[A_BASE/8 + i],       dram[B_BASE/8 + i], 1'b0);
+                exp_r[N + i] = lane_op(dram[A_BASE/8 + 512 + i], dram[B_BASE/8 + i], 1'b0);
+            end
+            dram[R_BASE/8 + N]       = 64'hDEAD_BEEF_DEAD_BEEF;
+            dram[R_BASE/8 + 512 + N] = 64'hDEAD_BEEF_DEAD_BEEF;
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE,       ROWS, COLS, 0);    // first A, pool A word 0
+            emit_mat(4'd1, B_BASE,       ROWS, COLS, 0);    // B stays loaded for both computes
+            emit_mat(4'd3, A_BASE + OFS, ROWS, COLS, 100);  // second A: overlaps the upper half of d0's region
+            emit_dst(4'd2, R_BASE,       0);
+            emit_dst(4'd4, R_BASE + OFS, N);                // second result right behind the first
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_comp(OP_MADD, 4'd2, 4'd0, 4'd1));
+            emit(i_vload(4'd3, POOL_A));                    // overwrites d0: has to wait for the compute above
+            emit(i_comp(OP_MADD, 4'd4, 4'd3, 4'd1));
+            emit(i_vstore(4'd2));
+            emit(i_vstore(4'd4));
+            emit(i_wait(4'd4, 1'b1));
+
+            run_prog("overwrite an input region", 1500, ok);
+            check_result("R1 = A1 + B", R_BASE/8,       0, N);
+            check_result("R2 = A2 + B", R_BASE/8 + 512, N, N);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // =========================================================================
+    // buffer reuse: a second compute writes over the output region a store is still draining
+    // =========================================================================
+    task automatic test_reuse_output(input int src_gap, input int sink_lo, input int lite);
+        localparam int ROWS = 10, COLS = 80, N = 200;
+        localparam [31:0] OFS = 32'h0000_1000;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: second result written over the region a store is still draining ====", test_id);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < N; i++) begin
+                dram[A_BASE/8 + i]       = {$urandom, $urandom};
+                dram[B_BASE/8 + i]       = {$urandom, $urandom};
+                dram[A_BASE/8 + 512 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + 512 + i] = {$urandom, $urandom};
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 512 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+                exp_r[i]     = lane_op(dram[A_BASE/8 + i],       dram[B_BASE/8 + i],       1'b0);
+                exp_r[N + i] = lane_op(dram[A_BASE/8 + 512 + i], dram[B_BASE/8 + 512 + i], 1'b1);
+            end
+            dram[R_BASE/8 + N]       = 64'hDEAD_BEEF_DEAD_BEEF;
+            dram[R_BASE/8 + 512 + N] = 64'hDEAD_BEEF_DEAD_BEEF;
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE,       ROWS, COLS, 0);
+            emit_mat(4'd1, B_BASE,       ROWS, COLS, 0);
+            emit_mat(4'd3, A_BASE + OFS, ROWS, COLS, N);    // second operands behind the first ones
+            emit_mat(4'd4, B_BASE + OFS, ROWS, COLS, N);
+            emit_dst(4'd2, R_BASE,       0);                // both results use output words 0..199
+            emit_dst(4'd5, R_BASE + OFS, 0);
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_vload_pair(4'd3, 4'd4));
+            emit(i_comp(OP_MADD, 4'd2, 4'd0, 4'd1));
+            emit(i_vstore(4'd2));                           // starts draining words 0..199 ...
+            emit(i_comp(OP_MSUB, 4'd5, 4'd3, 4'd4));        // ... this result must wait until it is out
+            emit(i_vstore(4'd5));
+            emit(i_wait(4'd5, 1'b1));
+
+            run_prog("overwrite an output region", 2000, ok);
+            check_result("R1 = A1 + B1", R_BASE/8,       0, N);
+            check_result("R2 = A2 - B2", R_BASE/8 + 512, N, N);
             repeat (20) @(posedge clk);
         end
     endtask
@@ -700,6 +1118,7 @@ module simd_program_tb;
         rstn = 1;
         repeat (5) @(posedge clk);
 
+        // ---- vectors (rows = 1), placed at BRAM word 0 ----
         //              name                                   words pair  gap lo lite
         test_ab("ideal DMAs, VLOAD_PAIR",                        16, 1,    0,  0,  0);
         test_ab("ideal DMAs, separate VLOADs + WAIT",            16, 0,    0,  0,  0);
@@ -708,29 +1127,105 @@ module simd_program_tb;
         test_ab("write DMA random ready down",                   40, 1,    0, 60,  0);
         test_ab("AXI-Lite config channels stall randomly",       24, 1,    0,  0, 60);
         test_ab("everything random",                            128, 0,   40, 50, 40);
-        test_ab("max length (256 words = one slot)",            256, 1,   20, 30, 20);
+        test_ab("256 words",                                    256, 1,   20, 30, 20);
+        test_ab("257 words (no 256-word slot cap any more)",    257, 1,    0,  0,  0);
         //                                                      words pair gap lo lite  dA   dB   dR
-        test_ab("other ids: A=d5 (slot 1) B=d3 (slot 3) R=d9",    40, 1,    0,  0,  0, 4'd5, 4'd3, 4'd9);
-        test_ab("other ids, separate VLOADs, slot 2 / slot 2",   100, 0,   30, 30,  0, 4'd2, 4'd6, 4'd15);
-        test_ab("ids in the top slot: A=d3 B=d7 R=d11",          256, 1,   10, 10, 10, 4'd3, 4'd7, 4'd11);
+        test_ab("other ids: A=d5 B=d3 R=d9",                      40, 1,    0,  0,  0, 4'd5, 4'd3, 4'd9);
+        test_ab("other ids, separate VLOADs",                    100, 0,   30, 30,  0, 4'd2, 4'd6, 4'd15);
+        test_ab("ids sharing id[1:0] no longer overlap",         256, 1,   10, 10, 10, 4'd3, 4'd7, 4'd11);
+        //                                                      words pair gap lo lite  dA   dB   dR  sub
+        test_ab("VSUB, ideal DMAs",                               40, 1,    0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b1);
+        test_ab("VSUB, random stalls, other ids",                100, 0,   30, 40, 30, 4'd6, 4'd9, 4'd12, 1'b1);
+
+        // ---- matrices (rows x cols 16-bit elements, rows padded to whole words) ----
+        //              name                                        rows cols pair gap lo lite  dA   dB   dR   sub  baseA baseB baseR
+        test_mat("matrix 8x8",                                         8,   8, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("matrix 5x10 (cols padded to 12)",                    5,  10, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("matrix 16x12 VSUB, random stalls",                  16,  12, 0,  30, 40, 30, 4'd4, 4'd5, 4'd6, 1'b1,    0,    0,    0);
+        test_mat("matrix 3x1 (one element per row)",                   3,   1, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("matrix 32x32",                                      32,  32, 1,  10, 20, 10, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("matrix 64x64 fills the whole 1024-word buffer",     64,  64, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("matrix 64x64 VSUB with stalls",                     64,  64, 0,  20, 30, 20, 4'd7, 4'd8, 4'd9, 1'b1,    0,    0,    0);
+        test_mat("matrix 100x7: 7-cycle footprint",                  100,   7, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("matrix 100x8, SET_SHAPEs back to back",            100,   8, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b1);
+        test_mat("matrix 127x16, SET_SHAPEs back to back",           127,  16, 0,  20, 20,  0, 4'd3, 4'd4, 4'd5, 1'b0,    0,    0,    0, 1'b1);
+
+        // ---- matrix instructions MADD / MSUB vs vector instructions VADD / VSUB ----
+        //   a matrix op works row by row and writes 0 into the unused lanes at the end of every row;
+        //   a vector op walks the footprint flat and computes every lane
+        //              name                                         rows cols pair gap lo lite  dA   dB   dR   sub  baseA baseB baseR tight opmode
+        test_mat("MADD 5x10: 2 valid lanes in every 3rd word",          5,  10, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b0, 1);
+        test_mat("MSUB 5x10: 2 valid lanes in every 3rd word",          5,  10, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b1,    0,    0,    0, 1'b0, 1);
+        test_mat("VADD on the same 5x10 data: flat, no masking",        5,  10, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b0, 0);
+        test_mat("VSUB on a 7x3 matrix: flat, no masking",              7,   3, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b1,    0,    0,    0, 1'b0, 0);
+        test_mat("MADD 7x3: 3 valid lanes, one word per row",           7,   3, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("MSUB 9x1: 1 valid lane, one word per row",            9,   1, 0,  20, 20, 20, 4'd5, 4'd6, 4'd7, 1'b1,    0,    0,    0);
+        test_mat("MADD on one row (rows = 1, cols = 6)",                1,   6, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b0, 1);
+        test_mat("MADD 33x33: 1 valid lane in the 9th word of a row",  33,  33, 1,  10, 20, 10, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("MSUB 20x30 with stalls, other ids and bases",        20,  30, 0,  30, 40, 30, 4'd9, 4'd10, 4'd11, 1'b1,  50,  400,  600);
+        test_mat("MADD 64x64: whole buffer, no padding",               64,  64, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        test_mat("MADD 63x63: 1023 words, padding in every row",       63,  63, 0,  15, 15, 15, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+
+        // ---- manual placement (SET_LBASE) ----
+        test_mat("placed at the end of the buffer (base 1000)",        4,  24, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0, 1000, 1000, 1000);
+        test_mat("A, B and R at different bases",                     10,  20, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,  100,  300,  500);
+        test_mat("last word of the buffer (base 1023, 1 word)",        1,   4, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0, 1023, 1023, 1023);
+        test_two_ops(0, 0, 0);
+        test_two_ops(30, 40, 30);
+        test_reuse_input(0, 0, 0);
+        test_reuse_input(20, 20, 20);
+        test_reuse_output(0, 60, 0);
+        test_reuse_output(10, 70, 20);
+
+        // ---- tiles of a bigger matrix (32 rows x 64 words in DRAM), SET_STRIDE ----
+        //             name                                              rows cols r0 c0w pitch bcon rcon sub  gap lo lite
+        test_tile("tile 8x16 elements inside the big matrix",              8,  16,  4,  8,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
+        test_tile("tile 16x32 VSUB with random stalls",                   16,  32, 10, 20,  64, 1'b0, 1'b0, 1'b1, 30, 40, 30);
+        test_tile("tile 32x128: 1024 words, 32 transactions per load",    32, 128,  0, 16,  64, 1'b0, 1'b0, 1'b0, 10, 20, 10);
+        test_tile("strided A, packed B, strided R",                       12,  24,  3, 30,  64, 1'b1, 1'b0, 1'b0,  0,  0,  0);
+        test_tile("strided A and B, packed R",                            10,  40, 20,  5,  64, 1'b0, 1'b1, 1'b1, 20, 30, 20);
+        test_tile("all packed except A",                                   9,  12,  7, 50,  64, 1'b1, 1'b1, 1'b0,  0, 50,  0);
+        test_tile("stride == row size: one transaction",                   8, 256,  2,  0,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
+        test_tile("single row with a stride: one transaction",             1,  32,  9, 11,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
+        test_tile("one word per tile row (cols = 4)",                     20,   4,  5, 33,  64, 1'b0, 1'b0, 1'b1,  0,  0,  0);
+        test_tile("tile 6x10 elements: padded last word of every row",       6,  10,  8,  3,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
+        test_tile("tile 9x7 MSUB, A strided, B and R packed",            9,   7,  1, 40,  64, 1'b1, 1'b1, 1'b1, 20, 20, 20);
+        test_tile("pitch 17 words (not a power of two)",                  11,  28, 12,  6,  17, 1'b0, 1'b0, 1'b0, 20, 20, 20);
         for (int t = 0; t < 8; t++) begin
-            int ra, rb, rr;
+            int rows, cw, r0, c0w;
+            rows = $urandom_range(1, 24);
+            cw   = $urandom_range(1, 20);
+            r0   = $urandom_range(0, 32 - rows);
+            c0w  = $urandom_range(0, 64 - cw);
+            test_tile($sformatf("random tile #%0d (%0dx%0d words at row %0d, word %0d)", t, rows, cw, r0, c0w),
+                      rows, 4 * cw, r0, c0w, 64, $urandom_range(0, 1), $urandom_range(0, 1), $urandom_range(0, 1),
+                      $urandom_range(0, 60), $urandom_range(0, 70), $urandom_range(0, 50));
+        end
+
+        for (int t = 0; t < 10; t++) begin
+            int ra, rb, rr, rows, cols, n, ba, bb, br;
             ra = $urandom_range(0, 15);
             do rb = $urandom_range(0, 15); while (rb == ra);
             do rr = $urandom_range(0, 15); while (rr == ra || rr == rb);
-            test_ab($sformatf("random #%0d (A=d%0d B=d%0d R=d%0d)", t, ra, rb, rr), $urandom_range(1, 200),
-                    $urandom_range(0, 1), $urandom_range(0, 70), $urandom_range(0, 80), $urandom_range(0, 60),
-                    ra[3:0], rb[3:0], rr[3:0]);
+            rows = $urandom_range(1, 16);
+            cols = $urandom_range(1, 60);
+            n    = rows * ((cols + 3) / 4);
+            ba   = $urandom_range(0, 1024 - n);
+            bb   = $urandom_range(0, 1024 - n);
+            br   = $urandom_range(0, 1024 - n);
+            test_mat($sformatf("random #%0d (%0dx%0d, A=d%0d@%0d B=d%0d@%0d R=d%0d@%0d)", t, rows, cols, ra, ba, rb, bb, rr, br),
+                     rows, cols, $urandom_range(0, 1), $urandom_range(0, 70), $urandom_range(0, 80), $urandom_range(0, 60),
+                     ra[3:0], rb[3:0], rr[3:0], $urandom_range(0, 1), ba, bb, br);
         end
 
         // ---- bad programs ----
         // the random tests configured arbitrary descriptors: start from an empty table
         recover_reset();
-        plen = 0; emit(32'h0000_0000);                                         // opcode 0 = compute, not implemented
+        plen = 0; emit({OP_MMUL_UNIMPL, 27'd0});                               // reserved compute opcode, not implemented
         test_err("illegal opcode", 1, -1);
 
-        plen = 0; emit({OP_REMOVED_LBASE, 27'd0});                             // SET_LBASE was removed
-        test_err("removed SET_LBASE opcode", 1, -1);
+        plen = 0; emit({OP_SET_SCALAR_UNIMPL, 27'd0});                         // SET_SCALAR_HI is not implemented
+        test_err("unimplemented SET_SCALAR_HI opcode", 1, -1);
 
         plen = 0; emit(i_vload(4'd7, POOL_A));                                 // descriptor never configured
         test_err("VLOAD of an unconfigured descriptor", 2, -1);
@@ -739,16 +1234,91 @@ module simd_program_tb;
         test_err("VLOAD into the result pool", 2, -1);
 
         plen = 0; emit_desc(4'd0, A_BASE, 0); emit(i_vload(4'd0, POOL_A));     // zero length
-        test_err("VLOAD with zero length", 4, -1);
+        test_err("VLOAD with zero columns", 4, -1);
 
-        plen = 0; emit_desc(4'd0, A_BASE, 257); emit(i_vload(4'd0, POOL_A));   // one word more than a slot
-        test_err("VLOAD longer than a slot (257 words)", 4, -1);
+        plen = 0; emit_mat(4'd0, A_BASE, 0, 8, 0); emit(i_vload(4'd0, POOL_A));
+        test_err("VLOAD with zero rows", 4, -1);
 
-        plen = 0; emit_desc(4'd0, A_BASE, 2000); emit(i_vload(4'd0, POOL_A));  // far longer than the buffer
-        test_err("VLOAD of 2000 words", 4, -1);
+        plen = 0; emit_mat(4'd0, A_BASE, 3, 1368, 0); emit(i_vload(4'd0, POOL_A));   // 3 * 342 = 1026 words
+        test_err("VLOAD of a 1026-word matrix (buffer is 1024)", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 8, 1000, 0); emit(i_vload(4'd0, POOL_A));   // 2000 words
+        test_err("VLOAD of 2000 words (footprint unit stops early)", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 400, 1000); emit(i_vload(4'd0, POOL_A)); // 100 words at base 1000
+        test_err("VLOAD placed past the end of the buffer (1000 + 100 > 1024)", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 4, 1024); emit(i_vload(4'd0, POOL_A));   // base == depth
+        test_err("VLOAD at base 1024", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 16, 0, 3); emit(i_vload(4'd0, POOL_A));  // 4 words per row, pitch 3
+        test_err("VLOAD with a pitch smaller than a row", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 16, 0); emit_mat(4'd1, B_BASE, 4, 16, 0);
+        emit_dst(4'd2, R_BASE, 0, 3);                                          // result rows 3 words apart, 4 needed
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));
+        emit(i_vstore(4'd2));
+        test_err("VSTORE with a pitch smaller than a row", 4, -1);
 
         plen = 0; emit(i_vload(4'd0, POOL_A));
-        test_err("INST_COUNT larger than instruction memory", 5, 33);
+        test_err("INST_COUNT larger than instruction memory", 5, 65);
+
+        // ---- bad compute programs ----
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // d0 / d1 never loaded
+        test_err("VADD of descriptors that were never loaded", 2, -1);
+
+        plen = 0; emit(i_comp(OP_VADD, 4'd2, 4'd9, 4'd10));                    // d9 / d10 never configured
+        test_err("VADD of unconfigured descriptors", 2, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd0, 4'd0, 4'd1));                               // dst = srcA
+        test_err("VADD with dst equal to a source", 2, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd1, 4'd0));                               // srcA is in pool B, srcB in pool A
+        test_err("VADD with swapped pools", 2, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 16, 0);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // 8 words + 4 words
+        test_err("VADD with different footprints", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 8, 0); emit_mat(4'd1, B_BASE, 8, 4, 0);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // 8 words each, but 4x8 vs 8x4
+        test_err("VADD with the same footprint but a different shape", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 400, 0); emit_mat(4'd1, B_BASE, 1, 400, 0);
+        emit_dst(4'd2, R_BASE, 1000);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // result 100 words at base 1000
+        test_err("VADD whose result does not fit at dst's base", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 8, 0); emit_mat(4'd1, B_BASE, 8, 4, 0);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MADD, 4'd2, 4'd0, 4'd1));                               // 8 words each, but 4x8 vs 8x4
+        test_err("MADD with the same footprint but a different shape", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 5, 10, 0); emit_mat(4'd1, B_BASE, 5, 9, 0);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MSUB, 4'd2, 4'd0, 4'd1));                               // 10 vs 9 columns: same words, other shape
+        test_err("MSUB with 10 vs 9 columns", 4, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MSUB, 4'd1, 4'd0, 4'd1));                               // dst = srcB
+        test_err("MSUB with dst equal to a source", 2, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_comp(OP_MADD, 4'd2, 4'd0, 4'd1));                               // d0 / d1 never loaded
+        test_err("MADD of descriptors that were never loaded", 2, -1);
+
+        plen = 0; emit_desc(4'd2, R_BASE, 8); emit(i_vstore(4'd2));            // nothing was computed into d2
+        test_err("VSTORE of a descriptor that is no compute result", 2, -1);
 
         $display("");
         if (errors == 0) $display("*** TEST PASSED: %0d tests ***", test_id);

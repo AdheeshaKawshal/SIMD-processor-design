@@ -11,7 +11,9 @@
 //     controllers (e.g. Xilinx AXI DMA in Register Direct Mode)
 //   - memory_design: input_buffer A / input_buffer B / output_buffer and their
 //     AXI4-Stream ports (MM2S / S2MM data side of the same DMA controllers)
-//   - DPU     : out[i] = A[i] + B[i]
+//   - DFU     : compute address generator, runs VADD / VSUB dst,srcA,srcB on the
+//               descriptors independently of the load/store engine
+//   - DPU     : four processing elements (16-bit lanes), out = A (op) B
 //
 // There are no software-written DMA address / length / start registers: the
 // DRAM address and size of every transfer come from the descriptors that the
@@ -19,8 +21,9 @@
 //
 // Data flow of a typical program:
 //   1. VLOAD_PAIR dA,dB -> AGU latches both descriptors, starts input DMA A and B
-//   2. in_xfer_done && in_b_xfer_done -> DPU computes A + B into output_buffer
-//   3. VSTORE d         -> after the DPU is done, the output buffer drains to the
+//   2. VADD dr,dA,dB    -> once both loads are done the DFU/DPU compute dA + dB into
+//                          the output buffer slot of dr
+//   3. VSTORE dr        -> after the compute is done, that slot drains to the
 //                          write DMA, which stores it at the descriptor's address
 //
 // Address map (16-bit byte address, 32-bit word accesses):
@@ -206,6 +209,7 @@ module SIMD_wrapper #(
     localparam RX_CAP_N = 8;
     localparam CNT_W    = WORD_IDX_W + 1;   // inst_count / pc width (0..512)
     localparam DESC_ID_W = 4;               // 16 descriptors
+    localparam WORDS_W   = MEM_ADDR_WIDTH + 1;   // word count of a transfer (a full-depth one needs one more bit)
 
     // read-only capture of the low 32 bits of the first RX_CAP_N S_AXIS beats
     reg [C_S_AXI_DATA_WIDTH-1:0] rx_capture_reg [0:RX_CAP_N-1];
@@ -255,8 +259,7 @@ module SIMD_wrapper #(
     wire                        in_xfer_done;      // input buffer A filled
     wire                        in_b_xfer_done;    // input buffer B filled
     wire                        out_xfer_done;
-    wire                        compute_busy, compute_done;
-    reg                         a_done_q, b_done_q;   // input A / B filled since the last compute start
+    wire                        compute_busy, compute_done, compute_start;   // from the DFU
 
     // processor control pulses from the PROC_CTRL write
     wire proc_start   = csr_wr_en && waddr_idx == CSR_PROC_CTRL && s_axi_wstrb[0] && s_axi_wdata[0];
@@ -267,7 +270,8 @@ module SIMD_wrapper #(
     wire [DESC_ID_W-1:0]   cfg_desc;
     wire [2:0]             cfg_field;
     wire [15:0]            cfg_value;
-    wire [10:0]            cfg_rows, cfg_length;
+    wire [10:0]            cfg_rows, cfg_cols;
+    wire                   cfg_busy;
     wire [1:0]             issue_pool;
     wire                   issue_req, issue_ack, issue_fail;
     wire [1:0]             issue_kind;
@@ -275,10 +279,32 @@ module SIMD_wrapper #(
     wire [2:0]             issue_fail_code;
     // per-channel DMA parameters latched by the AGU at issue (A, B = inputs, S = output)
     wire [C_M_AXI_ADDR_WIDTH-1:0] cha_ddr_base, chb_ddr_base, st_ddr_base;
-    wire [MEM_ADDR_WIDTH-1:0]     cha_words,    chb_words,    st_words;
+    wire [WORDS_W-1:0]            cha_words,    chb_words,    st_words;
     wire [MEM_ADDR_WIDTH-1:0]     cha_base,     chb_base,     st_base;    // BRAM slot of each transfer
-    reg  [MEM_ADDR_WIDTH-1:0]     a_base_q, b_base_q, res_base_q;         // bases of the running compute
-    wire                   any_pending, any_busy;
+    wire                   any_pending, any_busy, agu_any_busy;
+
+    // decoder <-> DFU
+    wire                   comp_req, comp_ack, comp_fail;
+    wire [1:0]             comp_op;
+    wire                   comp_mat;
+    wire [DESC_ID_W-1:0]   comp_dst, comp_a, comp_b;
+    wire [2:0]             comp_fail_code;
+
+    // DFU <-> AGU descriptor lookups and compute status
+    wire                   la_valid, la_ready, la_pending, la_sbusy, lb_valid, lb_ready, lb_pending, lb_sbusy;
+    wire [1:0]             la_pool, lb_pool;
+    wire [MEM_ADDR_WIDTH-1:0] la_base, lb_base;
+    wire [10:0]            la_rows, la_cols, lb_rows, lb_cols;
+    wire [WORDS_W-1:0]     la_words, lb_words;
+    wire                   ld_pending, ld_busy, ld_sbusy, comp_hold;
+    wire [15:0]            ld_lbase;
+    wire [DESC_ID_W-1:0]   dfu_go_dst, dfu_done_dst;
+    wire [10:0]            dfu_go_rows, dfu_go_cols;
+    wire [WORDS_W-1:0]     dfu_go_words, dfu_a_words, dfu_b_words, dfu_d_words;
+    wire [MEM_ADDR_WIDTH-1:0] dfu_a_base, dfu_b_base, dfu_d_base;
+    wire                   dpu_in_valid;
+    wire [1:0]             dpu_op;
+    wire [3:0]             dpu_mask;
     wire                   wait_ready, wait_pending, wait_busy;
     wire                   st_go;
 
@@ -288,19 +314,18 @@ module SIMD_wrapper #(
 
     // DMA programming values come straight from the AGU's latched descriptors.
     // bytes = words * (MEM_DATA_WIDTH/8)
-    wire [C_M_AXI_DATA_WIDTH-1:0] cha_dma_len = {{(C_M_AXI_DATA_WIDTH-MEM_ADDR_WIDTH-3){1'b0}}, cha_words, 3'b000};
-    wire [C_M_AXI_DATA_WIDTH-1:0] chb_dma_len = {{(C_M_AXI_DATA_WIDTH-MEM_ADDR_WIDTH-3){1'b0}}, chb_words, 3'b000};
-    wire [C_M_AXI_DATA_WIDTH-1:0] st_dma_len  = {{(C_M_AXI_DATA_WIDTH-MEM_ADDR_WIDTH-3){1'b0}}, st_words,  3'b000};
+    wire [C_M_AXI_DATA_WIDTH-1:0] cha_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-3){1'b0}}, cha_words, 3'b000};
+    wire [C_M_AXI_DATA_WIDTH-1:0] chb_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-3){1'b0}}, chb_words, 3'b000};
+    wire [C_M_AXI_DATA_WIDTH-1:0] st_dma_len  = {{(C_M_AXI_DATA_WIDTH-WORDS_W-3){1'b0}}, st_words,  3'b000};
 
     // fill -> compute -> drain + write, all started by the instructions:
     //   VLOAD / VLOAD_PAIR -> cha_start / chb_start (input buffer + read DMA)
-    //   both inputs filled -> DPU start
+    //   VADD / VSUB        -> DFU walks the BRAM addresses, DPU computes
     //   VSTORE             -> st_start (output buffer drains and write DMA starts)
     // All starts are the registered pulses, so the AGU's latched word counts
     // are already valid when the buffers and cfg masters sample them.
     wire in_xfer_start   = cha_start;
     wire in_b_xfer_start = chb_start;
-    wire compute_start   = a_done_q && b_done_q;
     wire out_xfer_start  = st_start;
 
     // ------------------------------------------------------------------
@@ -332,7 +357,8 @@ module SIMD_wrapper #(
         .cfg_field    (cfg_field),
         .cfg_value    (cfg_value),
         .cfg_rows     (cfg_rows),
-        .cfg_length   (cfg_length),
+        .cfg_cols     (cfg_cols),
+        .cfg_busy     (cfg_busy),
 
         .issue_req       (issue_req),
         .issue_kind      (issue_kind),
@@ -343,6 +369,16 @@ module SIMD_wrapper #(
         .issue_fail      (issue_fail),
         .issue_fail_code (issue_fail_code),
         .wait_desc       (wait_desc),
+
+        .comp_req        (comp_req),
+        .comp_op         (comp_op),
+        .comp_mat        (comp_mat),
+        .comp_dst        (comp_dst),
+        .comp_a          (comp_a),
+        .comp_b          (comp_b),
+        .comp_ack        (comp_ack),
+        .comp_fail       (comp_fail),
+        .comp_fail_code  (comp_fail_code),
 
         .any_pending  (any_pending),
         .any_busy     (any_busy),
@@ -366,7 +402,8 @@ module SIMD_wrapper #(
         .cfg_field     (cfg_field),
         .cfg_value     (cfg_value),
         .cfg_rows      (cfg_rows),
-        .cfg_length    (cfg_length),
+        .cfg_cols      (cfg_cols),
+        .cfg_busy      (cfg_busy),
 
         .flags_clr       (proc_start && !proc_busy),
         .issue_req       (issue_req),
@@ -389,7 +426,47 @@ module SIMD_wrapper #(
         .cha_base      (cha_base),
         .chb_base      (chb_base),
         .st_base       (st_base),
-        .res_base      (res_base_q),
+
+        .look_a        (comp_a),
+        .look_b        (comp_b),
+        .look_d        (comp_dst),
+        .la_valid      (la_valid),
+        .la_ready      (la_ready),
+        .la_pending    (la_pending),
+        .la_sbusy      (la_sbusy),
+        .la_pool       (la_pool),
+        .la_base       (la_base),
+        .la_rows       (la_rows),
+        .la_cols       (la_cols),
+        .la_words      (la_words),
+        .lb_valid      (lb_valid),
+        .lb_ready      (lb_ready),
+        .lb_pending    (lb_pending),
+        .lb_sbusy      (lb_sbusy),
+        .lb_pool       (lb_pool),
+        .lb_base       (lb_base),
+        .lb_rows       (lb_rows),
+        .lb_cols       (lb_cols),
+        .lb_words      (lb_words),
+        .ld_pending    (ld_pending),
+        .ld_busy       (ld_busy),
+        .ld_sbusy      (ld_sbusy),
+        .ld_lbase      (ld_lbase),
+        .comp_hold     (comp_hold),
+        .dfu_go        (compute_start),
+        .dfu_go_dst    (dfu_go_dst),
+        .dfu_go_rows   (dfu_go_rows),
+        .dfu_go_cols   (dfu_go_cols),
+        .dfu_go_words  (dfu_go_words),
+        .dfu_done      (compute_done),
+        .dfu_done_dst  (dfu_done_dst),
+        .dfu_busy      (compute_busy),
+        .dfu_a_base    (dfu_a_base),
+        .dfu_a_words   (dfu_a_words),
+        .dfu_b_base    (dfu_b_base),
+        .dfu_b_words   (dfu_b_words),
+        .dfu_d_base    (dfu_d_base),
+        .dfu_d_words   (dfu_d_words),
 
         .cha_start     (cha_start),
         .chb_start     (chb_start),
@@ -398,15 +475,19 @@ module SIMD_wrapper #(
 
         .in_a_done     (in_xfer_done),
         .in_b_done     (in_b_xfer_done),
+        .dma_a_done    (rd_done),
+        .dma_b_done    (rdb_done),
         .wr_done       (wr_done),
-        .compute_done  (compute_done),
 
         .any_pending   (any_pending),
-        .any_busy      (any_busy),
+        .any_busy      (agu_any_busy),
         .wait_ready    (wait_ready),
         .wait_pending  (wait_pending),
         .wait_busy     (wait_busy)
     );
+
+    // the program is not finished while a store or a compute is still running
+    assign any_busy = agu_any_busy || compute_busy;
 
     integer j;
     always @(posedge s_axi_aclk) begin
@@ -553,11 +634,7 @@ module SIMD_wrapper #(
     wire [MEM_ADDR_WIDTH-1:0] core_out_addr;
     wire [MEM_DATA_WIDTH-1:0] core_out_data;
 
-    // the DPU counts 0..len-1; the vectors sit at their slot base in the BRAMs
-    wire [MEM_ADDR_WIDTH-1:0] dpu_a_addr, dpu_b_addr, dpu_out_addr;
-    assign core_in_addr   = dpu_a_addr   + a_base_q;
-    assign core_in_b_addr = dpu_b_addr   + b_base_q;
-    assign core_out_addr  = dpu_out_addr + res_base_q;
+    // the DFU generates the BRAM addresses of the running compute (slot base included)
 
     memory_design #(
         .ADDR_WIDTH (MEM_ADDR_WIDTH),
@@ -611,59 +688,96 @@ module SIMD_wrapper #(
     );
 
     // ------------------------------------------------------------------
-    // DPU: compute engine, reads input_buffer / input_buffer_b via
-    // core_in_*, writes output_buffer via core_out_*.
-    //   out = A + B, starts when both A and B are filled.
-    // The word count comes from input A's transfer length.
+    // DFU: compute address / dataflow unit. VADD / VSUB dst,srcA,srcB come
+    // from the decoder; the descriptors come from the AGU table. It starts
+    // when srcA and srcB are loaded, so it overlaps with later loads/stores.
     // ------------------------------------------------------------------
-    // slot bases of the running compute; the result goes to the slot of input A
-    // (until a compute instruction names its own destination)
-    always @(posedge s_axi_aclk) begin
-        if (!s_axi_aresetn) begin
-            a_base_q   <= '0;
-            b_base_q   <= '0;
-            res_base_q <= '0;
-        end else if (compute_start) begin
-            a_base_q   <= cha_base;
-            b_base_q   <= chb_base;
-            res_base_q <= cha_base;
-        end
-    end
-
-    always @(posedge s_axi_aclk) begin
-        if (!s_axi_aresetn || proc_start) begin
-            a_done_q <= 1'b0;
-            b_done_q <= 1'b0;
-        end else begin
-            if (in_xfer_done)   a_done_q <= 1'b1;
-            if (in_b_xfer_done) b_done_q <= 1'b1;
-            if (compute_start) begin
-                a_done_q <= 1'b0;
-                b_done_q <= 1'b0;
-            end
-        end
-    end
-
-    DPU #(
-        .DATA_WIDTH (MEM_DATA_WIDTH),
-        .ADDR_WIDTH (MEM_ADDR_WIDTH)
-    ) u_dpu (
+    DFU #(
+        .DESC_ID_W      (DESC_ID_W),
+        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH)
+    ) u_dfu (
         .clk            (s_axi_aclk),
         .rst_n          (s_axi_aresetn),
+        .flags_clr      (proc_start && !proc_busy),
 
-        .start          (compute_start),
-        .len            (cha_words),
-        .busy           (compute_busy),
+        .comp_req       (comp_req),
+        .comp_op        (comp_op),
+        .comp_mat       (comp_mat),
+        .comp_dst       (comp_dst),
+        .comp_a         (comp_a),
+        .comp_b         (comp_b),
+        .comp_ack       (comp_ack),
+        .comp_fail      (comp_fail),
+        .comp_fail_code (comp_fail_code),
+
+        .la_valid       (la_valid),
+        .la_ready       (la_ready),
+        .la_pending     (la_pending),
+        .la_sbusy       (la_sbusy),
+        .la_pool        (la_pool),
+        .la_base        (la_base),
+        .la_rows        (la_rows),
+        .la_cols        (la_cols),
+        .la_words       (la_words),
+        .lb_valid       (lb_valid),
+        .lb_ready       (lb_ready),
+        .lb_pending     (lb_pending),
+        .lb_sbusy       (lb_sbusy),
+        .lb_pool        (lb_pool),
+        .lb_base        (lb_base),
+        .lb_rows        (lb_rows),
+        .lb_cols        (lb_cols),
+        .lb_words       (lb_words),
+        .ld_pending     (ld_pending),
+        .ld_busy        (ld_busy),
+        .ld_sbusy       (ld_sbusy),
+        .ld_lbase       (ld_lbase),
+        .comp_hold      (comp_hold),
+
+        .go             (compute_start),
+        .go_dst         (dfu_go_dst),
+        .go_rows        (dfu_go_rows),
+        .go_cols        (dfu_go_cols),
+        .go_words       (dfu_go_words),
         .done           (compute_done),
+        .done_dst       (dfu_done_dst),
+        .busy           (compute_busy),
+        .a_base         (dfu_a_base),
+        .a_words        (dfu_a_words),
+        .b_base         (dfu_b_base),
+        .b_words        (dfu_b_words),
+        .d_base         (dfu_d_base),
+        .d_words        (dfu_d_words),
 
-        .core_in_a_addr (dpu_a_addr),
-        .core_in_a_data (core_in_data),
-        .core_in_b_addr (dpu_b_addr),
-        .core_in_b_data (core_in_b_data),
+        .rd_a_addr      (core_in_addr),
+        .rd_b_addr      (core_in_b_addr),
+        .wr_addr        (core_out_addr),
 
-        .core_out_we    (core_out_we),
-        .core_out_addr  (dpu_out_addr),
-        .core_out_data  (core_out_data)
+        .dpu_in_valid   (dpu_in_valid),
+        .dpu_op         (dpu_op),
+        .dpu_mask       (dpu_mask)
+    );
+
+    // ------------------------------------------------------------------
+    // DPU: pure datapath, out = A (op) B. Reads input_buffer / input_buffer_b
+    // via core_in_*, writes output_buffer via core_out_*; addresses and
+    // timing come from the DFU. A word is four independent 16-bit lanes.
+    // ------------------------------------------------------------------
+    DPU #(
+        .DATA_WIDTH (MEM_DATA_WIDTH),
+        .LANE_W     (16)
+    ) u_dpu (
+        .clk       (s_axi_aclk),
+        .rst_n     (s_axi_aresetn),
+
+        .in_valid  (dpu_in_valid),
+        .op        (dpu_op),
+        .in_mask   (dpu_mask),
+        .a         (core_in_data),
+        .b         (core_in_b_data),
+
+        .out_valid (core_out_we),
+        .out_data  (core_out_data)
     );
 
     // ------------------------------------------------------------------

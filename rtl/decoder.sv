@@ -7,13 +7,15 @@
 //   pc == inst_count, then wait for all DMA traffic to drain and raise `done`.
 //
 // Supported instructions (encoding: architecture/simd_memory_isa.md)
-//   SET_DDR_HI / SET_DDR_LO / SET_SHAPE (rows, length)
+//   SET_DDR_HI / SET_DDR_LO / SET_LBASE / SET_STRIDE / SET_SHAPE (rows, cols)
 //        -> written into the AGU descriptor table through the cfg_* port
 //   VLOAD      d,pool -> issue request to the AGU (pool field [22:21]: A or B)
 //   VLOAD_PAIR dA,dB -> issue request: input DMA A and B start in the same cycle
 //   VSTORE     d     -> issue request: output DMA (needs a finished result)
+//   VADD / VSUB dst,srcA,srcB -> issue request to the DFU (dst = srcA +/- srcB), flat over the footprint
+//   MADD / MSUB dst,srcA,srcB -> same, but row by row on matrices (padding lanes of every row are 0)
 //   WAIT   d,m       -> stalls until descriptor d is ready (m=0) or idle (m=1)
-// Anything else (compute, SLOAD/SSTORE, SET_SCALAR_*) raises ERR_ILLEGAL_OP.
+// Anything else (other compute opcodes, SLOAD/SSTORE, SET_SCALAR_*) raises ERR_ILLEGAL_OP.
 //
 // Load/store issue is non-blocking: the decoder holds the request until the AGU
 // accepts it (issue_ack) or rejects it (issue_fail), then moves on to the next
@@ -48,7 +50,8 @@ module decoder #(
     output logic [2:0]               cfg_field,
     output logic [15:0]              cfg_value,      // SET_DDR_HI / SET_DDR_LO
     output logic [10:0]              cfg_rows,       // SET_SHAPE
-    output logic [10:0]              cfg_length,     // SET_SHAPE
+    output logic [10:0]              cfg_cols,       // SET_SHAPE (16-bit elements per row)
+    input  logic                    cfg_busy,       // AGU footprint unit running: SET_SHAPE waits
 
     // ---------------- AGU: DMA issue request ----------------
     output logic                    issue_req,     // held until issue_ack or issue_fail
@@ -61,6 +64,17 @@ module decoder #(
     input  logic [2:0]               issue_fail_code,
     output logic [DESC_ID_W-1:0]     wait_desc,
 
+    // ---------------- DFU: compute request ----------------
+    output logic                    comp_req,      // held until comp_ack or comp_fail
+    output logic [1:0]               comp_op,       // 0 = add, 1 = subtract
+    output logic                    comp_mat,      // 0 = vector op (flat), 1 = matrix op (row by row)
+    output logic [DESC_ID_W-1:0]     comp_dst,
+    output logic [DESC_ID_W-1:0]     comp_a,
+    output logic [DESC_ID_W-1:0]     comp_b,
+    input  logic                    comp_ack,
+    input  logic                    comp_fail,
+    input  logic [2:0]               comp_fail_code,
+
     // ---------------- feedback from AGU / DMA ----------------
     input  logic                    any_pending,
     input  logic                    any_busy,
@@ -71,8 +85,14 @@ module decoder #(
 );
 
     // ---------------- opcodes (ISA doc) ----------------
+    localparam [4:0] OP_VADD        = 5'b00000;   // dst = srcA + srcB
+    localparam [4:0] OP_VSUB        = 5'b00001;   // dst = srcA - srcB
+    localparam [4:0] OP_MADD        = 5'b00010;   // matrix: dst = srcA + srcB, row by row
+    localparam [4:0] OP_MSUB        = 5'b00011;   // matrix: dst = srcA - srcB, row by row
     localparam [4:0] OP_SET_DDR_HI  = 5'b10000;
     localparam [4:0] OP_SET_DDR_LO  = 5'b10001;
+    localparam [4:0] OP_SET_LBASE   = 5'b10010;
+    localparam [4:0] OP_SET_STRIDE  = 5'b10011;
     localparam [4:0] OP_SET_SHAPE   = 5'b10100;
     localparam [4:0] OP_VLOAD       = 5'b11000;
     localparam [4:0] OP_VLOAD_PAIR  = 5'b11001;
@@ -97,7 +117,8 @@ module decoder #(
                      S_EXEC  = 3'd2,
                      S_ISSUE = 3'd3,
                      S_WAIT  = 3'd4,
-                     S_DRAIN = 3'd5;
+                     S_DRAIN = 3'd5,
+                     S_COMP  = 3'd6;
 
     logic [2:0]       state;
     logic [CNT_W-1:0] pc;
@@ -111,14 +132,16 @@ module decoder #(
     wire [DESC_ID_W-1:0]  f_desc  = ir[26 -: DESC_ID_W];
     wire                  f_mode  = ir[22];
 
-    wire is_set = (opcode == OP_SET_DDR_HI) || (opcode == OP_SET_DDR_LO) || (opcode == OP_SET_SHAPE);
+    wire is_set = (opcode == OP_SET_DDR_HI) || (opcode == OP_SET_DDR_LO) || (opcode == OP_SET_LBASE)
+              || (opcode == OP_SET_STRIDE)
+              || (opcode == OP_SET_SHAPE);
 
-    // SET_* opcodes 5'b10000, 5'b10001, 5'b10100 map to field 0, 1, 4 through opcode[2:0]
+    // SET_* opcodes 5'b10000, 10001, 10010, 10011, 10100 map to field 0, 1, 2, 3, 4 through opcode[2:0]
     assign cfg_desc   = f_desc;
     assign cfg_field  = opcode[2:0];
     assign cfg_value  = ir[15:0];
     assign cfg_rows   = ir[21:11];
-    assign cfg_length = ir[10:0];
+    assign cfg_cols   = ir[10:0];
     assign wait_desc = f_desc;
 
     // VLOAD/VSTORE: desc at [26:23]; VLOAD_PAIR: descA at [26:23], descB at [22:19]
@@ -127,6 +150,13 @@ module decoder #(
     assign issue_pool   = ir[22:21];
     assign issue_kind   = (opcode == OP_VLOAD_PAIR) ? K_PAIR   :
                           (opcode == OP_VSTORE)     ? K_VSTORE : K_VLOAD;
+
+    // compute: dst [26:23], srcA [22:19], srcB [18:15]; the operation comes from opcode[1:0]
+    assign comp_dst = f_desc;
+    assign comp_a   = ir[22 -: DESC_ID_W];
+    assign comp_b   = ir[18 -: DESC_ID_W];
+    assign comp_op  = {1'b0, opcode[0]};   // opcode[0]: subtract
+    assign comp_mat = opcode[1];           // opcode[1]: matrix (row-wise) instead of vector
 
     wire last_instr = (pc + 1'b1 == inst_count);
 
@@ -139,6 +169,7 @@ module decoder #(
     always_comb begin
         cfg_we     = 1'b0;
         issue_req  = 1'b0;
+        comp_req   = 1'b0;
         adv        = 1'b0;
         fail       = 1'b0;
         fail_code  = ERR_NONE;
@@ -153,13 +184,20 @@ module decoder #(
 
                 S_EXEC: begin
                     if (is_set) begin
-                        cfg_we = 1'b1;
-                        adv    = 1'b1;
+                        // SET_SHAPE starts the AGU's shared footprint unit: wait if it is still busy
+                        if (!(opcode == OP_SET_SHAPE && cfg_busy)) begin
+                            cfg_we = 1'b1;
+                            adv    = 1'b1;
+                        end
                     end else begin
                         case (opcode)
                             OP_VLOAD,
                             OP_VLOAD_PAIR,
                             OP_VSTORE: next_state = S_ISSUE;
+                            OP_VADD,
+                            OP_VSUB,
+                            OP_MADD,
+                            OP_MSUB:   next_state = S_COMP;
                             OP_WAIT:   next_state = S_WAIT;
                             default: begin
                                 fail      = 1'b1;
@@ -176,6 +214,17 @@ module decoder #(
                         fail      = 1'b1;
                         fail_code = issue_fail_code;
                     end else if (issue_ack) begin
+                        adv = 1'b1;
+                    end
+                end
+
+                // the DFU checks the operands and starts when they are ready
+                S_COMP: begin
+                    comp_req = 1'b1;
+                    if (comp_fail) begin
+                        fail      = 1'b1;
+                        fail_code = comp_fail_code;
+                    end else if (comp_ack) begin
                         adv = 1'b1;
                     end
                 end
@@ -227,11 +276,11 @@ module decoder #(
 
                 S_FETCH: begin
                     ir    <= instr_data;
-                    state <= next_state;                         // S_EXEC
+                    state <= S_EXEC;
                 end
 
                 default: begin
-                    // S_EXEC / S_ISSUE / S_WAIT / S_DRAIN
+                    // S_EXEC / S_ISSUE / S_COMP / S_WAIT / S_DRAIN
                     if (fail) begin
                         busy  <= 1'b0;
                         state <= S_IDLE;

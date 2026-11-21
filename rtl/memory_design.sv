@@ -2,7 +2,8 @@
 module memory_design #(
     parameter ADDR_WIDTH = 10,
     parameter DATA_WIDTH = 64,
-    parameter KEEP_WIDTH = DATA_WIDTH/8
+    parameter KEEP_WIDTH = DATA_WIDTH/8,
+    parameter LEN_W      = ADDR_WIDTH + 1     // transfer length in words: a full-depth transfer needs one more bit
 )(
     input  logic                    clk,
     input  logic                    rst_n,
@@ -31,17 +32,17 @@ module memory_design #(
     // AXI-Stream side transfer sizing (in words), set before starting a stream
     // Each transfer also has a base: the BRAM word address of the first beat
     // (the slot of the descriptor in its pool, see AGU.sv).
-    input  logic [ADDR_WIDTH-1:0]    in_xfer_len,   // words to accept on s_axis
+    input  logic [LEN_W-1:0]         in_xfer_len,   // words to accept on s_axis
     input  logic [ADDR_WIDTH-1:0]    in_xfer_base,  // first input_buffer address
     input  logic                    in_xfer_start,
     output logic                    in_xfer_done,
 
-    input  logic [ADDR_WIDTH-1:0]    in_b_xfer_len,   // words to accept on s_axis_b
+    input  logic [LEN_W-1:0]         in_b_xfer_len,   // words to accept on s_axis_b
     input  logic [ADDR_WIDTH-1:0]    in_b_xfer_base,  // first input_buffer_b address
     input  logic                    in_b_xfer_start,
     output logic                    in_b_xfer_done,
 
-    input  logic [ADDR_WIDTH-1:0]    out_xfer_len,  // words to send on m_axis
+    input  logic [LEN_W-1:0]         out_xfer_len,  // words to send on m_axis
     input  logic [ADDR_WIDTH-1:0]    out_xfer_base, // first output_buffer address to send
     input  logic                    out_xfer_start,
     output logic                    out_xfer_done,
@@ -55,14 +56,14 @@ module memory_design #(
     output logic [DATA_WIDTH-1:0]    core_in_b_data,
 
     // ---------------- Compute-core side: writes output_buffer --------------
-    input  logic                    core_out_we,
+    input  logic                     core_out_we,
     input  logic [ADDR_WIDTH-1:0]    core_out_addr,
     input  logic [DATA_WIDTH-1:0]    core_out_data
 );
 
     // ===================== input_buffer: S_AXIS write side ==================
     logic [ADDR_WIDTH-1:0] in_wr_addr;
-    logic [ADDR_WIDTH-1:0] in_wr_count;
+    logic [LEN_W-1:0]      in_wr_count;
     logic                  in_busy;
 
     wire in_wr_en = s_axis_tvalid && s_axis_tready;
@@ -120,7 +121,7 @@ module memory_design #(
     // Same as input_buffer above, fed by the second read DMA.
     // Needs blk_mem_gen_2 generated with the same settings as blk_mem_gen_0.
     logic [ADDR_WIDTH-1:0] in_b_wr_addr;
-    logic [ADDR_WIDTH-1:0] in_b_wr_count;
+    logic [LEN_W-1:0]      in_b_wr_count;
     logic                  in_b_busy;
 
     wire in_b_wr_en = s_axis_b_tvalid && s_axis_b_tready;
@@ -178,7 +179,7 @@ module memory_design #(
     localparam OUT_PTR_W      = 2;   // log2(OUT_FIFO_DEPTH)
 
     logic [ADDR_WIDTH-1:0] out_rd_addr;
-    logic [ADDR_WIDTH-1:0] out_rd_count;   // words still to issue
+    logic [LEN_W-1:0]      out_rd_count;   // words still to issue
     logic                  out_busy;       // transfer in progress (BRAM port B enabled)
     logic                  out_rd_valid_d; // doutb holds the word issued last cycle
     logic                  out_rd_last_d;  // ... and it is the last word of the transfer

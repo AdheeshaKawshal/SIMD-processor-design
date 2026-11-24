@@ -6,7 +6,7 @@
 
 | Range | Class |
 |---|---|
-| `00000`–`01101` | Compute (`00000` VADD, `00001` VSUB, `00010` MADD, `00011` MSUB implemented) |
+| `00000`–`01101` | Compute (`00000` VADD, `00001` VSUB, `00010` MADD, `00011` MSUB, `00101` VMUL (`VMUL.S` with bit 14), `00110` VDOT implemented) |
 | `10000`–`10110` | Descriptor config (`10000` `10001` `10010` `10011` `10100` implemented) |
 | `11000`–`11101` | Load / store |
 | `01110`–`01111`, `10111`, `11110`–`11111` | Free |
@@ -43,8 +43,8 @@ descriptor[i] = { ddr_base, rows, cols, lbase, stride,                // set by 
 | SET_DDR_LO | `10001` | desc | `[22:16]` | `ddr_base[15:0]` |
 | SET_LBASE | `10010` | desc | `[22:16]` | BRAM word address of the first word (`lbase`) |
 | SET_STRIDE | `10011` | desc | `[22:16]` | DRAM row pitch in 64-bit words (0 = rows are contiguous in DRAM) |
-| SET_SCALAR_HI | `10101` | desc | `[22:16]` | immediate `[31:16]` |
-| SET_SCALAR_LO | `10110` | desc | `[22:16]` | immediate `[15:0]` |
+| SET_SCALAR_HI | `10101` | desc | `[22:16]` | immediate `[31:16]` (**not implemented**, raises `ERR_ILLEGAL_OP`) |
+| SET_SCALAR_LO | `10110` | desc | `[22:16]` | immediate `[15:0]` (**not implemented**, raises `ERR_ILLEGAL_OP`) |
 
 `SET_SHAPE` sets rows and columns with one instruction:
 
@@ -84,9 +84,9 @@ SET_SHAPE     d0, tile_rows, tile_cols
 |---|---|---|---|
 | VLOAD | `11000` | desc `[26:23]`, pool `[22:21]` (`00` = A, `01` = B), rsvd `[20:0]` | One DMA transfer from `ddr_base` into the given pool at `lbase` for `words` words, on the DMA of that pool. Writes `pool` into the descriptor. Sets `pending`, then `ready` when the data is in the buffer. A result pool (`10`) here is an error. |
 | VLOAD_PAIR | `11001` | descA `[26:23]`, descB `[22:19]`, rsvd `[18:0]` | Starts both input DMAs in the same cycle. `descA` is loaded into pool A and `descB` into pool B. |
-| VSTORE | `11010` | desc `[26:23]`, rsvd `[22:0]` | Output DMA copies the descriptor's result region (`lbase`, `words`) to `ddr_base`. The descriptor must be a compute result (`dst` of VADD / VSUB / MADD / MSUB, else `ERR_DESC`); the store waits until it is `ready`. |
-| SLOAD | `11011` | desc `[26:23]`, rsvd `[22:0]` | Loads a scalar from `ddr_base` into the scalar register for `desc`. |
-| SSTORE | `11100` | desc `[26:23]`, rsvd `[22:0]` | Writes the scalar back to `ddr_base`. |
+| VSTORE | `11010` | desc `[26:23]`, rsvd `[22:0]` | Output DMA copies the descriptor's result region (`lbase`, `words`) to `ddr_base`. The descriptor must be a compute result (`dst` of VADD / VSUB / MADD / MSUB / VMUL / VDOT, else `ERR_DESC`); the store waits until it is `ready`. |
+| SLOAD | `11011` | desc `[26:23]`, rsvd `[22:0]` | **Not implemented** (`ERR_ILLEGAL_OP`). A scalar is a 1 x 1 descriptor loaded with `VLOAD`. |
+| SSTORE | `11100` | desc `[26:23]`, rsvd `[22:0]` | **Not implemented** (`ERR_ILLEGAL_OP`). Store a 1 x 1 result with `VSTORE`. |
 | WAIT | `11101` | desc `[26:23]`, mode `[22]`, rsvd `[21:0]` | Stalls decode until `ready` (mode 0) or `!busy && !pending && !computing` (mode 1) for `desc`. |
 
 A load or store request is rejected with `ERR_BOUNDS` (4) if the footprint is 0, does not fit the buffer, `lbase + words > 1024`, or the stride is smaller than one row. A load channel is busy until its buffer is filled **and** its DMA is idle again, so back-to-back loads on one channel are safe.
@@ -101,8 +101,28 @@ Three operands, RISC-V style. All three are descriptor ids (vector / matrix regi
 | VSUB | `00001` | R | A | B | 0 |
 | MADD | `00010` | R | A | B | 0 |
 | MSUB | `00011` | R | A | B | 0 |
+| VMUL | `00101` | R | A | B | `[14]` = scalar B (`VMUL.S`), `[13:0]` = 0 |
+| VDOT | `00110` | R | A | B | 0 |
 
-`VADD d2, d0, d1` means `d2 = d0 + d1`; `VSUB` is `d2 = d0 - d1`. The data path is **four processing elements** (PEs): a 64-bit buffer word holds four 16-bit elements and PE `p` works on lane `p`, so four elements are combined per cycle (wrap-around, no carry between lanes). Other compute opcodes (`00100`–`01101`) are reserved and raise `ERR_ILLEGAL_OP`.
+All elements are **signed 16-bit**. For the multiplying instructions (`VMUL`, `VDOT`) the product of two elements is 32 bits wide, and the result is narrowed by **truncating its low bits only**: `(value >>> FRAC_BITS)[15:0]`. `FRAC_BITS` is a DPU parameter (default 15 = Q1.15 data; use 0 for plain integers). There is no rounding and no saturation: a result outside the 16-bit range wraps, like `VADD` / `VSUB`.
+
+`VMUL d2, d0, d1` is the element-wise product `d2[i] = d0[i] * d1[i]`: a flat walk like `VADD`, same shape and result rules. Every PE forms the 32-bit product of its lane, drops the low `FRAC_BITS` bits and keeps the next 16. It writes one result word per cycle, with the same timing as `VADD`.
+
+`VMUL.S d2, d0, d1` (`VMUL` with bit 14 set) multiplies a vector or matrix by a **scalar**: `d2[i] = d0[i] * s`, where `d1` is a 1 x 1 descriptor and `s` is lane 0 of its word (the other three lanes are padding and are ignored). `d0` may have any shape and `d2` takes its shape. The DFU keeps the B read address on the scalar's word for the whole run and the DPU gives lane 0 of that word to every PE. The scalar is loaded like any other descriptor (`SET_DDR_*`, `SET_LBASE`, `SET_SHAPE d1, 1, 1`, then a load into pool B), and a `VDOT` result (1 x 1) can be used as one after a `VSTORE` and a load back into pool B. The shape check is `d1` = 1 x 1 instead of "same shape as `d0`". The scalar form exists only for `VMUL`.
+
+`VDOT d2, d0, d1` is the dot product `d2 = sum(d0[i] * d1[i])`. Each PE keeps a 32-bit accumulator and adds `a * b` of its lane every cycle (padding lanes of the last word of a row add 0, as in the `M` forms). After the last word the PE accumulators are summed with the PEs' own adders as a binary tree: the registers are fed back to the adder inputs, PE `i` adds the pair `acc[2i]`, `acc[2i+1]` and loads the sum into `acc[i]`, so every level halves the number of values (4 PEs: `acc0 = acc0+acc1` and `acc1 = acc2+acc3`, then `acc0 = acc0+acc1`; `log2(PEs)` cycles). The sum is narrowed to 16 bits as above and written to the output buffer at `dst`'s `lbase`: lane 0 of one word, the other lanes 0. `dst` gets shape 1 x 1 (1 word), so `VSTORE d2` writes one 64-bit word whose low 16 bits are the result. Operands may be vectors (1 row) or matrices (the sum runs over every element). It takes `LEVELS + 2` cycles after the last word.
+
+**Scalars** are 1 x 1 descriptors: one element in lane 0 of a 64-bit word, the other lanes are padding (their value is ignored). Scalar `+`, `-`, `*` are `VADD`, `VSUB`, `VMUL` with two 1 x 1 operands.
+
+| Operation | Instruction |
+|---|---|
+| vector `+` / `-` | `VADD` / `VSUB` (`MADD` / `MSUB` for matrices) |
+| vector `*` vector (element-wise) | `VMUL` |
+| vector `*` scalar | `VMUL.S` (bit 14) |
+| dot product | `VDOT` |
+| scalar `+` / `-` / `*` scalar | `VADD` / `VSUB` / `VMUL` on 1 x 1 descriptors |
+
+`VADD d2, d0, d1` means `d2 = d0 + d1`; `VSUB` is `d2 = d0 - d1`. The data path is **four processing elements** (PEs): a 64-bit buffer word holds four 16-bit elements and PE `p` works on lane `p`, so four elements are combined per cycle (wrap-around, no carry between lanes). Other compute opcodes (`00100`, `00111`–`01101`) are reserved and raise `ERR_ILLEGAL_OP`.
 
 The `V` and `M` forms differ in how they walk the operands:
 
@@ -116,10 +136,10 @@ Use the `M` forms for matrices: the zero padding keeps the result valid as input
 
 The DFU (compute address unit) executes them, independently of the load/store engine:
 
-- **Operands:** `srcA` must be a pool-A descriptor and `srcB` a pool-B descriptor (one read port per input buffer). They must have the same shape (`rows` and `cols`). `dst` must differ from both.
+- **Operands:** `srcA` must be a pool-A descriptor and `srcB` a pool-B descriptor (one read port per input buffer). They must have the same shape (`rows` and `cols`), except for `VMUL.S`, where `srcB` must be 1 x 1 (a scalar). `dst` must differ from both.
 - **Issue:** like VLOAD, issue is non-blocking. The decoder holds the request until the DFU accepts it, then moves on. The DFU waits until `srcA` and `srcB` are `ready`, `dst` is not `pending` / `busy`, no descriptor is `shape_busy`, and the previous compute is finished.
 - **Shape:** for `MADD` / `MSUB` the shape check is on `rows` and `cols` (a 4 x 8 and an 8 x 4 matrix are different even though both are 8 words).
-- **Result:** `dst` gets pool = result and the shape of the operands. It is written to the output buffer at `dst`'s own `lbase` (its `SET_LBASE`; `dst` needs no `SET_SHAPE`). It is `computing` until the last word is written, then `ready`.
+- **Result:** `dst` gets pool = result and the shape of the operands (`srcA` for `VMUL.S`; 1 x 1 for `VDOT`). It is written to the output buffer at `dst`'s own `lbase` (its `SET_LBASE`; `dst` needs no `SET_SHAPE`). It is `computing` until the last word is written, then `ready`.
 - **Errors:** `ERR_DESC` (2) for an invalid / never-loaded source, wrong pool or `dst == src`; `ERR_BOUNDS` (4) for different shapes or a result that does not fit the output buffer at `dst`'s `lbase`.
 
 ## Overlap protection

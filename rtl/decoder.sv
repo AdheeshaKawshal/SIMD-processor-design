@@ -14,6 +14,9 @@
 //   VSTORE     d     -> issue request: output DMA (needs a finished result)
 //   VADD / VSUB dst,srcA,srcB -> issue request to the DFU (dst = srcA +/- srcB), flat over the footprint
 //   MADD / MSUB dst,srcA,srcB -> same, but row by row on matrices (padding lanes of every row are 0)
+//   VMUL dst,srcA,srcB -> same request, dst = srcA * srcB element by element (signed 16-bit, low FRAC_BITS dropped)
+//                         with bit 14 set, srcB is a 1 x 1 scalar multiplied with every element of srcA
+//   VDOT dst,srcA,srcB -> same request, dst = sum(srcA[i] * srcB[i]) as one signed 16-bit scalar (1 word)
 //   WAIT   d,m       -> stalls until descriptor d is ready (m=0) or idle (m=1)
 // Anything else (other compute opcodes, SLOAD/SSTORE, SET_SCALAR_*) raises ERR_ILLEGAL_OP.
 //
@@ -66,8 +69,9 @@ module decoder #(
 
     // ---------------- DFU: compute request ----------------
     output logic                    comp_req,      // held until comp_ack or comp_fail
-    output logic [1:0]               comp_op,       // 0 = add, 1 = subtract
-    output logic                    comp_mat,      // 0 = vector op (flat), 1 = matrix op (row by row)
+    output logic [1:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product
+    output logic                    comp_mat,      // 0 = vector op (flat), 1 = matrix op / dot product (row by row)
+    output logic                    comp_sb,       // VMUL with bit 14: srcB is a 1 x 1 scalar, broadcast to every lane
     output logic [DESC_ID_W-1:0]     comp_dst,
     output logic [DESC_ID_W-1:0]     comp_a,
     output logic [DESC_ID_W-1:0]     comp_b,
@@ -89,6 +93,8 @@ module decoder #(
     localparam [4:0] OP_VSUB        = 5'b00001;   // dst = srcA - srcB
     localparam [4:0] OP_MADD        = 5'b00010;   // matrix: dst = srcA + srcB, row by row
     localparam [4:0] OP_MSUB        = 5'b00011;   // matrix: dst = srcA - srcB, row by row
+    localparam [4:0] OP_VMUL        = 5'b00101;   // dst = srcA * srcB, element by element (vector, flat)
+    localparam [4:0] OP_VDOT        = 5'b00110;   // dst = sum(srcA * srcB), one signed 16-bit scalar
     localparam [4:0] OP_SET_DDR_HI  = 5'b10000;
     localparam [4:0] OP_SET_DDR_LO  = 5'b10001;
     localparam [4:0] OP_SET_LBASE   = 5'b10010;
@@ -155,8 +161,15 @@ module decoder #(
     assign comp_dst = f_desc;
     assign comp_a   = ir[22 -: DESC_ID_W];
     assign comp_b   = ir[18 -: DESC_ID_W];
-    assign comp_op  = {1'b0, opcode[0]};   // opcode[0]: subtract
-    assign comp_mat = opcode[1];           // opcode[1]: matrix (row-wise) instead of vector
+    // VADD/VSUB/MADD/MSUB: opcode[0] = subtract, opcode[1] = matrix (row-wise) instead of vector
+    // VDOT: dot product (DPU op 2); it walks row by row so the padding lanes of the last word add 0
+    // VMUL: element-wise multiply (DPU op 3), flat walk like VADD
+    wire is_dot     = (opcode == OP_VDOT);
+    wire is_vmul    = (opcode == OP_VMUL);
+    assign comp_op  = is_dot  ? 2'd2 :
+                      is_vmul ? 2'd3 : {1'b0, opcode[0]};
+    assign comp_mat = is_dot ? 1'b1 : opcode[1];
+    assign comp_sb  = is_vmul && ir[14];   // VMUL flag [14]: vector x scalar
 
     wire last_instr = (pc + 1'b1 == inst_count);
 
@@ -197,7 +210,9 @@ module decoder #(
                             OP_VADD,
                             OP_VSUB,
                             OP_MADD,
-                            OP_MSUB:   next_state = S_COMP;
+                            OP_MSUB,
+                            OP_VMUL,
+                            OP_VDOT:   next_state = S_COMP;
                             OP_WAIT:   next_state = S_WAIT;
                             default: begin
                                 fail      = 1'b1;

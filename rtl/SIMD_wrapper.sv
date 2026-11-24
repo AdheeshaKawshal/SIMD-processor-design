@@ -287,6 +287,7 @@ module SIMD_wrapper #(
     wire                   comp_req, comp_ack, comp_fail;
     wire [1:0]             comp_op;
     wire                   comp_mat;
+    wire                   comp_sb;                // VMUL with a scalar srcB
     wire [DESC_ID_W-1:0]   comp_dst, comp_a, comp_b;
     wire [2:0]             comp_fail_code;
 
@@ -304,6 +305,7 @@ module SIMD_wrapper #(
     wire [MEM_ADDR_WIDTH-1:0] dfu_a_base, dfu_b_base, dfu_d_base;
     wire                   dpu_in_valid;
     wire [1:0]             dpu_op;
+    wire                   dpu_first, dpu_last, dpu_bcast_b;
     wire [3:0]             dpu_mask;
     wire                   wait_ready, wait_pending, wait_busy;
     wire                   st_go;
@@ -373,6 +375,7 @@ module SIMD_wrapper #(
         .comp_req        (comp_req),
         .comp_op         (comp_op),
         .comp_mat        (comp_mat),
+        .comp_sb         (comp_sb),
         .comp_dst        (comp_dst),
         .comp_a          (comp_a),
         .comp_b          (comp_b),
@@ -703,6 +706,7 @@ module SIMD_wrapper #(
         .comp_req       (comp_req),
         .comp_op        (comp_op),
         .comp_mat       (comp_mat),
+        .comp_sb        (comp_sb),
         .comp_dst       (comp_dst),
         .comp_a         (comp_a),
         .comp_b         (comp_b),
@@ -755,7 +759,11 @@ module SIMD_wrapper #(
 
         .dpu_in_valid   (dpu_in_valid),
         .dpu_op         (dpu_op),
-        .dpu_mask       (dpu_mask)
+        .dpu_first      (dpu_first),
+        .dpu_last       (dpu_last),
+        .dpu_bcast_b    (dpu_bcast_b),
+        .dpu_mask       (dpu_mask),
+        .dpu_out_valid  (core_out_we)
     );
 
     // ------------------------------------------------------------------
@@ -772,6 +780,9 @@ module SIMD_wrapper #(
 
         .in_valid  (dpu_in_valid),
         .op        (dpu_op),
+        .in_first  (dpu_first),
+        .in_last   (dpu_last),
+        .in_bcast_b (dpu_bcast_b),
         .in_mask   (dpu_mask),
         .a         (core_in_data),
         .b         (core_in_b_data),

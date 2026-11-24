@@ -7,6 +7,9 @@
 // independently of the load/store engine: the decoder hands it one 3-operand request
 //
 //     VADD / VSUB  dst, srcA, srcB          dst = srcA (op) srcB
+//     VMUL         dst, srcA, srcB          dst = srcA * srcB, element by element (flat walk like VADD)
+//     VMUL.S       dst, srcA, srcB          dst = srcA * s, srcB is a 1 x 1 scalar (lane 0 of its word)
+//     VDOT         dst, srcA, srcB          dst = sum(srcA[i] * srcB[i])   one signed 16-bit scalar
 //
 // and moves on; the DFU runs the whole vector / matrix while later VLOAD / VSTORE keep going.
 //
@@ -37,6 +40,17 @@
 //   cycle t+1 : BRAM data valid, dpu_in_valid
 //   cycle t+2 : DPU result valid, wr_addr = word i's destination (core_out_we = DPU out_valid)
 // `done` pulses in the cycle of the last write.
+//
+// Dot product (VDOT): the walk is the row-by-row walk, so the padding lanes at the end of a row
+// are masked and add 0. Every word goes into the DPU's PE accumulators; the DPU reduces them to
+// one scalar after the last word and writes it ONCE, to the first word of dst (lane 0, the other
+// lanes 0). So for VDOT the write address is dst's base (not the walking address), `done` is the
+// DPU's out_valid, and the result descriptor is 1 row x 1 col = 1 word. The two operands may be
+// vectors (1 row) or matrices (the sum then runs over every element).
+//
+// Scalar operand (comp_sb, VMUL with bit 14): srcB must be 1 x 1. The B read address stays on the
+// scalar's word for the whole run (it is read again every cycle) and dpu_bcast_b tells the DPU to
+// give lane 0 of that word to every PE. srcA may have any shape; the result takes srcA's shape.
 //////////////////////////////////////////////////////////////////////////////////
 module DFU #(
     parameter DESC_ID_W      = 4,
@@ -49,8 +63,9 @@ module DFU #(
 
     // ---------------- compute request (from decoder) ----------------
     input  logic                        comp_req,        // held by the decoder until ack or fail
-    input  logic [1:0]                  comp_op,         // DPU operation (0 = add, 1 = sub)
-    input  logic                        comp_mat,        // 0 = vector op: flat walk; 1 = matrix op: row by row
+    input  logic [1:0]                  comp_op,         // DPU operation (0 = add, 1 = sub, 2 = dot product)
+    input  logic                        comp_mat,        // 0 = vector op: flat walk; 1 = matrix op: row by row (dot product too)
+    input  logic                        comp_sb,         // srcB is a 1 x 1 scalar, broadcast to every lane
     input  logic [DESC_ID_W-1:0]        comp_dst,
     input  logic [DESC_ID_W-1:0]        comp_a,
     input  logic [DESC_ID_W-1:0]        comp_b,
@@ -107,12 +122,17 @@ module DFU #(
     // ---------------- DPU control ----------------
     output logic                        dpu_in_valid,    // BRAM data on the DPU inputs is valid
     output logic [1:0]                  dpu_op,
-    output logic [3:0]                  dpu_mask         // valid lanes of the word at the DPU inputs
+    output logic                        dpu_first,       // dot product: first word of the run
+    output logic                        dpu_last,        // dot product: last word of the run
+    output logic                        dpu_bcast_b,     // scalar srcB: lane 0 of the B word goes to every PE
+    output logic [3:0]                  dpu_mask,        // valid lanes of the word at the DPU inputs
+    input  logic                        dpu_out_valid    // the DPU presents a result (the scalar of a dot product)
 );
 
     // pool encoding / error codes (keep in sync with AGU.sv and decoder.sv)
     localparam [1:0] POOL_A      = 2'b00;
     localparam [1:0] POOL_B      = 2'b01;
+    localparam [1:0] OP_DOT      = 2'd2;     // keep in sync with DPU.sv (OP_MAC)
     localparam [2:0] ERR_DESC    = 3'd2;
     localparam [2:0] ERR_BOUNDS  = 3'd4;
 
@@ -132,11 +152,15 @@ module DFU #(
                    || !a_loaded || !b_loaded
                    || (comp_dst == comp_a) || (comp_dst == comp_b);
 
-    // the result has the shape of the operands and must fit the output buffer at dst's base
-    wire [17:0] dst_end    = {2'b00, ld_lbase} + {{(18-WORDS_W){1'b0}}, la_words};
-    wire        err_bounds = (la_rows != lb_rows) || (la_cols != lb_cols)
-                          || (la_words == '0) || (la_words != lb_words)
-                          || (dst_end > DEPTH);
+    // the result has the shape of the operands (a dot product: one element, 1 word) and must fit
+    // the output buffer at dst's base
+    wire        is_dot     = (comp_op == OP_DOT);
+    wire [WORDS_W-1:0] res_words = is_dot ? {{(WORDS_W-1){1'b0}}, 1'b1} : la_words;
+    wire [17:0] dst_end    = {2'b00, ld_lbase} + {{(18-WORDS_W){1'b0}}, res_words};
+    // scalar srcB: it must be 1 x 1 and srcA keeps any shape; otherwise both shapes must be equal
+    wire        shape_bad  = comp_sb ? ((lb_rows != 11'd1) || (lb_cols != 11'd1))
+                                     : ((la_rows != lb_rows) || (la_cols != lb_cols) || (la_words != lb_words));
+    wire        err_bounds = shape_bad || (la_words == '0) || (dst_end > DEPTH);
 
     assign comp_fail      = comp_req && !shape_wait && (err_desc || err_bounds);
     assign comp_fail_code = err_desc ? ERR_DESC : ERR_BOUNDS;
@@ -146,9 +170,9 @@ module DFU #(
 
     assign go       = comp_ack;
     assign go_dst   = comp_dst;
-    assign go_rows  = la_rows;
-    assign go_cols  = la_cols;
-    assign go_words = la_words;
+    assign go_rows  = is_dot ? 11'd1 : la_rows;
+    assign go_cols  = is_dot ? 11'd1 : la_cols;
+    assign go_words = res_words;
 
     // ------------------------------------------------------------------
     // Address walk + pipeline
@@ -160,9 +184,12 @@ module DFU #(
     logic [3:0]                last_mask_q;             // valid lanes of the last word of a row
     logic [MEM_ADDR_WIDTH-1:0] a_addr_q, b_addr_q, d_addr_q;
     logic [1:0]                op_q;
+    logic                      dot_q;                   // this run is a dot product
+    logic                      sb_q;                    // this run has a scalar srcB
+    logic                      first_pend;              // the first word of the run is not issued yet
     logic [DESC_ID_W-1:0]      dst_q;
 
-    logic                      s1_valid, s1_last;       // data valid at the DPU inputs
+    logic                      s1_valid, s1_last, s1_first;   // data valid at the DPU inputs
     logic [3:0]                s1_mask;
     logic [MEM_ADDR_WIDTH-1:0] s1_addr;
     logic                      s2_valid, s2_last;       // result valid at the DPU output
@@ -170,11 +197,15 @@ module DFU #(
 
     assign rd_a_addr    = a_addr_q;
     assign rd_b_addr    = b_addr_q;
-    assign wr_addr      = s2_addr;
+    // dot product: the single scalar is written at dst's base when the DPU has reduced the PEs
+    assign wr_addr      = dot_q ? d_base : s2_addr;
     assign dpu_in_valid = s1_valid;
+    assign dpu_first    = s1_first;
+    assign dpu_last     = s1_last;
+    assign dpu_bcast_b  = sb_q;
     assign dpu_mask     = s1_mask;
     assign dpu_op       = op_q;
-    assign done         = s2_valid && s2_last;
+    assign done         = dot_q ? dpu_out_valid : (s2_valid && s2_last);
     assign done_dst     = dst_q;
 
     // words per row, and the valid lanes of the last word of a row (cols = 4*(cw-1) + 1..4)
@@ -206,9 +237,13 @@ module DFU #(
             d_base   <= '0;
             d_words  <= '0;
             op_q     <= '0;
+            dot_q    <= 1'b0;
+            sb_q     <= 1'b0;
+            first_pend <= 1'b0;
             dst_q    <= '0;
             s1_valid <= 1'b0;
             s1_last  <= 1'b0;
+            s1_first <= 1'b0;
             s1_addr  <= '0;
             s2_valid <= 1'b0;
             s2_last  <= 1'b0;
@@ -217,7 +252,9 @@ module DFU #(
             // issue stage -> DPU input stage -> DPU output stage
             s1_valid <= issuing;
             s1_last  <= issuing && last_in_row && last_row;
+            s1_first <= issuing && first_pend;
             s1_mask  <= (issuing && last_in_row) ? last_mask_q : 4'hF;
+            if (issuing) first_pend <= 1'b0;
             s1_addr  <= d_addr_q;
             s2_valid <= s1_valid;
             s2_last  <= s1_last;
@@ -239,12 +276,15 @@ module DFU #(
                 b_base   <= lb_base;
                 b_words  <= lb_words;
                 d_base   <= ld_lbase[MEM_ADDR_WIDTH-1:0];
-                d_words  <= la_words;
+                d_words  <= res_words;
                 op_q     <= comp_op;
+                dot_q    <= is_dot;
+                sb_q     <= comp_sb;
+                first_pend <= 1'b1;
                 dst_q    <= comp_dst;
             end else if (issuing) begin
                 a_addr_q <= a_addr_q + 1'b1;
-                b_addr_q <= b_addr_q + 1'b1;
+                if (!sb_q) b_addr_q <= b_addr_q + 1'b1;     // a scalar srcB stays on its one word
                 d_addr_q <= d_addr_q + 1'b1;
                 if (last_in_row) begin
                     if (last_row) issuing <= 1'b0;

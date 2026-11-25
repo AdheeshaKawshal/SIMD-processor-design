@@ -12,6 +12,15 @@
  *   3. strided tile   MADD on a 4 x 8 tile of an 8 x 64-element matrix in DDR
  *                     (SET_STRIDE: one DMA transaction per tile row), the rest of the result
  *                     matrix has to stay untouched
+ *   4. VSUB           vector subtract, 16-bit wrap-around corners
+ *   5. VMUL           element-wise product in Q1.15 ((a * b) >> 15), corner values
+ *   6. VMUL.S         scalar x vector (srcA is a 1 x 1 scalar), scalar lane garbage ignored
+ *   7. VDOT           dot product: 16, 5 (masked padding), 1 and 63 elements
+ *   8. MMUL           matrix multiply: square, K = 1, odd K and N, vector x matrix, matrix x column
+ *   9. write-back     results written into pool A / B (SET_LBASE pool field) and used by the next MMUL
+ *  10. high descriptor ids (d10..d15) and the accumulators restarting between two VDOTs
+ *  11. error codes    bad programs must stop with the expected code
+ * Tests 4..11 print one line per case (PASS / FAIL, the first wrong elements in hex).
  *
  * Reading the printout
  *   - vectors are printed 16 elements per line, with the index range of the line
@@ -25,10 +34,14 @@
  * (four processing elements, one per lane). A matrix is stored row-major, every row padded
  * to a multiple of 4 elements, so a row of `cols` elements takes ceil(cols / 4) words.
  *
- * Instruction format:  [31:27] opcode | [26:23] descriptor | [22:0] operands
+ * Instruction format (5-bit id field, 16 descriptors in the table, ids 16..31 raise error 2):
+ *   [31:27] opcode | [26:22] descriptor | [21:0] operands
+ *   compute: dst [26:22], srcA [21:17], srcB [16:12], bit 11 = srcA is a scalar (VMUL.S)
+ *   SET_LBASE: bits [17:16] = where a compute writes this descriptor's result:
+ *              0 output buffer (VSTORE reads it there), 1 pool A, 2 pool B (not storable)
  *
- * The pool is not set by any SET_* instruction: VLOAD_PAIR loads its first descriptor
- * into pool A and its second into pool B, VSTORE uses the result pool. Every descriptor
+ * The pool of a loaded descriptor is not set by any SET_* instruction: VLOAD_PAIR loads its first descriptor
+ * into pool A and its second into pool B, VSTORE uses the output buffer. Every descriptor
  * is placed in its buffer by SET_LBASE (BRAM word address, the size comes from SET_SHAPE).
  * The hardware derives the footprint (words = rows * ceil(cols / 4)). The buffers are
  * 1024 words deep. Descriptors keep their fields between programs, so every program
@@ -47,10 +60,14 @@
 #define INSTR_BASE      0x800
 
 /* opcodes */
-#define VADD            0x00u           /* dst [26:23], srcA [22:19], srcB [18:15]: flat vector op */
+#define VADD            0x00u           /* dst [26:22], srcA [21:17], srcB [16:12]: flat vector op (5-bit id field, 16 descriptors) */
 #define VSUB            0x01u
 #define MADD            0x02u           /* same fields: matrix op, row by row, padding lanes = 0 */
 #define MSUB            0x03u
+#define MMUL            0x04u           /* matrix multiply C = A x B (A is M x K, B is K x N, C is M x N) */
+#define VMUL            0x05u           /* element-wise product in Q1.15: (a * b) >> 15, 16 bits kept */
+#define VDOT            0x06u           /* dot product: one 16-bit result in lane 0 of the result word */
+#define VLOAD           0x18u
 #define SET_DDR_HI      0x10u
 #define SET_DDR_LO      0x11u
 #define SET_LBASE       0x12u           /* BRAM word address of the descriptor */
@@ -64,16 +81,19 @@
 #define R(o)     Xil_In32(REG + (o))
 
 /* instruction builders */
-#define INSTR(op, d, x)   (((u32)(op) << 27) | ((u32)(d) << 23) | (u32)(x))
+#define INSTR(op, d, x)   (((u32)(op) << 27) | ((u32)(d) << 22) | (u32)(x))
 #define DDR_HI(d, a)      INSTR(SET_DDR_HI, d, (u32)(a) >> 16)
 #define DDR_LO(d, a)      INSTR(SET_DDR_LO, d, (u32)(a) & 0xFFFFu)
 #define LBASE(d, base)    INSTR(SET_LBASE, d, base)
 #define STRIDE(d, words)  INSTR(SET_STRIDE, d, words)
 #define SHAPE(d, rows, cols) INSTR(SET_SHAPE, d, ((u32)(rows) << 11) | (u32)(cols))
-#define LOAD_PAIR(a, b)   (((u32)VLOAD_PAIR << 27) | ((u32)(a) << 23) | ((u32)(b) << 19))
-#define COMP(op, dst, a, b) (((u32)(op) << 27) | ((u32)(dst) << 23) | ((u32)(a) << 19) | ((u32)(b) << 15))
+#define LOAD_PAIR(a, b)   (((u32)VLOAD_PAIR << 27) | ((u32)(a) << 22) | ((u32)(b) << 17))
+#define COMP(op, dst, a, b) (((u32)(op) << 27) | ((u32)(dst) << 22) | ((u32)(a) << 17) | ((u32)(b) << 12))
 #define STORE(d)          INSTR(VSTORE, d, 0)
-#define WAIT_IDLE(d)      (((u32)WAIT << 27) | ((u32)(d) << 23) | (1u << 22))
+#define WAIT_IDLE(d)      (((u32)WAIT << 27) | ((u32)(d) << 22) | (1u << 21))
+#define COMP_S(op, dst, a, b) (COMP(op, dst, a, b) | (1u << 11))          /* VMUL.S: srcA is a 1 x 1 scalar */
+#define LBASE_P(d, base, pool) INSTR(SET_LBASE, d, ((u32)(pool) << 16) | (u32)(base))   /* pool: 0 output buffer, 1 A, 2 B */
+#define VLOAD_D(d, pool)  INSTR(VLOAD, d, (u32)(pool) << 20)              /* pool: 0 = A, 1 = B */
 
 /* DDR buffers */
 #define A_ADDR          0x10000000u     /* test 1: vectors */
@@ -201,21 +221,37 @@ static void verdict(const char *name, int bad, int checked)
     }
 }
 
-/* write a program, start it, wait for DONE; returns 0 when it finished without error */
-static int run_program(const u32 *prog, int count)
+/* write a program, start it, wait for DONE; returns 0 when it finished without error, otherwise the
+ * processor's error code (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count), or 99 on a timeout */
+static int run_raw(const u32 *prog, int count)
 {
     for (int i = 0; i < count; i++)
         W(INSTR_BASE + 4 * i, prog[i]);
     W(PROC_INST_COUNT, count);
     W(PROC_CTRL, 1);
 
-    u32 st;
-    do { st = R(PROC_STATUS); } while (!(st & 0xC));   /* DONE or ERROR */
+    u32 st = 0;
+    for (u32 t = 0; t < 100000000u; t++) {
+        st = R(PROC_STATUS);
+        if (st & 0xC) break;                           /* DONE or ERROR */
+    }
+    if (!(st & 0xC)) return 99;                        /* never finished */
 
     if (st & 0x8) {
-        xil_printf("\r\n ERROR from the processor, code %d (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count)\r\n",
-                   R(PROC_ERR_CODE));
+        int code = (int)R(PROC_ERR_CODE);
         W(PROC_CTRL, 0x8);                             /* CLR_ERR */
+        return code ? code : 98;
+    }
+    return 0;
+}
+
+/* the same, printing the outcome; returns 0 when it finished without error */
+static int run_program(const u32 *prog, int count)
+{
+    int err = run_raw(prog, count);
+
+    if (err) {
+        xil_printf("\r\n ERROR from the processor, code %d (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count, 99 timeout)\r\n", err);
         return -1;
     }
     xil_printf(" program of %d instructions finished\r\n", count);
@@ -430,14 +466,493 @@ static void test_tile(void)
     verdict("test 3", bad, BIG_ROWS * BIG_PE);
 }
 
+/* ================================================================== helpers for tests 4..11 */
+#define X_A             0x16000000u     /* inputs */
+#define X_B             0x16100000u
+#define X_E             0x16200000u     /* third operand (E / F of the write-back test) */
+#define X_R1            0x17000000u     /* results */
+#define X_R2            0x17100000u
+#define X_R3            0x17200000u
+
+#define F_SCALAR_A      1               /* srcA is a 1 x 1 scalar (VMUL.S) */
+
+static u32 gprog[40];                   /* the program under construction (every program is at most 32 instructions) */
+static int glen;
+
+static void emit(u32 w) { gprog[glen++] = w; }
+
+/* a source descriptor: DRAM address, BRAM placement, shape; its result pool field is 0 */
+static void p_mat(int d, u32 ddr, int rows, int cols, int base)
+{
+    emit(DDR_HI(d, ddr));
+    emit(DDR_LO(d, ddr));
+    emit(LBASE_P(d, base, 0));
+    emit(STRIDE(d, 0));
+    emit(SHAPE(d, rows, cols));
+}
+
+/* a result descriptor: its shape comes from the compute. pool: 0 output buffer, 1 pool A, 2 pool B */
+static void p_dst(int d, u32 ddr, int base, int pool)
+{
+    emit(DDR_HI(d, ddr));
+    emit(DDR_LO(d, ddr));
+    emit(LBASE_P(d, base, pool));
+    emit(STRIDE(d, 0));
+}
+
+static u32 rng_state = 0x2545F491u;
+
+static u16 rnd16(void)                  /* xorshift32 */
+{
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return (u16)(rng_state >> 8);
+}
+
+/* Q1.15 product: signed 16 x 16 -> 32 bits, the low 15 bits dropped, 16 bits kept (no rounding, no saturation) */
+static u16 mulq(u16 a, u16 b)
+{
+    s32 p = (s32)(s16)a * (s32)(s16)b;
+    return (u16)(p >> 15);
+}
+
+/* dot product: 32-bit wrapping sum of the products, then the same narrowing */
+static u16 dot_ref(const u16 *a, const u16 *b, int n)
+{
+    u32 sum = 0;
+
+    for (int i = 0; i < n; i++)
+        sum += (u32)((s32)(s16)a[i] * (s32)(s16)b[i]);
+    return (u16)((s32)sum >> 15);
+}
+
+/* C = A x B for an m x k matrix (row pitch pa) and a k x n matrix (row pitch pb); the result has the pitch pb,
+ * its padding columns are 0 */
+static void ref_mmul(const volatile u16 *a, int pa, const volatile u16 *b, int pb, int m, int k, int n, u16 *e)
+{
+    for (int i = 0; i < m; i++)
+        for (int c = 0; c < pb; c++) {
+            u32 sum = 0;
+            if (c < n)
+                for (int kk = 0; kk < k; kk++)
+                    sum += (u32)((s32)(s16)a[i * pa + kk] * (s32)(s16)b[kk * pb + c]);
+            e[i * pb + c] = (c < n) ? (u16)((s32)sum >> 15) : 0;
+        }
+}
+
+static void case_result(const char *name, int bad, int n)
+{
+    if (bad == 0) {
+        xil_printf("  [PASS] %s (%d values)\r\n", name, n);
+    } else {
+        xil_printf("  [FAIL] %s: %d of %d values differ\r\n", name, bad, n);
+        failures += bad;
+    }
+}
+
+/* compare n elements, print the first few differences in hex, return the number of differences */
+static int compare16(const volatile u16 *hw, const u16 *exp, int n)
+{
+    int bad = 0;
+
+    for (int i = 0; i < n; i++)
+        if (hw[i] != exp[i]) {
+            if (bad < 6) {
+                xil_printf("     element %d: hardware ", i);
+                put_hex4(hw[i]);
+                xil_printf(", expected ");
+                put_hex4(exp[i]);
+                xil_printf("\r\n");
+            }
+            bad++;
+        }
+    return bad;
+}
+
+/* the 4 elements after a result must still hold the marker the test wrote there */
+static int guard_bad(const volatile u16 *r, int n)
+{
+    int bad = 0;
+
+    for (int i = n; i < n + 4; i++)
+        if (r[i] != 0xBEEF) bad++;
+    if (bad) xil_printf("     the write DMA wrote past the end of the result (%d words)\r\n", bad);
+    return bad;
+}
+
+static void settle(void)                /* let the DMAs of an aborted program finish */
+{
+    for (volatile u32 i = 0; i < 4000000u; i++) { }
+}
+
+/* runs gprog; returns 0 when it finished without error */
+static int run_case(const char *name)
+{
+    int err = run_raw(gprog, glen);
+
+    if (err) {
+        xil_printf("  [FAIL] %s: processor error code %d\r\n", name, err);
+        failures++;
+        return -1;
+    }
+    return 0;
+}
+
+/* one compute on vectors: d0 = A, d1 = B, d2 = op(A, B), stored to X_R1.
+ * A and B have n_in elements (A is one scalar with F_SCALAR_A); n_out elements of the result are compared.
+ * The padding lanes of the last input word and the unused lanes of a scalar word hold garbage on purpose. */
+static void vec_case(const char *name, u32 op, int flags, const u16 *a, const u16 *b, int n_in,
+                     const u16 *exp, int n_out)
+{
+    volatile u16 *pa = (u16 *)X_A;
+    volatile u16 *pb = (u16 *)X_B;
+    volatile u16 *pr = (u16 *)X_R1;
+    int scalar  = flags & F_SCALAR_A;
+    int words   = (n_in + 3) / 4;
+
+    for (int i = 0; i < words * 4; i++) {
+        pb[i] = (i < n_in) ? b[i] : 0x7FFF;
+        if (!scalar) pa[i] = (i < n_in) ? a[i] : 0x7FFF;
+    }
+    if (scalar)
+        for (int i = 0; i < 4; i++) pa[i] = (i == 0) ? a[0] : 0xAAAA;
+    for (int i = 0; i < n_out + 4; i++) pr[i] = 0xBEEF;
+    Xil_DCacheFlushRange(X_A, words * 8);
+    Xil_DCacheFlushRange(X_B, words * 8);
+    Xil_DCacheFlushRange(X_R1, (n_out + 4) * 2);
+
+    glen = 0;
+    p_mat(0, X_A, 1, scalar ? 1 : n_in, 0);
+    p_mat(1, X_B, 1, n_in, 0);
+    p_dst(2, X_R1, 0, 0);
+    emit(LOAD_PAIR(0, 1));
+    emit(scalar ? COMP_S(op, 2, 0, 1) : COMP(op, 2, 0, 1));
+    emit(STORE(2));
+    emit(WAIT_IDLE(2));
+    if (run_case(name)) return;
+
+    Xil_DCacheInvalidateRange(X_R1, (n_out + 4) * 2);
+    int bad = compare16(pr, exp, n_out) + guard_bad(pr, n_out);
+    case_result(name, bad, n_out);
+}
+
+/* VDOT: the result is one word, the dot product in lane 0 and 0 in the other three lanes */
+static void dot_case(const char *name, const u16 *a, const u16 *b, int n)
+{
+    u16 exp[4];
+
+    exp[0] = dot_ref(a, b, n);
+    exp[1] = exp[2] = exp[3] = 0;
+    vec_case(name, VDOT, 0, a, b, n, exp, 4);
+}
+
+/* C = A x B for random m x k and k x n matrices; the padding columns of the result have to be 0 */
+static void mmul_case(const char *name, int m, int k, int n)
+{
+    volatile u16 *a = (u16 *)X_A;
+    volatile u16 *b = (u16 *)X_B;
+    volatile u16 *r = (u16 *)X_R1;
+    static u16 e[16 * 16];
+    int pa = (k + 3) & ~3;                      /* row pitches in elements: rows are padded to whole words */
+    int pb = (n + 3) & ~3;
+
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < pa; j++) a[i * pa + j] = (j < k) ? rnd16() : 0x5555;
+    for (int i = 0; i < k; i++)
+        for (int j = 0; j < pb; j++) b[i * pb + j] = (j < n) ? rnd16() : 0xAAAA;
+    for (int i = 0; i < m * pb + 4; i++) r[i] = 0xBEEF;
+    Xil_DCacheFlushRange(X_A, m * pa * 2);
+    Xil_DCacheFlushRange(X_B, k * pb * 2);
+    Xil_DCacheFlushRange(X_R1, (m * pb + 4) * 2);
+    ref_mmul(a, pa, b, pb, m, k, n, e);
+
+    glen = 0;
+    p_mat(0, X_A, m, k, 0);
+    p_mat(1, X_B, k, n, 0);
+    p_dst(2, X_R1, 0, 0);
+    emit(LOAD_PAIR(0, 1));
+    emit(COMP(MMUL, 2, 0, 1));
+    emit(STORE(2));
+    emit(WAIT_IDLE(2));
+    if (run_case(name)) return;
+
+    Xil_DCacheInvalidateRange(X_R1, (m * pb + 4) * 2);
+    int bad = compare16(r, e, m * pb) + guard_bad(r, m * pb);
+    case_result(name, bad, m * pb);
+}
+
+/* ================================================================== 4. VSUB */
+static void test_vsub(void)
+{
+    u16 a[32], b[32], e[32];
+    static const u16 ca[8] = {0x0000, 0x0001, 0x8000, 0xFFFF, 0x7FFF, 0x0000, 100, 0x1234};
+    static const u16 cb[8] = {0x0001, 0xFFFF, 0x0001, 0xFFFF, 0xFFFF, 0x0000, 200, 0x1234};
+
+    banner("TEST 4: vector subtract  VSUB  (16-bit wrap-around corners)");
+    for (int i = 0; i < 32; i++) {
+        a[i] = (i < 8) ? ca[i] : rnd16();
+        b[i] = (i < 8) ? cb[i] : rnd16();
+        e[i] = (u16)(a[i] - b[i]);
+    }
+    vec_case("VSUB: 8 corner pairs + 24 random elements", VSUB, 0, a, b, 32, e, 32);
+}
+
+/* ================================================================== 5. VMUL */
+static void test_vmul(void)
+{
+    u16 a[32], b[32], e[32];
+    /* 0.5*0.25, -0.5*0.25, -1*-1 (wraps), max*max, x*0, 0*x, -1*max, -1*-1 in 16-bit steps */
+    static const u16 ca[8] = {0x4000, 0xC000, 0x8000, 0x7FFF, 0x0000, 0x1234, 0x8000, 0xFFFF};
+    static const u16 cb[8] = {0x2000, 0x2000, 0x8000, 0x7FFF, 0x1234, 0x0000, 0x7FFF, 0xFFFF};
+
+    banner("TEST 5: element-wise multiply  VMUL  (Q1.15: (a * b) >> 15)");
+    for (int i = 0; i < 32; i++) {
+        a[i] = (i < 8) ? ca[i] : rnd16();
+        b[i] = (i < 8) ? cb[i] : rnd16();
+        e[i] = mulq(a[i], b[i]);
+    }
+    if (e[0] != 0x1000 || e[1] != 0xF000 || e[2] != 0x8000 || e[3] != 0x7FFE) {
+        xil_printf("  [FAIL] the software reference itself is wrong on the known values\r\n");
+        failures++;
+    }
+    vec_case("VMUL: 8 corner pairs + 24 random elements", VMUL, 0, a, b, 32, e, 32);
+}
+
+/* ================================================================== 6. VMUL.S */
+static void test_vmul_s(void)
+{
+    u16 s[1], b[16], e[16];
+    static const u16 cb[6] = {0x2000, 0xC000, 0x8000, 0x7FFF, 0x0000, 0x0001};
+
+    banner("TEST 6: scalar x vector  VMUL.S  (srcA is a 1 x 1 scalar)");
+    for (int i = 0; i < 16; i++) b[i] = (i < 6) ? cb[i] : rnd16();
+
+    s[0] = 0x4000;                                              /* 0.5 */
+    for (int i = 0; i < 16; i++) e[i] = mulq(s[0], b[i]);
+    vec_case("VMUL.S: scalar 0.5 x 16 elements", VMUL, F_SCALAR_A, s, b, 16, e, 16);
+
+    s[0] = 0x8000;                                              /* -1.0 */
+    for (int i = 0; i < 16; i++) e[i] = mulq(s[0], b[i]);
+    vec_case("VMUL.S: scalar -1.0 x 16 elements", VMUL, F_SCALAR_A, s, b, 16, e, 16);
+}
+
+/* ================================================================== 7. VDOT */
+static void test_vdot(void)
+{
+    u16 a[64], b[64];
+    static const u16 a5[5] = {0x4000, 0x2000, 0xC000, 0x1000, 0x7FFF};
+    static const u16 b5[5] = {0x2000, 0x2000, 0x4000, 0x0001, 0x7FFF};
+
+    banner("TEST 7: dot product  VDOT  (one 16-bit result in lane 0)");
+
+    for (int i = 0; i < 16; i++) { a[i] = rnd16(); b[i] = rnd16(); }
+    dot_case("VDOT: 16 elements (4 words)", a, b, 16);
+
+    dot_case("VDOT: 5 elements, the padding lanes of the 2nd word hold 0x7FFF and must not count", a5, b5, 5);
+
+    a[0] = 0x4000; b[0] = 0x2000;
+    dot_case("VDOT: 1 element (0.5 * 0.25 = 0x1000)", a, b, 1);
+
+    for (int i = 0; i < 63; i++) { a[i] = rnd16(); b[i] = rnd16(); }
+    dot_case("VDOT: 63 elements (16 words, the last one holds 3 elements)", a, b, 63);
+}
+
+/* ================================================================== 8. MMUL */
+static void test_mmul(void)
+{
+    banner("TEST 8: matrix multiply  MMUL  (C = A x B, random data, padding columns of C must be 0)");
+    mmul_case("4x4 times 4x4", 4, 4, 4);
+    mmul_case("1x1 times 1x1", 1, 1, 1);
+    mmul_case("K = 1: 5x1 times 1x9 (outer product)", 5, 1, 9);
+    mmul_case("K and N not multiples of 4: 3x5 times 5x7", 3, 5, 7);
+    mmul_case("vector x matrix: 1x5 times 5x6", 1, 5, 6);
+    mmul_case("matrix x column: 6x3 times 3x1", 6, 3, 1);
+    mmul_case("8x8 times 8x8", 8, 8, 8);
+}
+
+/* ================================================================== 9. result written into pool A / B */
+/* C1 = A x B is written into input buffer A (to_b = 0) or B (to_b = 1) instead of the output buffer, then
+ *   to_b = 0:  C2 = C1 x E     (E is n x p, loaded into pool B)
+ *   to_b = 1:  C2 = F x C1     (F is p x m, loaded into pool A)
+ * and C2 is stored. C1 is never stored (it is not in the output buffer). A is m x k, B is k x n. */
+static void wb_case(const char *name, int to_b, int m, int k, int n, int p)
+{
+    volatile u16 *a = (u16 *)X_A;
+    volatile u16 *b = (u16 *)X_B;
+    volatile u16 *x = (u16 *)X_E;
+    volatile u16 *r = (u16 *)X_R1;
+    static u16 c1[16 * 16], e2[16 * 16];
+    int pk = (k + 3) & ~3, pn = (n + 3) & ~3, pp = (p + 3) & ~3, pm = (m + 3) & ~3;
+    int xr = to_b ? p : n;                      /* rows / row pitch of the third operand */
+    int xp = to_b ? pm : pp;
+    int nout = to_b ? p * pn : m * pp;
+
+    for (int i = 0; i < m; i++)  for (int j = 0; j < pk; j++) a[i * pk + j] = (j < k) ? rnd16() : 0x5555;
+    for (int i = 0; i < k; i++)  for (int j = 0; j < pn; j++) b[i * pn + j] = (j < n) ? rnd16() : 0xAAAA;
+    for (int i = 0; i < xr; i++) for (int j = 0; j < xp; j++)
+        x[i * xp + j] = (j < (to_b ? m : p)) ? rnd16() : 0x5555;
+    for (int i = 0; i < nout + 4; i++) r[i] = 0xBEEF;
+    Xil_DCacheFlushRange(X_A, m * pk * 2);
+    Xil_DCacheFlushRange(X_B, k * pn * 2);
+    Xil_DCacheFlushRange(X_E, xr * xp * 2);
+    Xil_DCacheFlushRange(X_R1, (nout + 4) * 2);
+
+    ref_mmul(a, pk, b, pn, m, k, n, c1);                         /* C1: m x n, pitch pn */
+    if (to_b) ref_mmul(x, pm, c1, pn, p, m, n, e2);              /* F x C1: p x n, pitch pn */
+    else      ref_mmul(c1, pn, x, pp, m, n, p, e2);              /* C1 x E: m x p, pitch pp */
+
+    glen = 0;
+    p_mat(0, X_A, m, k, 0);                                      /* A: pool A word 0 */
+    p_mat(1, X_B, k, n, 0);                                      /* B: pool B word 0 */
+    if (to_b) p_mat(4, X_E, p, m, 512);                          /* F: pool A word 512 */
+    else      p_mat(4, X_E, n, p, 512);                          /* E: pool B word 512 */
+    p_dst(2, X_R2, 700, to_b ? 2 : 1);                           /* C1: word 700 of pool B / pool A (never stored) */
+    p_dst(3, X_R1, 0, 0);                                        /* C2: output buffer */
+    emit(LOAD_PAIR(0, 1));
+    emit(VLOAD_D(4, to_b ? 0 : 1));
+    emit(COMP(MMUL, 2, 0, 1));                                   /* C1 = A x B, goes into the pool */
+    emit(to_b ? COMP(MMUL, 3, 4, 2) : COMP(MMUL, 3, 2, 4));      /* C2 reads C1 from the pool */
+    emit(STORE(3));
+    emit(WAIT_IDLE(3));
+    if (run_case(name)) return;
+
+    Xil_DCacheInvalidateRange(X_R1, (nout + 4) * 2);
+    int bad = compare16(r, e2, nout) + guard_bad(r, nout);
+    case_result(name, bad, nout);
+}
+
+static void test_writeback(void)
+{
+    banner("TEST 9: results written into pool A / B  (SET_LBASE pool field) and used by the next MMUL");
+    wb_case("(A x B) x E, C1 into pool A: 5x6 . 6x7 . 7x9", 0, 5, 6, 7, 9);
+    wb_case("F x (A x B), C1 into pool B: 3x4 . 4x5 . 5x6", 1, 4, 5, 6, 3);
+}
+
+/* ================================================================== 10. high ids d10..d15, two VDOTs */
+static void test_high_ids(void)
+{
+    volatile u16 *r1 = (u16 *)X_R1;
+    volatile u16 *r2 = (u16 *)X_R2;
+    volatile u16 *r3 = (u16 *)X_R3;
+    volatile u16 *pa = (u16 *)X_A;
+    volatile u16 *pb = (u16 *)X_B;
+    u16 a[16], b[16], eadd[16], edot[4];
+
+    banner("TEST 10: the highest descriptors d10..d15, two VDOTs one after the other");
+    for (int i = 0; i < 16; i++) {
+        a[i] = rnd16();
+        b[i] = rnd16();
+        eadd[i] = (u16)(a[i] + b[i]);
+        pa[i] = a[i];
+        pb[i] = b[i];
+    }
+    edot[0] = dot_ref(a, b, 16);
+    edot[1] = edot[2] = edot[3] = 0;
+    for (int i = 0; i < 20; i++) r1[i] = 0xBEEF;                 /* result + guard marker */
+    for (int i = 0; i < 8; i++)  { r2[i] = 0xBEEF; r3[i] = 0xBEEF; }
+    Xil_DCacheFlushRange(X_A, 32);
+    Xil_DCacheFlushRange(X_B, 32);
+    Xil_DCacheFlushRange(X_R1, 64);
+    Xil_DCacheFlushRange(X_R2, 32);
+    Xil_DCacheFlushRange(X_R3, 32);
+
+    glen = 0;
+    p_mat(10, X_A, 1, 16, 0);                                    /* d10 = A (pool A), d11 = B (pool B) */
+    p_mat(11, X_B, 1, 16, 0);
+    p_dst(15, X_R1, 0, 0);                                       /* d15 = A + B, d13 = A . B, d12 = A . B again */
+    p_dst(13, X_R2, 20, 0);
+    p_dst(12, X_R3, 40, 0);
+    emit(LOAD_PAIR(10, 11));
+    emit(COMP(VADD, 15, 10, 11));
+    emit(COMP(VDOT, 13, 10, 11));
+    emit(COMP(VDOT, 12, 10, 11));                                /* the accumulators must restart: same sum again */
+    emit(STORE(15));
+    emit(STORE(13));
+    emit(STORE(12));
+    emit(WAIT_IDLE(12));
+    if (run_case("descriptors d10..d15")) return;
+
+    Xil_DCacheInvalidateRange(X_R1, 64);
+    Xil_DCacheInvalidateRange(X_R2, 32);
+    Xil_DCacheInvalidateRange(X_R3, 32);
+    case_result("d15 = d10 + d11 (VADD)", compare16(r1, eadd, 16) + guard_bad(r1, 16), 16);
+    case_result("d13 = d10 . d11 (VDOT)", compare16(r2, edot, 4) + guard_bad(r2, 4), 4);
+    case_result("d12 = d10 . d11 (second VDOT)", compare16(r3, edot, 4) + guard_bad(r3, 4), 4);
+}
+
+/* ================================================================== 11. error codes */
+static void err_case(const char *name, int expected)
+{
+    int err = run_raw(gprog, glen);
+
+    if (err == expected) {
+        xil_printf("  [PASS] %s: error code %d as expected\r\n", name, err);
+    } else {
+        xil_printf("  [FAIL] %s: error code %d, expected %d\r\n", name, err, expected);
+        failures++;
+    }
+    settle();
+}
+
+static void test_errors(void)
+{
+    banner("TEST 11: bad programs must stop with the right error code  (1 opcode, 2 descriptor, 4 size)");
+
+    glen = 0;                                                    /* K of A (8) is not the row count of B (4) */
+    p_mat(0, X_A, 4, 8, 0);
+    p_mat(1, X_B, 4, 4, 0);
+    p_dst(2, X_R1, 0, 0);
+    emit(LOAD_PAIR(0, 1));
+    emit(COMP(MMUL, 2, 0, 1));
+    err_case("MMUL with cols(A) different from rows(B)", 4);
+
+    glen = 0;                                                    /* the result sits in pool A only, nothing to store */
+    p_mat(0, X_A, 1, 32, 0);
+    p_mat(1, X_B, 1, 32, 0);
+    p_dst(2, X_R1, 100, 1);
+    emit(LOAD_PAIR(0, 1));
+    emit(COMP(VADD, 2, 0, 1));
+    emit(STORE(2));
+    err_case("VSTORE of a result that was written only into pool A", 2);
+
+    glen = 0;
+    emit(LBASE_P(2, 0, 3));                                      /* there is no pool 3 */
+    err_case("SET_LBASE with destination pool 3", 1);
+
+    glen = 0;
+    emit(VLOAD_D(9, 0));                                         /* d9 is never configured by any test */
+    err_case("VLOAD of an unconfigured descriptor d9", 2);
+
+    glen = 0;
+    emit(VLOAD_D(16, 0));                                        /* the table has 16 descriptors: id 16 is rejected */
+    err_case("descriptor id 16 is beyond the 16-entry table", 2);
+
+    glen = 0;
+    emit(COMP(VADD, 2, 0, 17));                                  /* srcB id 17 */
+    err_case("compute with srcB id 17 is beyond the table", 2);
+
+    glen = 0;
+    emit(0x08u << 27);                                           /* reserved opcode 01000 */
+    err_case("reserved opcode 01000", 1);
+}
+
 int main(void)
 {
-    xil_printf("\r\n SIMD processor test: vectors, matrices and a strided tile\r\n");
+    xil_printf("\r\n SIMD processor test: every compute instruction, corner cases and error codes\r\n");
     xil_printf(" (16-bit elements, 4 per 64-bit word; '*' marks a wrong value, padding lanes are shown in hex after '|')\r\n");
 
     test_vector();
     test_matrix();
     test_tile();
+    test_vsub();
+    test_vmul();
+    test_vmul_s();
+    test_vdot();
+    test_mmul();
+    test_writeback();
+    test_high_ids();
+    test_errors();
 
     rule('=');
     if (failures == 0)

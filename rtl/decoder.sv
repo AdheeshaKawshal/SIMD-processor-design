@@ -14,8 +14,13 @@
 //   VSTORE     d     -> issue request: output DMA (needs a finished result)
 //   VADD / VSUB dst,srcA,srcB -> issue request to the DFU (dst = srcA +/- srcB), flat over the footprint
 //   MADD / MSUB dst,srcA,srcB -> same, but row by row on matrices (padding lanes of every row are 0)
+//   Where a compute writes its result is a property of the dst descriptor: SET_LBASE bits [17:16] give the
+//   destination pool: 00 the output buffer (VSTORE reads it there), 01 / 10 input buffer A / B INSTEAD, so
+//   the result can be the srcA / srcB of the next compute without a trip through DRAM but cannot be stored
+//   (11 raises ERR_ILLEGAL_OP).
+//   MMUL dst,srcA,srcB -> same request, dst = srcA x srcB (matrix multiply, A is M x K, B is K x N, dst is M x N)
 //   VMUL dst,srcA,srcB -> same request, dst = srcA * srcB element by element (signed 16-bit, low FRAC_BITS dropped)
-//                         with bit 14 set, srcB is a 1 x 1 scalar multiplied with every element of srcA
+//                         with bit 14 set, srcA is a 1 x 1 scalar multiplied with every element of srcB (VMUL.S)
 //   VDOT dst,srcA,srcB -> same request, dst = sum(srcA[i] * srcB[i]) as one signed 16-bit scalar (1 word)
 //   WAIT   d,m       -> stalls until descriptor d is ready (m=0) or idle (m=1)
 // Anything else (other compute opcodes, SLOAD/SSTORE, SET_SCALAR_*) raises ERR_ILLEGAL_OP.
@@ -28,7 +33,8 @@ module decoder #(
     parameter INSTR_COUNT = 32,                    // instruction slots
     parameter PC_W        = $clog2(INSTR_COUNT),   // bits needed to index them
     parameter CNT_W       = 10,                    // width of inst_count / pc (0..512)
-    parameter DESC_ID_W   = 4
+    parameter DESC_ID_W   = 5,    // width of the descriptor id FIELD in the instructions (SET_SHAPE fixes the maximum at 5 bits)
+    parameter TAB_ID_W    = 4     // width of the descriptor TABLE index: 2**TAB_ID_W descriptors (ids above that raise ERR_DESC)
 )(
     input  logic                    clk,
     input  logic                    rst_n,
@@ -49,9 +55,10 @@ module decoder #(
 
     // ---------------- AGU: descriptor config ----------------
     output logic                    cfg_we,
-    output logic [DESC_ID_W-1:0]     cfg_desc,
+    output logic [TAB_ID_W-1:0]      cfg_desc,
     output logic [2:0]               cfg_field,
     output logic [15:0]              cfg_value,      // SET_DDR_HI / SET_DDR_LO
+    output logic [1:0]               cfg_dpool,      // SET_LBASE [17:16]: result of a compute into 00 output buffer, 01 pool A, 10 pool B
     output logic [10:0]              cfg_rows,       // SET_SHAPE
     output logic [10:0]              cfg_cols,       // SET_SHAPE (16-bit elements per row)
     input  logic                    cfg_busy,       // AGU footprint unit running: SET_SHAPE waits
@@ -59,22 +66,22 @@ module decoder #(
     // ---------------- AGU: DMA issue request ----------------
     output logic                    issue_req,     // held until issue_ack or issue_fail
     output logic [1:0]               issue_kind,    // K_VLOAD / K_PAIR / K_VSTORE
-    output logic [DESC_ID_W-1:0]     issue_desc_a,
-    output logic [DESC_ID_W-1:0]     issue_desc_b,
+    output logic [TAB_ID_W-1:0]      issue_desc_a,
+    output logic [TAB_ID_W-1:0]      issue_desc_b,
     output logic [1:0]               issue_pool,     // VLOAD only: which input pool
     input  logic                    issue_ack,
     input  logic                    issue_fail,
     input  logic [2:0]               issue_fail_code,
-    output logic [DESC_ID_W-1:0]     wait_desc,
+    output logic [TAB_ID_W-1:0]      wait_desc,
 
     // ---------------- DFU: compute request ----------------
     output logic                    comp_req,      // held until comp_ack or comp_fail
-    output logic [1:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product
+    output logic [2:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product, 3 = multiply, 4 = matrix multiply
     output logic                    comp_mat,      // 0 = vector op (flat), 1 = matrix op / dot product (row by row)
-    output logic                    comp_sb,       // VMUL with bit 14: srcB is a 1 x 1 scalar, broadcast to every lane
-    output logic [DESC_ID_W-1:0]     comp_dst,
-    output logic [DESC_ID_W-1:0]     comp_a,
-    output logic [DESC_ID_W-1:0]     comp_b,
+    output logic                    comp_sa,       // VMUL with bit 14: srcA is a 1 x 1 scalar, broadcast to every lane
+    output logic [TAB_ID_W-1:0]      comp_dst,
+    output logic [TAB_ID_W-1:0]      comp_a,
+    output logic [TAB_ID_W-1:0]      comp_b,
     input  logic                    comp_ack,
     input  logic                    comp_fail,
     input  logic [2:0]               comp_fail_code,
@@ -93,6 +100,7 @@ module decoder #(
     localparam [4:0] OP_VSUB        = 5'b00001;   // dst = srcA - srcB
     localparam [4:0] OP_MADD        = 5'b00010;   // matrix: dst = srcA + srcB, row by row
     localparam [4:0] OP_MSUB        = 5'b00011;   // matrix: dst = srcA - srcB, row by row
+    localparam [4:0] OP_MMUL        = 5'b00100;   // dst = srcA x srcB, matrix multiply (A is M x K, B is K x N)
     localparam [4:0] OP_VMUL        = 5'b00101;   // dst = srcA * srcB, element by element (vector, flat)
     localparam [4:0] OP_VDOT        = 5'b00110;   // dst = sum(srcA * srcB), one signed 16-bit scalar
     localparam [4:0] OP_SET_DDR_HI  = 5'b10000;
@@ -136,40 +144,64 @@ module decoder #(
     // ---------------- instruction fields ----------------
     wire [4:0]            opcode  = ir[31:27];
     wire [DESC_ID_W-1:0]  f_desc  = ir[26 -: DESC_ID_W];
-    wire                  f_mode  = ir[22];
+    // every field below the first id starts right under it: for DESC_ID_W = 5 the id is [26:22], the next field [21:...]
+    localparam F2 = 26 - DESC_ID_W;               // top bit of the field under the first id
+    wire                  f_mode  = ir[F2];       // WAIT mode
 
     wire is_set = (opcode == OP_SET_DDR_HI) || (opcode == OP_SET_DDR_LO) || (opcode == OP_SET_LBASE)
               || (opcode == OP_SET_STRIDE)
               || (opcode == OP_SET_SHAPE);
 
+    // the three descriptor id fields of an instruction; only the low TAB_ID_W bits index the table
+    wire [DESC_ID_W-1:0]  id_1 = f_desc;
+    wire [DESC_ID_W-1:0]  id_2 = ir[F2 -: DESC_ID_W];
+    wire [DESC_ID_W-1:0]  id_3 = ir[F2 - DESC_ID_W -: DESC_ID_W];
+
     // SET_* opcodes 5'b10000, 10001, 10010, 10011, 10100 map to field 0, 1, 2, 3, 4 through opcode[2:0]
-    assign cfg_desc   = f_desc;
+    assign cfg_desc   = id_1[TAB_ID_W-1:0];
     assign cfg_field  = opcode[2:0];
     assign cfg_value  = ir[15:0];
     assign cfg_rows   = ir[21:11];
     assign cfg_cols   = ir[10:0];
-    assign wait_desc = f_desc;
+    assign wait_desc = id_1[TAB_ID_W-1:0];
 
-    // VLOAD/VSTORE: desc at [26:23]; VLOAD_PAIR: descA at [26:23], descB at [22:19]
-    assign issue_desc_a = f_desc;
-    assign issue_desc_b = ir[22 -: DESC_ID_W];
-    assign issue_pool   = ir[22:21];
+    // VLOAD/VSTORE: desc at [26:22]; VLOAD: pool at [21:20]; VLOAD_PAIR: descA at [26:22], descB at [21:17]
+    assign issue_desc_a = id_1[TAB_ID_W-1:0];
+    assign issue_desc_b = id_2[TAB_ID_W-1:0];
+    assign issue_pool   = ir[F2 -: 2];
     assign issue_kind   = (opcode == OP_VLOAD_PAIR) ? K_PAIR   :
                           (opcode == OP_VSTORE)     ? K_VSTORE : K_VLOAD;
 
-    // compute: dst [26:23], srcA [22:19], srcB [18:15]; the operation comes from opcode[1:0]
-    assign comp_dst = f_desc;
-    assign comp_a   = ir[22 -: DESC_ID_W];
-    assign comp_b   = ir[18 -: DESC_ID_W];
+    // compute: dst [26:22], srcA [21:17], srcB [16:12], flag [11]; the operation comes from opcode[1:0]
+    assign comp_dst = id_1[TAB_ID_W-1:0];
+    assign comp_a   = id_2[TAB_ID_W-1:0];
+    assign comp_b   = id_3[TAB_ID_W-1:0];
     // VADD/VSUB/MADD/MSUB: opcode[0] = subtract, opcode[1] = matrix (row-wise) instead of vector
     // VDOT: dot product (DPU op 2); it walks row by row so the padding lanes of the last word add 0
     // VMUL: element-wise multiply (DPU op 3), flat walk like VADD
     wire is_dot     = (opcode == OP_VDOT);
     wire is_vmul    = (opcode == OP_VMUL);
-    assign comp_op  = is_dot  ? 2'd2 :
-                      is_vmul ? 2'd3 : {1'b0, opcode[0]};
+    wire is_mmul    = (opcode == OP_MMUL);
+    assign comp_op  = is_dot  ? 3'd2 :
+                      is_vmul ? 3'd3 :
+                      is_mmul ? 3'd4 : {2'b00, opcode[0]};
     assign comp_mat = is_dot ? 1'b1 : opcode[1];
-    assign comp_sb  = is_vmul && ir[14];   // VMUL flag [14]: vector x scalar
+    assign comp_sa  = is_vmul && ir[F2 - 2 * DESC_ID_W];   // VMUL flag [11] (the bit under srcB): scalar x vector / matrix (srcA is the scalar)
+    // SET_LBASE bits [17:16]: where a compute writes this descriptor's result: 00 output buffer, 01 pool A,
+    // 10 pool B (11 is illegal)
+    assign cfg_dpool = ir[17:16];
+    wire   dpool_illegal = (cfg_dpool == 2'b11);
+
+    // a descriptor id beyond the table (fewer descriptors than the id field can name) is an error, never an alias
+    wire is_comp    = (opcode == OP_VADD) || (opcode == OP_VSUB) || (opcode == OP_MADD) || (opcode == OP_MSUB)
+                   || is_mmul || is_vmul || is_dot;
+    wire one_id_op  = is_set || (opcode == OP_VLOAD) || (opcode == OP_VSTORE) || (opcode == OP_WAIT);
+    wire hi_1       = |(id_1 >> TAB_ID_W);
+    wire hi_2       = |(id_2 >> TAB_ID_W);
+    wire hi_3       = |(id_3 >> TAB_ID_W);
+    wire id_bad     = (one_id_op && hi_1)
+                   || ((opcode == OP_VLOAD_PAIR) && (hi_1 || hi_2))
+                   || (is_comp && (hi_1 || hi_2 || hi_3));
 
     wire last_instr = (pc + 1'b1 == inst_count);
 
@@ -196,9 +228,15 @@ module decoder #(
                 S_FETCH: next_state = S_EXEC;
 
                 S_EXEC: begin
-                    if (is_set) begin
+                    if (id_bad) begin                                        // descriptor id beyond the table
+                        fail      = 1'b1;
+                        fail_code = ERR_DESC;
+                    end else if (is_set) begin
+                        if (opcode == OP_SET_LBASE && dpool_illegal) begin    // no such destination pool
+                            fail      = 1'b1;
+                            fail_code = ERR_ILLEGAL_OP;
                         // SET_SHAPE starts the AGU's shared footprint unit: wait if it is still busy
-                        if (!(opcode == OP_SET_SHAPE && cfg_busy)) begin
+                        end else if (!(opcode == OP_SET_SHAPE && cfg_busy)) begin
                             cfg_we = 1'b1;
                             adv    = 1'b1;
                         end
@@ -211,6 +249,7 @@ module decoder #(
                             OP_VSUB,
                             OP_MADD,
                             OP_MSUB,
+                            OP_MMUL,
                             OP_VMUL,
                             OP_VDOT:   next_state = S_COMP;
                             OP_WAIT:   next_state = S_WAIT;

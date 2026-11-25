@@ -58,8 +58,18 @@ module memory_design #(
     // ---------------- Compute-core side: writes output_buffer --------------
     input  logic                     core_out_we,
     input  logic [ADDR_WIDTH-1:0]    core_out_addr,
-    input  logic [DATA_WIDTH-1:0]    core_out_data
+    input  logic [DATA_WIDTH-1:0]    core_out_data,
+
+    // The result is written into input buffer A (01) or B (10) INSTEAD of the output buffer: the DPU then owns
+    // that buffer's write port (00 = result into the output buffer, the DMA streams own both input buffers).
+    // The AGU guarantees no load into that buffer meanwhile.
+    input  logic [1:0]               core_wr_pool
 );
+
+    // result write into an input buffer: all bytes of the word, at the result's address
+    wire [KEEP_WIDTH-1:0] core_wea = core_out_we ? {KEEP_WIDTH{1'b1}} : {KEEP_WIDTH{1'b0}};
+    wire core_to_a = (core_wr_pool == 2'b01);
+    wire core_to_b = (core_wr_pool == 2'b10);
 
     // ===================== input_buffer: S_AXIS write side ==================
     logic [ADDR_WIDTH-1:0] in_wr_addr;
@@ -108,9 +118,9 @@ module memory_design #(
 
     blk_mem_gen_0 input_buffer (
         .clka  (clk),             // input logic clka
-        .wea   (in_wea_bytes),    // input logic [7 : 0] wea (byte-write enable)
-        .addra (in_wr_addr),   // input logic [9 : 0] addra
-        .dina  (s_axis_tdata), // input logic [63 : 0] dina
+        .wea   (core_to_a ? core_wea       : in_wea_bytes),   // byte-write enable: DPU result or DMA stream
+        .addra (core_to_a ? core_out_addr  : in_wr_addr),
+        .dina  (core_to_a ? core_out_data  : s_axis_tdata),
         .clkb  (clk),          // input logic clkb
         .enb   (1'b1),         // input logic enb
         .addrb (core_in_addr), // input logic [9 : 0] addrb
@@ -166,9 +176,9 @@ module memory_design #(
     blk_mem_gen_2 input_buffer_b (
         .clka  (clk),
         .ena   (1'b1),
-        .wea   (in_b_wea_bytes),
-        .addra (in_b_wr_addr),
-        .dina  (s_axis_b_tdata),
+        .wea   (core_to_b ? core_wea       : in_b_wea_bytes),
+        .addra (core_to_b ? core_out_addr  : in_b_wr_addr),
+        .dina  (core_to_b ? core_out_data  : s_axis_b_tdata),
         .clkb  (clk),
         .enb   (1'b1),
         .addrb (core_in_b_addr),
@@ -250,7 +260,7 @@ module memory_design #(
 
     blk_mem_gen_1 output_buffer (
         .clka  (clk),            // input logic clka
-        .wea   (core_out_we),    // input logic [0 : 0] wea
+        .wea   (core_out_we && (core_wr_pool == 2'b00)),   // a result written into an input buffer is not copied here
         .addra (core_out_addr),  // input logic [9 : 0] addra
         .dina  (core_out_data),  // input logic [63 : 0] dina
         .clkb  (clk),            // input logic clkb

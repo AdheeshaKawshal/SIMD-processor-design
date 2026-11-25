@@ -5,7 +5,7 @@
 // Descriptor table + DMA issue engine. All three DMA channels are controlled
 // from here, driven only by what the decoder executes (SET_* / VLOAD / VSTORE).
 //
-//  * 16 descriptors = vector / matrix registers. The program writes
+//  * 16 descriptors = vector / matrix registers (DESC_ID_W = 4). The program writes
 //        SET_DDR_HI/LO  ddr_base   DRAM address of the first element
 //        SET_SHAPE      rows, cols (16-bit elements; a row is padded to whole 64-bit words)
 //        SET_LBASE      lbase      BRAM word address where the data starts (manual placement);
@@ -53,9 +53,12 @@
 //////////////////////////////////////////////////////////////////////////////////
 module AGU #(
     parameter ADDR_WIDTH     = 32,   // DRAM address width
-    parameter DESC_ID_W      = 4,    // 16 descriptors
+    parameter DESC_ID_W      = 4,    // 16 descriptors (table index width; the instruction id field is wider, see the decoder)
     parameter MEM_ADDR_WIDTH = 10,   // input/output buffer depth = 2**MEM_ADDR_WIDTH words
-    parameter WORDS_W        = MEM_ADDR_WIDTH + 1   // a full-depth transfer needs one more bit
+    parameter WORDS_W        = MEM_ADDR_WIDTH + 1,  // a full-depth transfer needs one more bit
+    parameter DATA_WIDTH     = 64,   // BRAM / DMA word width in bits
+    parameter LANE_W         = 16,   // element width in bits
+    parameter LANES          = DATA_WIDTH / LANE_W  // elements per word: rows are padded to whole words of LANES elements
 )(
     input  logic                        clk,
     input  logic                        rst_n,
@@ -65,6 +68,7 @@ module AGU #(
     input  logic [DESC_ID_W-1:0]         cfg_desc,
     input  logic [2:0]                   cfg_field,       // FIELD_*
     input  logic [15:0]                  cfg_value,       // SET_DDR_HI / SET_DDR_LO / SET_LBASE
+    input  logic [1:0]                   cfg_dpool,       // SET_LBASE: destination pool of a compute result (00 output buffer, 01 A, 10 B)
     input  logic [10:0]                  cfg_rows,        // SET_SHAPE
     input  logic [10:0]                  cfg_cols,        // SET_SHAPE
     output logic                        cfg_busy,        // the footprint unit is running: SET_SHAPE must wait
@@ -103,6 +107,7 @@ module AGU #(
     output logic                        la_ready,
     output logic                        la_pending,
     output logic                        la_sbusy,
+    output logic                        la_computing,
     output logic [1:0]                  la_pool,
     output logic [MEM_ADDR_WIDTH-1:0]   la_base,
     output logic [10:0]                 la_rows,
@@ -112,6 +117,7 @@ module AGU #(
     output logic                        lb_ready,
     output logic                        lb_pending,
     output logic                        lb_sbusy,
+    output logic                        lb_computing,
     output logic [1:0]                  lb_pool,
     output logic [MEM_ADDR_WIDTH-1:0]   lb_base,
     output logic [10:0]                 lb_rows,
@@ -121,13 +127,23 @@ module AGU #(
     output logic                        ld_busy,
     output logic                        ld_sbusy,
     output logic [15:0]                 ld_lbase,        // dst: where SET_LBASE put the result
+    output logic [1:0]                  ld_dpool,        // dst: where a compute writes its result: 00 output buffer, 01 pool A, 10 pool B
+    output logic [WORDS_W-1:0]          ld_words,        // dst: its footprint (matmul reads it after the sizing)
+    output logic                        ld_oob,          // dst: its footprint does not fit the buffer
+    input  logic [WORDS_W-1:0]          hold_words,      // words the running / starting compute writes at dst
     output logic                        comp_hold,       // the dst region is still being drained by a store
+    // matmul: the DFU asks for dst's footprint (rows x ceil(cols / LANES)); the footprint unit computes it
+    input  logic                        sz_go,
+    input  logic [DESC_ID_W-1:0]         sz_dst,
+    input  logic [10:0]                 sz_rows,
+    input  logic [10:0]                 sz_cols,
     // compute accepted / finished (dst becomes "computing" / "ready")
     input  logic                        dfu_go,
     input  logic [DESC_ID_W-1:0]         dfu_go_dst,
     input  logic [10:0]                 dfu_go_rows,
     input  logic [10:0]                 dfu_go_cols,
     input  logic [WORDS_W-1:0]          dfu_go_words,
+    input  logic [1:0]                  dfu_wr_pool,     // the running compute writes input buffer A (01) / B (10): no load into it meanwhile
     input  logic                        dfu_done,
     input  logic [DESC_ID_W-1:0]         dfu_done_dst,
     // regions the running compute reads / writes: a load or store must not touch them
@@ -152,6 +168,8 @@ module AGU #(
     input  logic                        dma_b_done,      // read DMA B config master finished
     input  logic                        wr_done,         // write DMA finished
 
+    output logic                        cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
+    output logic                        chb_busy,        // a load into pool B is in flight
     output logic                        any_pending,     // a load is in flight (channel A or B)
     output logic                        any_busy,        // a store is in flight
     output logic                        wait_ready,
@@ -179,7 +197,9 @@ module AGU #(
     localparam [1:0] POOL_B      = 2'b01;
     localparam [1:0] POOL_RESULT = 2'b10;
 
-    localparam NUM_DESC = 1 << DESC_ID_W;
+    localparam NUM_DESC   = 1 << DESC_ID_W;
+    localparam LANES_LOG2 = $clog2(LANES);               // log2(elements per word)
+    localparam BYTES_LOG2 = $clog2(DATA_WIDTH / 8);      // log2(bytes per word)
 
     // buffer depth in words; address arithmetic uses 18 bits (lbase is 16 bits, words <= depth)
     localparam [17:0] DEPTH = 18'd1 << MEM_ADDR_WIDTH;
@@ -197,11 +217,13 @@ module AGU #(
     logic [15:0]           desc_lbase    [0:NUM_DESC-1];     // SET_LBASE
     logic [15:0]           desc_stride   [0:NUM_DESC-1];     // SET_STRIDE: DRAM row pitch in words, 0 = contiguous
     logic [1:0]            desc_pool     [0:NUM_DESC-1];     // written at issue
+    logic [1:0]            desc_dpool    [0:NUM_DESC-1];     // SET_LBASE [17:16]: where a compute writes this descriptor
     logic [10:0]           desc_rows     [0:NUM_DESC-1];
     logic [10:0]           desc_cols     [0:NUM_DESC-1];
     logic [WORDS_W-1:0]    desc_words    [0:NUM_DESC-1];     // footprint, written by the shape unit
 
     logic [NUM_DESC-1:0]   desc_valid, desc_pending, desc_ready, desc_busy, desc_computing;
+    logic [NUM_DESC-1:0]   desc_res;       // the descriptor's data is a compute result in the output buffer (VSTORE reads it there)
     logic [NUM_DESC-1:0]   desc_sbusy;     // footprint still being computed
     logic [NUM_DESC-1:0]   desc_oob;       // footprint larger than the buffer
 
@@ -210,6 +232,7 @@ module AGU #(
     assign la_ready   = desc_ready[look_a];
     assign la_pending = desc_pending[look_a];
     assign la_sbusy   = desc_sbusy[look_a];
+    assign la_computing = desc_computing[look_a];
     assign la_pool    = desc_pool[look_a];
     assign la_base    = desc_lbase[look_a][MEM_ADDR_WIDTH-1:0];
     assign la_rows    = desc_rows[look_a];
@@ -219,6 +242,7 @@ module AGU #(
     assign lb_ready   = desc_ready[look_b];
     assign lb_pending = desc_pending[look_b];
     assign lb_sbusy   = desc_sbusy[look_b];
+    assign lb_computing = desc_computing[look_b];
     assign lb_pool    = desc_pool[look_b];
     assign lb_base    = desc_lbase[look_b][MEM_ADDR_WIDTH-1:0];
     assign lb_rows    = desc_rows[look_b];
@@ -228,6 +252,9 @@ module AGU #(
     assign ld_busy    = desc_busy[look_d];
     assign ld_sbusy   = desc_sbusy[look_d];
     assign ld_lbase   = desc_lbase[look_d];
+    assign ld_dpool   = desc_dpool[look_d];
+    assign ld_words   = desc_words[look_d];
+    assign ld_oob     = desc_oob[look_d];
 
     // ------------------------------------------------------------------
     // Footprint unit: words = rows * ceil(cols / 4), one shared shift-and-add engine
@@ -276,7 +303,7 @@ module AGU #(
 
     // tile transfers: words per row, and whether the DRAM rows are apart (one transaction per row)
     function automatic logic [9:0] cw_of(input logic [10:0] cols);
-        cw_of = ({1'b0, cols} + 12'd3) >> 2;
+        cw_of = ({1'b0, cols} + (LANES - 1)) >> LANES_LOG2;
     endfunction
     wire [9:0]  cw_a = cw_of(desc_cols[issue_desc_a]);
     wire [9:0]  cw_b = cw_of(desc_cols[issue_desc_b]);
@@ -310,6 +337,10 @@ module AGU #(
                                                          {{(18-WORDS_W){1'b0}}, dfu_b_words});   // desc_a into pool B (VLOAD)
     wire hz_b_b = dfu_busy && overlap(lbase_b, words_b, {{(18-MEM_ADDR_WIDTH){1'b0}}, dfu_b_base},
                                                          {{(18-WORDS_W){1'b0}}, dfu_b_words});   // desc_b into pool B (pair)
+    // the running compute writes its result into input buffer A / B: the DMA of that buffer must not load meanwhile
+    wire wr_a = (dfu_wr_pool == 2'b01);
+    wire wr_b = (dfu_wr_pool == 2'b10);
+
     wire hz_st  = dfu_busy && overlap(lbase_a, words_a, {{(18-MEM_ADDR_WIDTH){1'b0}}, dfu_d_base},
                                                          {{(18-WORDS_W){1'b0}}, dfu_d_words});   // store vs compute result
 
@@ -318,12 +349,12 @@ module AGU #(
             K_PAIR: begin
                 req_valid  = vld_a && vld_b;
                 req_len_ok = len_ok_a && len_ok_b;
-                req_free   = !cha_pending && !chb_pending && !hz_a_a && !hz_b_b
+                req_free   = !cha_pending && !chb_pending && !hz_a_a && !hz_b_b && !wr_a && !wr_b
                           && !desc_computing[issue_desc_a] && !desc_computing[issue_desc_b];
             end
             K_VSTORE: begin
                 // only a compute result can be stored: wait while it is still being produced
-                req_valid  = vld_a && (desc_pool[issue_desc_a] == POOL_RESULT)
+                req_valid  = vld_a && desc_res[issue_desc_a]
                           && (desc_ready[issue_desc_a] || desc_computing[issue_desc_a]);
                 req_len_ok = len_ok_a;
                 req_free   = desc_ready[issue_desc_a] && !st_busy && !hz_st;
@@ -332,8 +363,8 @@ module AGU #(
                 req_valid  = vld_a && ((issue_pool == POOL_A) || (issue_pool == POOL_B));
                 req_len_ok = len_ok_a;
                 req_free   = !desc_computing[issue_desc_a]
-                          && ((issue_pool == POOL_A) ? (!cha_pending && !hz_a_a)
-                                                     : (!chb_pending && !hz_b_a));
+                          && ((issue_pool == POOL_A) ? (!cha_pending && !hz_a_a && !wr_a)
+                                                     : (!chb_pending && !hz_b_a && !wr_b));
             end
         endcase
     end
@@ -354,10 +385,12 @@ module AGU #(
 
     // a compute result may not be written while a store still drains an overlapping region
     assign comp_hold = st_busy && overlap({2'b00, desc_lbase[look_d]},
-                                          {{(18-WORDS_W){1'b0}}, desc_words[look_a]},
+                                          {{(18-WORDS_W){1'b0}}, hold_words},
                                           {{(18-MEM_ADDR_WIDTH){1'b0}}, st_reg_base},
                                           {{(18-WORDS_W){1'b0}}, st_reg_words});
 
+    assign cha_busy     = cha_pending;
+    assign chb_busy     = chb_pending;
     assign any_pending  = cha_pending || chb_pending;
     assign any_busy     = st_busy;
     assign wait_ready   = desc_ready[wait_desc];
@@ -374,11 +407,13 @@ module AGU #(
                 desc_lbase[d]    <= '0;
                 desc_stride[d]   <= '0;
                 desc_pool[d]     <= POOL_A;
+                desc_dpool[d]    <= 2'b00;
                 desc_rows[d]     <= 11'd1;      // a plain vector has 1 row
                 desc_cols[d]     <= '0;
                 desc_words[d]    <= '0;
             end
             desc_valid     <= '0;
+            desc_res       <= '0;
             desc_pending   <= '0;
             desc_ready     <= '0;
             desc_busy      <= '0;
@@ -435,7 +470,10 @@ module AGU #(
                 case (cfg_field)
                     FIELD_DDR_HI:  desc_ddr_base[cfg_desc][ADDR_WIDTH-1:16] <= cfg_value;
                     FIELD_DDR_LO:  desc_ddr_base[cfg_desc][15:0]            <= cfg_value;
-                    FIELD_LBASE:   desc_lbase[cfg_desc]                     <= cfg_value;
+                    FIELD_LBASE: begin
+                        desc_lbase[cfg_desc]  <= cfg_value;
+                        desc_dpool[cfg_desc]  <= cfg_dpool;
+                    end
                     FIELD_STRIDE:  desc_stride[cfg_desc]                    <= cfg_value;
                     FIELD_SHAPE: begin
                         // the decoder only issues SET_SHAPE while the footprint unit is idle
@@ -444,16 +482,34 @@ module AGU #(
                         desc_words[cfg_desc] <= '0;
                         desc_oob[cfg_desc]   <= 1'b0;
                         desc_valid[cfg_desc] <= 1'b1;
+                        desc_res[cfg_desc]   <= 1'b0;     // a new shape: it is no compute result any more
                         desc_sbusy[cfg_desc] <= 1'b1;
                         su_busy <= 1'b1;
                         su_id   <= cfg_desc;
                         su_r    <= cfg_rows;
-                        su_cw   <= ({13'd0, cfg_cols} + 24'd3) >> 2;    // words per row
+                        su_cw   <= ({13'd0, cfg_cols} + (LANES - 1)) >> LANES_LOG2;    // words per row
                         su_acc  <= '0;
                     end
                     default: ;
                 endcase
                 desc_ready[cfg_desc] <= 1'b0;     // re-configured: old data no longer matches
+            end
+
+            // ---- matmul sizing: the result shape is set like a SET_SHAPE and the footprint unit computes
+            //      its words (the DFU only asks while the unit is idle and dst is idle) ----
+            if (sz_go) begin
+                desc_rows[sz_dst]  <= sz_rows;
+                desc_cols[sz_dst]  <= sz_cols;
+                desc_words[sz_dst] <= '0;
+                desc_oob[sz_dst]   <= 1'b0;
+                desc_valid[sz_dst] <= 1'b1;
+                desc_sbusy[sz_dst] <= 1'b1;
+                desc_ready[sz_dst] <= 1'b0;
+                su_busy <= 1'b1;
+                su_id   <= sz_dst;
+                su_r    <= sz_rows;
+                su_cw   <= ({13'd0, sz_cols} + (LANES - 1)) >> LANES_LOG2;
+                su_acc  <= '0;
             end
 
             // ---- footprint unit: one bit of rows per cycle ----
@@ -535,9 +591,10 @@ module AGU #(
                 cha_rows_left                 <= strided_a ? desc_rows[issue_desc_a] : 11'd1;
                 cha_row_words                 <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
                 cha_words                     <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
-                cha_pitch                     <= {{(ADDR_WIDTH-19){1'b0}}, stride_a, 3'b000};
+                cha_pitch                     <= {{(ADDR_WIDTH-16-BYTES_LOG2){1'b0}}, stride_a, {BYTES_LOG2{1'b0}}};
                 cha_base                      <= desc_lbase[issue_desc_a][MEM_ADDR_WIDTH-1:0];
                 desc_pool[issue_desc_a]       <= POOL_A;
+                desc_res[issue_desc_a]        <= 1'b0;
                 desc_pending[issue_desc_a]    <= 1'b1;
                 desc_ready[issue_desc_a]      <= 1'b0;
             end
@@ -548,9 +605,10 @@ module AGU #(
                 chb_rows_left                 <= strided_src_b ? desc_rows[src_b] : 11'd1;
                 chb_row_words                 <= strided_src_b ? {{(WORDS_W-10){1'b0}}, cw_src_b} : desc_words[src_b];
                 chb_words                     <= strided_src_b ? {{(WORDS_W-10){1'b0}}, cw_src_b} : desc_words[src_b];
-                chb_pitch                     <= {{(ADDR_WIDTH-19){1'b0}}, stride_src_b, 3'b000};
+                chb_pitch                     <= {{(ADDR_WIDTH-16-BYTES_LOG2){1'b0}}, stride_src_b, {BYTES_LOG2{1'b0}}};
                 chb_base                      <= desc_lbase[src_b][MEM_ADDR_WIDTH-1:0];
                 desc_pool[src_b]              <= POOL_B;
+                desc_res[src_b]               <= 1'b0;
                 desc_pending[src_b]           <= 1'b1;
                 desc_ready[src_b]             <= 1'b0;
             end
@@ -561,7 +619,7 @@ module AGU #(
                 st_rows_left                  <= strided_a ? desc_rows[issue_desc_a] : 11'd1;
                 st_row_words                  <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
                 st_words                      <= strided_a ? {{(WORDS_W-10){1'b0}}, cw_a} : desc_words[issue_desc_a];
-                st_pitch                      <= {{(ADDR_WIDTH-19){1'b0}}, stride_a, 3'b000};
+                st_pitch                      <= {{(ADDR_WIDTH-16-BYTES_LOG2){1'b0}}, stride_a, {BYTES_LOG2{1'b0}}};
                 st_base                       <= desc_lbase[issue_desc_a][MEM_ADDR_WIDTH-1:0];
                 st_reg_base                   <= desc_lbase[issue_desc_a][MEM_ADDR_WIDTH-1:0];
                 st_reg_words                  <= desc_words[issue_desc_a];
@@ -570,7 +628,12 @@ module AGU #(
 
             // ---- compute (DFU): dst becomes a result descriptor (its base is its own SET_LBASE) ----
             if (dfu_go) begin
-                desc_pool[dfu_go_dst]       <= POOL_RESULT;
+                // destination pool 00 (SET_LBASE [17:16]): the result is in the output buffer (VSTORE reads it
+                // there); 01 / 10: it is written only into input buffer A / B, the descriptor then lives in that
+                // pool and cannot be stored
+                desc_res[dfu_go_dst]        <= (desc_dpool[dfu_go_dst] == 2'b00);
+                desc_pool[dfu_go_dst]       <= (desc_dpool[dfu_go_dst] == 2'b01) ? POOL_A :
+                                               (desc_dpool[dfu_go_dst] == 2'b10) ? POOL_B : POOL_RESULT;
                 desc_rows[dfu_go_dst]       <= dfu_go_rows;
                 desc_cols[dfu_go_dst]       <= dfu_go_cols;
                 desc_words[dfu_go_dst]      <= dfu_go_words;

@@ -208,8 +208,12 @@ module SIMD_wrapper #(
     localparam [WORD_IDX_W-1:0] CSR_PROC_ERR_CODE   = 'd36; // 0x90
     localparam RX_CAP_N = 8;
     localparam CNT_W    = WORD_IDX_W + 1;   // inst_count / pc width (0..512)
-    localparam DESC_ID_W = 4;               // 16 descriptors
+    localparam DESC_ID_W = 5;               // width of the descriptor id FIELD in the instructions (see architecture/simd_memory_isa.md)
+    localparam TAB_ID_W  = 4;               // descriptor TABLE index width: 16 descriptors (a bigger id raises ERR_DESC in the decoder)
     localparam WORDS_W   = MEM_ADDR_WIDTH + 1;   // word count of a transfer (a full-depth one needs one more bit)
+    localparam LANE_W    = 16;                   // element width
+    localparam LANES     = MEM_DATA_WIDTH / LANE_W;       // elements (PEs) per BRAM word
+    localparam BYTES_LOG2 = $clog2(MEM_DATA_WIDTH / 8);   // log2(bytes per BRAM word)
 
     // read-only capture of the low 32 bits of the first RX_CAP_N S_AXIS beats
     reg [C_S_AXI_DATA_WIDTH-1:0] rx_capture_reg [0:RX_CAP_N-1];
@@ -267,7 +271,7 @@ module SIMD_wrapper #(
 
     // decoder <-> AGU
     wire                   cfg_we;
-    wire [DESC_ID_W-1:0]   cfg_desc;
+    wire [TAB_ID_W-1:0]    cfg_desc;
     wire [2:0]             cfg_field;
     wire [15:0]            cfg_value;
     wire [10:0]            cfg_rows, cfg_cols;
@@ -275,7 +279,7 @@ module SIMD_wrapper #(
     wire [1:0]             issue_pool;
     wire                   issue_req, issue_ack, issue_fail;
     wire [1:0]             issue_kind;
-    wire [DESC_ID_W-1:0]   issue_desc_a, issue_desc_b, wait_desc;
+    wire [TAB_ID_W-1:0]    issue_desc_a, issue_desc_b, wait_desc;
     wire [2:0]             issue_fail_code;
     // per-channel DMA parameters latched by the AGU at issue (A, B = inputs, S = output)
     wire [C_M_AXI_ADDR_WIDTH-1:0] cha_ddr_base, chb_ddr_base, st_ddr_base;
@@ -285,10 +289,10 @@ module SIMD_wrapper #(
 
     // decoder <-> DFU
     wire                   comp_req, comp_ack, comp_fail;
-    wire [1:0]             comp_op;
+    wire [2:0]             comp_op;
     wire                   comp_mat;
-    wire                   comp_sb;                // VMUL with a scalar srcB
-    wire [DESC_ID_W-1:0]   comp_dst, comp_a, comp_b;
+    wire                   comp_sa;                // VMUL with a scalar srcA
+    wire [TAB_ID_W-1:0]    comp_dst, comp_a, comp_b;
     wire [2:0]             comp_fail_code;
 
     // DFU <-> AGU descriptor lookups and compute status
@@ -297,16 +301,25 @@ module SIMD_wrapper #(
     wire [MEM_ADDR_WIDTH-1:0] la_base, lb_base;
     wire [10:0]            la_rows, la_cols, lb_rows, lb_cols;
     wire [WORDS_W-1:0]     la_words, lb_words;
-    wire                   ld_pending, ld_busy, ld_sbusy, comp_hold;
+    wire                   ld_pending, ld_busy, ld_sbusy, comp_hold, ld_oob;
+    wire                   la_computing, lb_computing;      // a source is a result still being computed
+    wire                   cha_busy, chb_busy;              // a load into input buffer A / B is in flight
+    wire [1:0]             cfg_dpool, ld_dpool;             // destination pool (SET_LBASE [17:16]) of the descriptor being written / of dst
+    wire [1:0]             wr_pool;                         // input buffer the running compute writes (01 A, 10 B)
     wire [15:0]            ld_lbase;
-    wire [DESC_ID_W-1:0]   dfu_go_dst, dfu_done_dst;
+    wire [WORDS_W-1:0]     ld_words, hold_words;
+    // matmul: the DFU asks the AGU's footprint unit for the result size
+    wire                   sz_go;
+    wire [TAB_ID_W-1:0]    sz_dst;
+    wire [10:0]            sz_rows, sz_cols;
+    wire [TAB_ID_W-1:0]    dfu_go_dst, dfu_done_dst;
     wire [10:0]            dfu_go_rows, dfu_go_cols;
     wire [WORDS_W-1:0]     dfu_go_words, dfu_a_words, dfu_b_words, dfu_d_words;
     wire [MEM_ADDR_WIDTH-1:0] dfu_a_base, dfu_b_base, dfu_d_base;
     wire                   dpu_in_valid;
-    wire [1:0]             dpu_op;
-    wire                   dpu_first, dpu_last, dpu_bcast_b;
-    wire [3:0]             dpu_mask;
+    wire [2:0]             dpu_op;
+    wire                   dpu_first, dpu_last, dpu_a_load, dpu_bcast_a;
+    wire [LANES-1:0]       dpu_mask;
     wire                   wait_ready, wait_pending, wait_busy;
     wire                   st_go;
 
@@ -316,9 +329,9 @@ module SIMD_wrapper #(
 
     // DMA programming values come straight from the AGU's latched descriptors.
     // bytes = words * (MEM_DATA_WIDTH/8)
-    wire [C_M_AXI_DATA_WIDTH-1:0] cha_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-3){1'b0}}, cha_words, 3'b000};
-    wire [C_M_AXI_DATA_WIDTH-1:0] chb_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-3){1'b0}}, chb_words, 3'b000};
-    wire [C_M_AXI_DATA_WIDTH-1:0] st_dma_len  = {{(C_M_AXI_DATA_WIDTH-WORDS_W-3){1'b0}}, st_words,  3'b000};
+    wire [C_M_AXI_DATA_WIDTH-1:0] cha_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-BYTES_LOG2){1'b0}}, cha_words, {BYTES_LOG2{1'b0}}};
+    wire [C_M_AXI_DATA_WIDTH-1:0] chb_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-BYTES_LOG2){1'b0}}, chb_words, {BYTES_LOG2{1'b0}}};
+    wire [C_M_AXI_DATA_WIDTH-1:0] st_dma_len  = {{(C_M_AXI_DATA_WIDTH-WORDS_W-BYTES_LOG2){1'b0}}, st_words,  {BYTES_LOG2{1'b0}}};
 
     // fill -> compute -> drain + write, all started by the instructions:
     //   VLOAD / VLOAD_PAIR -> cha_start / chb_start (input buffer + read DMA)
@@ -337,7 +350,8 @@ module SIMD_wrapper #(
     decoder #(
         .INSTR_COUNT (INSTRUCTION_COUNT),
         .CNT_W       (CNT_W),
-        .DESC_ID_W   (DESC_ID_W)
+        .DESC_ID_W   (DESC_ID_W),
+        .TAB_ID_W    (TAB_ID_W)
     ) u_decoder (
         .clk          (s_axi_aclk),
         .rst_n        (s_axi_aresetn),
@@ -358,6 +372,7 @@ module SIMD_wrapper #(
         .cfg_desc     (cfg_desc),
         .cfg_field    (cfg_field),
         .cfg_value    (cfg_value),
+        .cfg_dpool    (cfg_dpool),
         .cfg_rows     (cfg_rows),
         .cfg_cols     (cfg_cols),
         .cfg_busy     (cfg_busy),
@@ -375,7 +390,7 @@ module SIMD_wrapper #(
         .comp_req        (comp_req),
         .comp_op         (comp_op),
         .comp_mat        (comp_mat),
-        .comp_sb         (comp_sb),
+        .comp_sa         (comp_sa),
         .comp_dst        (comp_dst),
         .comp_a          (comp_a),
         .comp_b          (comp_b),
@@ -394,8 +409,10 @@ module SIMD_wrapper #(
     // The descriptor table and the DMA issue engine live in the AGU.
     AGU #(
         .ADDR_WIDTH     (C_M_AXI_ADDR_WIDTH),
-        .DESC_ID_W      (DESC_ID_W),
-        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH)
+        .DESC_ID_W      (TAB_ID_W),
+        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH),
+        .DATA_WIDTH     (MEM_DATA_WIDTH),
+        .LANE_W         (LANE_W)
     ) u_agu (
         .clk           (s_axi_aclk),
         .rst_n         (s_axi_aresetn),
@@ -404,6 +421,7 @@ module SIMD_wrapper #(
         .cfg_desc      (cfg_desc),
         .cfg_field     (cfg_field),
         .cfg_value     (cfg_value),
+        .cfg_dpool     (cfg_dpool),
         .cfg_rows      (cfg_rows),
         .cfg_cols      (cfg_cols),
         .cfg_busy      (cfg_busy),
@@ -437,6 +455,7 @@ module SIMD_wrapper #(
         .la_ready      (la_ready),
         .la_pending    (la_pending),
         .la_sbusy      (la_sbusy),
+        .la_computing  (la_computing),
         .la_pool       (la_pool),
         .la_base       (la_base),
         .la_rows       (la_rows),
@@ -446,6 +465,7 @@ module SIMD_wrapper #(
         .lb_ready      (lb_ready),
         .lb_pending    (lb_pending),
         .lb_sbusy      (lb_sbusy),
+        .lb_computing  (lb_computing),
         .lb_pool       (lb_pool),
         .lb_base       (lb_base),
         .lb_rows       (lb_rows),
@@ -455,12 +475,23 @@ module SIMD_wrapper #(
         .ld_busy       (ld_busy),
         .ld_sbusy      (ld_sbusy),
         .ld_lbase      (ld_lbase),
+        .ld_dpool      (ld_dpool),
+        .ld_words      (ld_words),
+        .ld_oob        (ld_oob),
+        .hold_words    (hold_words),
         .comp_hold     (comp_hold),
+        .sz_go         (sz_go),
+        .sz_dst        (sz_dst),
+        .sz_rows       (sz_rows),
+        .sz_cols       (sz_cols),
         .dfu_go        (compute_start),
         .dfu_go_dst    (dfu_go_dst),
         .dfu_go_rows   (dfu_go_rows),
         .dfu_go_cols   (dfu_go_cols),
         .dfu_go_words  (dfu_go_words),
+        .dfu_wr_pool   (wr_pool),
+        .cha_busy      (cha_busy),
+        .chb_busy      (chb_busy),
         .dfu_done      (compute_done),
         .dfu_done_dst  (dfu_done_dst),
         .dfu_busy      (compute_busy),
@@ -687,7 +718,9 @@ module SIMD_wrapper #(
 
         .core_out_we    (core_out_we),
         .core_out_addr  (core_out_addr),
-        .core_out_data  (core_out_data)
+        .core_out_data  (core_out_data),
+
+        .core_wr_pool   (wr_pool)
     );
 
     // ------------------------------------------------------------------
@@ -696,8 +729,9 @@ module SIMD_wrapper #(
     // when srcA and srcB are loaded, so it overlaps with later loads/stores.
     // ------------------------------------------------------------------
     DFU #(
-        .DESC_ID_W      (DESC_ID_W),
-        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH)
+        .DESC_ID_W      (TAB_ID_W),
+        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH),
+        .LANES          (LANES)
     ) u_dfu (
         .clk            (s_axi_aclk),
         .rst_n          (s_axi_aresetn),
@@ -706,7 +740,7 @@ module SIMD_wrapper #(
         .comp_req       (comp_req),
         .comp_op        (comp_op),
         .comp_mat       (comp_mat),
-        .comp_sb        (comp_sb),
+        .comp_sa        (comp_sa),
         .comp_dst       (comp_dst),
         .comp_a         (comp_a),
         .comp_b         (comp_b),
@@ -718,6 +752,7 @@ module SIMD_wrapper #(
         .la_ready       (la_ready),
         .la_pending     (la_pending),
         .la_sbusy       (la_sbusy),
+        .la_computing   (la_computing),
         .la_pool        (la_pool),
         .la_base        (la_base),
         .la_rows        (la_rows),
@@ -727,6 +762,7 @@ module SIMD_wrapper #(
         .lb_ready       (lb_ready),
         .lb_pending     (lb_pending),
         .lb_sbusy       (lb_sbusy),
+        .lb_computing   (lb_computing),
         .lb_pool        (lb_pool),
         .lb_base        (lb_base),
         .lb_rows        (lb_rows),
@@ -736,8 +772,20 @@ module SIMD_wrapper #(
         .ld_busy        (ld_busy),
         .ld_sbusy       (ld_sbusy),
         .ld_lbase       (ld_lbase),
+        .ld_dpool       (ld_dpool),
+        .ld_words       (ld_words),
+        .ld_oob         (ld_oob),
         .comp_hold      (comp_hold),
+        .su_busy        (cfg_busy),
+        .cha_busy       (cha_busy),
+        .chb_busy       (chb_busy),
 
+        .sz_go          (sz_go),
+        .sz_dst         (sz_dst),
+        .sz_rows        (sz_rows),
+        .sz_cols        (sz_cols),
+        .hold_words     (hold_words),
+        .wr_pool        (wr_pool),
         .go             (compute_start),
         .go_dst         (dfu_go_dst),
         .go_rows        (dfu_go_rows),
@@ -761,7 +809,8 @@ module SIMD_wrapper #(
         .dpu_op         (dpu_op),
         .dpu_first      (dpu_first),
         .dpu_last       (dpu_last),
-        .dpu_bcast_b    (dpu_bcast_b),
+        .dpu_a_load     (dpu_a_load),
+        .dpu_bcast_a    (dpu_bcast_a),
         .dpu_mask       (dpu_mask),
         .dpu_out_valid  (core_out_we)
     );
@@ -773,7 +822,7 @@ module SIMD_wrapper #(
     // ------------------------------------------------------------------
     DPU #(
         .DATA_WIDTH (MEM_DATA_WIDTH),
-        .LANE_W     (16)
+        .LANE_W     (LANE_W)
     ) u_dpu (
         .clk       (s_axi_aclk),
         .rst_n     (s_axi_aresetn),
@@ -782,7 +831,8 @@ module SIMD_wrapper #(
         .op        (dpu_op),
         .in_first  (dpu_first),
         .in_last   (dpu_last),
-        .in_bcast_b (dpu_bcast_b),
+        .in_a_load (dpu_a_load),
+        .in_bcast_a (dpu_bcast_a),
         .in_mask   (dpu_mask),
         .a         (core_in_data),
         .b         (core_in_b_data),

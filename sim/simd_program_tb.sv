@@ -12,7 +12,7 @@
 //   word), VSTORE writes it back to "DRAM".
 //   Compute instructions covered, each on scalars (1x1), vectors (1 row) and matrices:
 //     VADD VSUB (flat), MADD MSUB (row by row, padding lanes 0), VMUL (element-wise product),
-//     VMUL.S (vector x scalar, bit 14: srcB is a 1x1 scalar broadcast to every lane),
+//     VMUL.S (scalar x vector / matrix, bit 14: srcA is a 1x1 scalar broadcast to every lane),
 //     VDOT (dot product, one 16-bit scalar).
 //   Products are narrowed by dropping the low FRAC_BITS bits (see the localparam below).
 //
@@ -264,6 +264,8 @@ module simd_program_tb;
     localparam [31:0] A_BASE = 32'h0000_0000;
     localparam [31:0] B_BASE = 32'h0000_4000;
     localparam [31:0] R_BASE = 32'h0000_8000;
+    localparam [31:0] E_BASE = 32'h0001_0000;          // extra operands of the chained / written-back tests
+    localparam int    SCR_W  = 12288;                  // DRAM word of a scratch area (expected intermediate results)
     logic [63:0] dram [0:DRAM_WORDS-1];
 
     // ---- CSR byte addresses ----
@@ -277,10 +279,11 @@ module simd_program_tb;
     // ---- opcodes / pools (architecture/simd_memory_isa.md) ----
     localparam [4:0] OP_VADD = 5'b00000, OP_VSUB = 5'b00001,     // vector ops: flat over the footprint
                      OP_MADD = 5'b00010, OP_MSUB = 5'b00011,     // matrix ops: row by row, padding lanes = 0
-                     OP_VMUL = 5'b00101,                         // element-wise product; bit 14 = scalar srcB (VMUL.S)
+                     OP_VMUL = 5'b00101,                         // element-wise product; bit 14 = scalar srcA (VMUL.S)
                      OP_VDOT = 5'b00110,                         // dot product, one 16-bit scalar
-                     OP_MMUL_UNIMPL = 5'b00100,     // reserved compute opcode, not implemented: illegal opcode
+                     OP_MMUL = 5'b00100,                         // matrix multiply C = A x B
                      OP_RESERVED_UNIMPL = 5'b00111, // reserved compute opcode, not implemented: illegal opcode
+                     OP_ILLEGAL_UNIMPL  = 5'b01000, // reserved compute opcode, not implemented: illegal opcode
                      OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_SHAPE = 5'b10100,
                      OP_SET_LBASE   = 5'b10010,
                      OP_SET_STRIDE  = 5'b10011,
@@ -431,62 +434,73 @@ module simd_program_tb;
     endtask
 
     // ---- instruction builders ----
-    function automatic [31:0] i_set(input [4:0] op, input [3:0] d, input [15:0] v);
-        i_set = {op, d, 7'b0, v};
+    // 32 descriptors: the id is 5 bits, [26:22]; the field under it starts at bit 21
+    function automatic [31:0] i_set(input [4:0] op, input [4:0] d, input [15:0] v);
+        i_set = {op, d, 6'b0, v};
     endfunction
-    function automatic [31:0] i_shape(input [3:0] d, input [10:0] rows, input [10:0] cols);
-        i_shape = {OP_SET_SHAPE, d, 1'b0, rows, cols};
+    function automatic [31:0] i_shape(input [4:0] d, input [10:0] rows, input [10:0] cols);
+        i_shape = {OP_SET_SHAPE, d, rows, cols};
     endfunction
-    function automatic [31:0] i_vload(input [3:0] d, input [1:0] pool);
-        i_vload = {OP_VLOAD, d, pool, 21'b0};
+    function automatic [31:0] i_vload(input [4:0] d, input [1:0] pool);
+        i_vload = {OP_VLOAD, d, pool, 20'b0};
     endfunction
-    function automatic [31:0] i_vload_pair(input [3:0] da, input [3:0] db);
-        i_vload_pair = {OP_VLOAD_PAIR, da, db, 19'b0};
+    function automatic [31:0] i_vload_pair(input [4:0] da, input [4:0] db);
+        i_vload_pair = {OP_VLOAD_PAIR, da, db, 17'b0};
     endfunction
-    function automatic [31:0] i_vstore(input [3:0] d);
-        i_vstore = {OP_VSTORE, d, 23'b0};
+    function automatic [31:0] i_vstore(input [4:0] d);
+        i_vstore = {OP_VSTORE, d, 22'b0};
     endfunction
-    function automatic [31:0] i_wait(input [3:0] d, input mode);
-        i_wait = {OP_WAIT, d, mode, 22'b0};
+    function automatic [31:0] i_wait(input [4:0] d, input mode);
+        i_wait = {OP_WAIT, d, mode, 21'b0};
     endfunction
-    // compute: dst [26:23], srcA [22:19], srcB [18:15]
-    function automatic [31:0] i_comp(input [4:0] op, input [3:0] dst, input [3:0] sa, input [3:0] sb);
-        i_comp = {op, dst, sa, sb, 15'b0};
+    // compute: dst [26:22], srcA [21:17], srcB [16:12]
+    function automatic [31:0] i_comp(input [4:0] op, input [4:0] dst, input [4:0] sa, input [4:0] sb);
+        i_comp = {op, dst, sa, sb, 12'b0};
     endfunction
 
-    // same, with bit 14 set: srcB is a 1 x 1 scalar (VMUL.S)
-    function automatic [31:0] i_comp_s(input [4:0] op, input [3:0] dst, input [3:0] sa, input [3:0] sb);
-        i_comp_s = i_comp(op, dst, sa, sb) | 32'h0000_4000;
+    // same, with bit 11 set: srcA is a 1 x 1 scalar (VMUL.S)
+    function automatic [31:0] i_comp_s(input [4:0] op, input [4:0] dst, input [4:0] sa, input [4:0] sb);
+        i_comp_s = i_comp(op, dst, sa, sb) | 32'h0000_0800;
+    endfunction
+
+    // SET_LBASE with the destination pool of a compute result in bits [17:16]: 00 output buffer, 01 pool A, 10 pool B
+    function automatic [31:0] i_set_lbase(input [4:0] d, input [15:0] base, input [1:0] dpool);
+        i_set_lbase = {OP_SET_LBASE, d, 4'b0, dpool, base};
     endfunction
 
     function automatic string disasm(input [31:0] ir);
         case (ir[31:27])
-            OP_SET_DDR_HI:  return $sformatf("SET_DDR_HI   d%0d, 0x%04h", ir[26:23], ir[15:0]);
-            OP_SET_DDR_LO:  return $sformatf("SET_DDR_LO   d%0d, 0x%04h", ir[26:23], ir[15:0]);
-            OP_SET_LBASE:   return $sformatf("SET_LBASE    d%0d, base=%0d", ir[26:23], ir[15:0]);
-            OP_SET_STRIDE:  return $sformatf("SET_STRIDE   d%0d, pitch=%0d words", ir[26:23], ir[15:0]);
-            OP_SET_SHAPE:   return $sformatf("SET_SHAPE    d%0d, rows=%0d, cols=%0d", ir[26:23], ir[21:11], ir[10:0]);
-            OP_VLOAD:       return $sformatf("VLOAD        d%0d, pool=%0d", ir[26:23], ir[22:21]);
-            OP_VLOAD_PAIR:  return $sformatf("VLOAD_PAIR   d%0d, d%0d", ir[26:23], ir[22:19]);
-            OP_VADD:        return $sformatf("VADD         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
-            OP_VSUB:        return $sformatf("VSUB         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
-            OP_MADD:        return $sformatf("MADD         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
-            OP_MSUB:        return $sformatf("MSUB         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
-            OP_VMUL:        return $sformatf("%0s d%0d, d%0d, d%0d", ir[14] ? "VMUL.S      " : "VMUL        ",
-                                             ir[26:23], ir[22:19], ir[18:15]);
-            OP_VDOT:        return $sformatf("VDOT         d%0d, d%0d, d%0d", ir[26:23], ir[22:19], ir[18:15]);
-            OP_VSTORE:      return $sformatf("VSTORE       d%0d", ir[26:23]);
-            OP_WAIT:        return $sformatf("WAIT         d%0d, mode %0d", ir[26:23], ir[22]);
+            OP_SET_DDR_HI:  return $sformatf("SET_DDR_HI   d%0d, 0x%04h", ir[26:22], ir[15:0]);
+            OP_SET_DDR_LO:  return $sformatf("SET_DDR_LO   d%0d, 0x%04h", ir[26:22], ir[15:0]);
+            OP_SET_LBASE:   return $sformatf("SET_LBASE    d%0d, base=%0d%0s", ir[26:22], ir[15:0],
+                                             (ir[17:16] == 2'b00) ? "" :
+                                             (ir[17:16] == 2'b01) ? "   (result into pool A)" :
+                                             (ir[17:16] == 2'b10) ? "   (result into pool B)" : "   (pool 11: illegal)");
+            OP_SET_STRIDE:  return $sformatf("SET_STRIDE   d%0d, pitch=%0d words", ir[26:22], ir[15:0]);
+            OP_SET_SHAPE:   return $sformatf("SET_SHAPE    d%0d, rows=%0d, cols=%0d", ir[26:22], ir[21:11], ir[10:0]);
+            OP_VLOAD:       return $sformatf("VLOAD        d%0d, pool=%0d", ir[26:22], ir[21:20]);
+            OP_VLOAD_PAIR:  return $sformatf("VLOAD_PAIR   d%0d, d%0d", ir[26:22], ir[21:17]);
+            OP_VADD:        return $sformatf("VADD         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_VSUB:        return $sformatf("VSUB         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_MADD:        return $sformatf("MADD         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_MSUB:        return $sformatf("MSUB         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_VMUL:        return $sformatf("%0s d%0d, d%0d, d%0d", ir[11] ? "VMUL.S      " : "VMUL        ",
+                                             ir[26:22], ir[21:17], ir[16:12]);
+            OP_VDOT:        return $sformatf("VDOT         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_MMUL:        return $sformatf("MMUL         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_VSTORE:      return $sformatf("VSTORE       d%0d", ir[26:22]);
+            OP_WAIT:        return $sformatf("WAIT         d%0d, mode %0d", ir[26:22], ir[21]);
             default:        return $sformatf("??? (opcode %b)", ir[31:27]);
         endcase
     endfunction
 
     // DPU operation symbol for the event log
-    function automatic string op_sym(input [1:0] op);
+    function automatic string op_sym(input [2:0] op);
         case (op)
-            2'd0:    return "+";
-            2'd1:    return "-";
-            2'd2:    return "dot";
+            3'd0:    return "+";
+            3'd1:    return "-";
+            3'd2:    return "dot";
+            3'd4:    return "matmul";
             default: return "*";
         endcase
     endfunction
@@ -502,7 +516,7 @@ module simd_program_tb;
     // a matrix descriptor: DRAM address, BRAM placement, shape (rows x cols 16-bit elements).
     // SET_SHAPE is last on purpose: the next instruction may use the descriptor right away,
     // so the footprint unit's per-descriptor wait is exercised.
-    task automatic emit_mat(input [3:0] d, input [31:0] ddr, input int rows, input int cols, input int base,
+    task automatic emit_mat(input [4:0] d, input [31:0] ddr, input int rows, input int cols, input int base,
                             input int stride = 0);
         begin
             emit(i_set(OP_SET_DDR_HI, d, ddr[31:16]));
@@ -515,17 +529,18 @@ module simd_program_tb;
 
     // a compute result: only where it is stored in DRAM and where it lives in the output buffer,
     // its shape comes from the compute
-    task automatic emit_dst(input [3:0] d, input [31:0] ddr, input int base, input int stride = 0);
+    task automatic emit_dst(input [4:0] d, input [31:0] ddr, input int base, input int stride = 0,
+                            input [1:0] dpool = 2'b00);       // dpool: 00 output buffer, 01 result into pool A, 10 into pool B
         begin
             emit(i_set(OP_SET_DDR_HI, d, ddr[31:16]));
             emit(i_set(OP_SET_DDR_LO, d, ddr[15:0]));
-            emit(i_set(OP_SET_LBASE, d, base[15:0]));
+            emit(i_set_lbase(d, base[15:0], dpool));
             emit(i_set(OP_SET_STRIDE, d, stride[15:0]));
         end
     endtask
 
     // a vector of `len` 64-bit words (= 4 * len 16-bit elements), placed at BRAM word 0
-    task automatic emit_desc(input [3:0] d, input [31:0] ddr, input int len);
+    task automatic emit_desc(input [4:0] d, input [31:0] ddr, input int len);
         emit_mat(d, ddr, 1, 4 * len, 0);
     endtask
 
@@ -633,13 +648,33 @@ module simd_program_tb;
         if (dut.rd_done)        $display("[%0t] CFG MASTER read A  done (DMA A idle)", $time);
         if (dut.rdb_done)       $display("[%0t] CFG MASTER read B  done (DMA B idle)", $time);
         if (dut.compute_start)  $display("[%0t] DFU       start  (%0s d%0d = d%0d %0s d%0d%0s, %0d result words)", $time,
+                                         (dut.comp_op == 3'd4) ? "matrix multiply:" :
                                          dut.comp_mat ? "matrix / row by row:" : "vector, flat:",
                                          dut.comp_dst, dut.comp_a, op_sym(dut.comp_op), dut.comp_b,
-                                         dut.comp_sb ? " (scalar)" : "", dut.dfu_go_words);
+                                         dut.comp_sa ? " (scalar srcA)" : "", dut.dfu_go_words);
         if (dut.compute_done)   $display("[%0t] DFU       done   (d%0d result in output buffer)", $time, dut.dfu_done_dst);
         if (dut.out_xfer_start) $display("[%0t] MEMORY    output buffer starts draining to write DMA", $time);
         if (dut.out_xfer_done)  $display("[%0t] MEMORY    last output word accepted by write DMA", $time);
         if (dut.wr_done)        $display("[%0t] CFG MASTER write   done (write DMA idle)", $time);
+    end
+
+    // =========================================================================
+    // write-back rules: while a compute writes input buffer A / B nothing else may use that buffer's write
+    // port, and such a compute only starts once the load channel of that buffer is finished
+    // =========================================================================
+    always @(posedge clk) if (rstn) begin
+        if (dut.u_agu.go_a && dut.wr_pool == 2'b01)
+            fail("a load into pool A was issued while a compute writes pool A");
+        if (dut.u_agu.go_b && dut.wr_pool == 2'b10)
+            fail("a load into pool B was issued while a compute writes pool B");
+        if (dut.compute_start && dut.ld_dpool == 2'b01 && dut.cha_busy)
+            fail("a compute writing pool A started while a load into pool A was in flight");
+        if (dut.compute_start && dut.ld_dpool == 2'b10 && dut.chb_busy)
+            fail("a compute writing pool B started while a load into pool B was in flight");
+        if (dut.wr_pool == 2'b01 && dut.u_memory_design.in_busy)
+            fail("the stream of pool A is active while a compute writes pool A");
+        if (dut.wr_pool == 2'b10 && dut.u_memory_design.in_b_busy)
+            fail("the stream of pool B is active while a compute writes pool B");
     end
 
     // =========================================================================
@@ -663,6 +698,10 @@ module simd_program_tb;
             su_cycles = 0;
             su_rows_q = dut.u_agu.cfg_rows;
             su_cols_q = dut.u_agu.cfg_cols;
+        end else if (dut.u_agu.sz_go) begin          // matmul: the DFU asks for the result's footprint
+            su_cycles = 0;
+            su_rows_q = dut.u_agu.sz_rows;
+            su_cols_q = dut.u_agu.sz_cols;
         end
         if (dut.u_agu.su_busy) begin
             su_cycles = su_cycles + 1;
@@ -729,15 +768,15 @@ module simd_program_tb;
         end
     endfunction
 
-    // element-wise product of the four lanes; bcast: lane 0 of b goes to every lane (scalar srcB)
+    // element-wise product of the four lanes; bcast: lane 0 of a goes to every lane (scalar srcA)
     function automatic [63:0] lane_mul(input [63:0] a, input [63:0] b, input bit bcast);
         logic [63:0]        r;
         logic signed [15:0] ea, eb;
         logic signed [31:0] p;
         begin
             for (int l = 0; l < 4; l++) begin
-                ea = a[16*l +: 16];
-                eb = bcast ? b[15:0] : b[16*l +: 16];
+                ea = bcast ? a[15:0] : a[16*l +: 16];
+                eb = b[16*l +: 16];
                 p  = ea * eb;
                 r[16*l +: 16] = narrow_p(p);
             end
@@ -771,6 +810,45 @@ module simd_program_tb;
             return {48'd0, narrow_p(sum)};
         end
     endfunction
+
+    // matrix multiply reference: C = A x B for the m x k matrix at A_BASE and the k x n matrix at B_BASE of the
+    // DRAM model (rows padded to whole words). The result words are packed row-major into exp_r, the padding
+    // lanes of the last word of a C row are 0. Every element is a 32-bit wrapping sum of 16 x 16 products, then
+    // narrowed like the hardware (drop FRAC_BITS low bits, keep 16).
+    task automatic fill_exp_matmul(input int m, input int k, input int n);
+        exp_matmul_gen(A_BASE/8, B_BASE/8, m, k, n, 0);
+    endtask
+
+    // the same for operands at any DRAM-model word: A at word aw (m x k), B at word bw (k x n); the result words
+    // are written to exp_r starting at index off
+    task automatic exp_matmul_gen(input int aw, input int bw, input int m, input int k, input int n, input int off);
+        int                 cwa, cwb;
+        logic signed [31:0] sum, p;
+        logic signed [15:0] ea, eb;
+        logic [63:0]        wa, wb, w;
+        begin
+            cwa = (k + 3) / 4;
+            cwb = (n + 3) / 4;
+            for (int i = 0; i < m; i++)
+                for (int j = 0; j < cwb; j++) begin
+                    w = 64'd0;
+                    for (int pl = 0; pl < 4; pl++)
+                        if (4 * j + pl < n) begin
+                            sum = 0;
+                            for (int kk = 0; kk < k; kk++) begin
+                                wa  = dram[aw + i * cwa + kk / 4];
+                                ea  = wa[16 * (kk % 4) +: 16];
+                                wb  = dram[bw + kk * cwb + j];
+                                eb  = wb[16 * pl +: 16];
+                                p   = ea * eb;
+                                sum = sum + p;
+                            end
+                            w[16 * pl +: 16] = narrow_p(sum);
+                        end
+                    exp_r[off + i * cwb + j] = w;
+                end
+        end
+    endtask
 
     // =========================================================================
     // common program run: load, start, wait for DONE
@@ -824,7 +902,7 @@ module simd_program_tb;
     endtask
 
     // descriptor table after a run: pool, placement, shape, footprint
-    task automatic check_desc(input [3:0] d, input [1:0] pool, input int base, input int rows, input int cols, input int words);
+    task automatic check_desc(input [4:0] d, input [1:0] pool, input int base, input int rows, input int cols, input int words);
         begin
             if (dut.u_agu.desc_pool[d] !== pool)
                 fail($sformatf("d%0d: pool=%0d, expected %0d", d, dut.u_agu.desc_pool[d], pool));
@@ -845,7 +923,7 @@ module simd_program_tb;
     // =========================================================================
     task automatic test_mat(input string name, input int rows, input int cols, input bit use_pair,
                             input int src_gap, input int sink_lo, input int lite,
-                            input [3:0] da, input [3:0] db, input [3:0] dr, input bit sub,
+                            input [4:0] da, input [4:0] db, input [4:0] dr, input bit sub,
                             input int ba, input int bb, input int br, input bit tight = 1'b0,
                             input int opmode = -1);          // -1: matrix op if rows > 1, 0: vector op, 1: matrix op
         int  cw, n;
@@ -921,7 +999,7 @@ module simd_program_tb;
     // vector of n 64-bit words at BRAM word 0 (the pre-matrix interface)
     task automatic test_ab(input string name, input int n, input bit use_pair,
                            input int src_gap, input int sink_lo, input int lite,
-                           input [3:0] da = 4'd0, input [3:0] db = 4'd1, input [3:0] dr = 4'd2,
+                           input [4:0] da = 5'd0, input [4:0] db = 5'd1, input [4:0] dr = 5'd2,
                            input bit sub = 1'b0);
         test_mat(name, 1, 4 * n, use_pair, src_gap, sink_lo, lite, da, db, dr, sub, 0, 0, 0);
     endtask
@@ -1159,8 +1237,8 @@ module simd_program_tb;
 
     // =========================================================================
     // one compute instruction on a scalar / vector / matrix
-    //   op        VADD VSUB MADD MSUB VMUL VDOT; with scalar_b a VMUL becomes VMUL.S (srcB = a 1x1 scalar)
-    //   rows x cols   shape of A (and of B unless scalar_b); a scalar is 1x1, a vector has one row
+    //   op        VADD VSUB MADD MSUB VMUL VDOT; with scalar_a a VMUL becomes VMUL.S (srcA = a 1x1 scalar)
+    //   rows x cols   shape of B (and of A unless scalar_a); a scalar is 1x1, a vector has one row
     //   br        output-buffer word where the result is placed (SET_LBASE of the result descriptor)
     //   preset    A and B are filled with pa / pb in all four lanes instead of random data
     //             (directed Q1.15 values, checked by expect_lane0)
@@ -1168,10 +1246,10 @@ module simd_program_tb;
     //   16 bits are the dot product (the other lanes 0). Checked word for word against the references.
     // =========================================================================
     task automatic test_arith(input string name, input [4:0] op, input int rows, input int cols,
-                              input bit scalar_b, input int src_gap, input int sink_lo, input int lite,
+                              input bit scalar_a, input int src_gap, input int sink_lo, input int lite,
                               input int br = 0, input bit preset = 1'b0,
                               input [15:0] pa = 16'h0, input [15:0] pb = 16'h0);
-        int          cw, n, nb, nres, brows, bcols;
+        int          cw, n, na, nres, arows, acols;
         bit          ok, is_dot;
         logic [63:0] wa, wb;
         begin
@@ -1179,42 +1257,42 @@ module simd_program_tb;
             cw     = (cols + 3) / 4;
             n      = rows * cw;
             is_dot = (op == OP_VDOT);
-            brows  = scalar_b ? 1 : rows;
-            bcols  = scalar_b ? 1 : cols;
-            nb     = scalar_b ? 1 : n;
+            arows  = scalar_a ? 1 : rows;
+            acols  = scalar_a ? 1 : cols;
+            na     = scalar_a ? 1 : n;
             nres   = is_dot ? 1 : n;
             $display("\n==== test %0d: %0s ====", test_id, name);
             $display("     A %0dx%0d (%0d words)  B %0dx%0d (%0d words)  result %0d word(s) at output word %0d  src_gap=%0d%% sink_lo=%0d%% lite=%0d%%",
-                     rows, cols, n, brows, bcols, nb, nres, br, src_gap, sink_lo, lite);
+                     arows, acols, na, rows, cols, n, nres, br, src_gap, sink_lo, lite);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             stall_in_a = 0; stall_in_b = 0; stall_out = 0;
 
-            for (int i = 0; i < n; i++)
+            for (int i = 0; i < na; i++)
                 dram[A_BASE/8 + i] = preset ? {4{pa}} : {$urandom, $urandom};
-            for (int i = 0; i < nb; i++)
+            for (int i = 0; i < n; i++)
                 dram[B_BASE/8 + i] = preset ? {4{pb}} : {$urandom, $urandom};
             for (int i = 0; i <= nres; i++)
                 dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;          // the word after the result is the guard
 
             for (int i = 0; i < nres; i++) begin
-                wa = dram[A_BASE/8 + i];
-                wb = dram[B_BASE/8 + (scalar_b ? 0 : i)];
+                wa = dram[A_BASE/8 + (scalar_a ? 0 : i)];
+                wb = dram[B_BASE/8 + i];
                 case (op)
                     OP_VADD: exp_r[i] = lane_op(wa, wb, 1'b0);
                     OP_VSUB: exp_r[i] = lane_op(wa, wb, 1'b1);
                     OP_MADD: exp_r[i] = lane_op_m(wa, wb, 1'b0, nvalid_of(i % cw, cols));
                     OP_MSUB: exp_r[i] = lane_op_m(wa, wb, 1'b1, nvalid_of(i % cw, cols));
-                    OP_VMUL: exp_r[i] = lane_mul(wa, wb, scalar_b);
+                    OP_VMUL: exp_r[i] = lane_mul(wa, wb, scalar_a);
                     default: exp_r[i] = ref_dot(rows, cols);              // OP_VDOT
                 endcase
             end
 
             plen = 0;
-            emit_mat(4'd0, A_BASE, rows,  cols,  0);
-            emit_mat(4'd1, B_BASE, brows, bcols, 0);
+            emit_mat(4'd0, A_BASE, arows, acols, 0);
+            emit_mat(4'd1, B_BASE, rows,  cols,  0);
             emit_dst(4'd2, R_BASE, br);
             emit(i_vload_pair(4'd0, 4'd1));
-            emit(scalar_b ? i_comp_s(op, 4'd2, 4'd0, 4'd1) : i_comp(op, 4'd2, 4'd0, 4'd1));
+            emit(scalar_a ? i_comp_s(op, 4'd2, 4'd0, 4'd1) : i_comp(op, 4'd2, 4'd0, 4'd1));
             emit(i_vstore(4'd2));
             emit(i_wait(4'd2, 1'b1));
 
@@ -1222,9 +1300,9 @@ module simd_program_tb;
 
             check_result("R", R_BASE/8, 0, nres);
             if (ok) begin
-                check_desc(4'd0, POOL_A, 0,  rows,  cols,  n);
-                check_desc(4'd1, POOL_B, 0,  brows, bcols, nb);
-                // the result shape comes from the compute: srcA's shape, or 1 x 1 for a dot product
+                check_desc(4'd0, POOL_A, 0,  arows, acols, na);
+                check_desc(4'd1, POOL_B, 0,  rows,  cols,  n);
+                // the result shape comes from the compute: the operands' shape (srcB's for VMUL.S), or 1 x 1 for a dot product
                 check_desc(4'd2, POOL_R, br, is_dot ? 1 : rows, is_dot ? 1 : cols, nres);
             end
             repeat (20) @(posedge clk);
@@ -1306,13 +1384,13 @@ module simd_program_tb;
                 dram[A_BASE/8 + i] = {$urandom, $urandom};
                 dram[B_BASE/8 + i] = {$urandom, $urandom};
             end
-            dram[B_BASE/8 + 128] = {$urandom, $urandom};         // the scalar: one word, lane 0 is the value
+            dram[A_BASE/8 + 128] = {$urandom, $urandom};         // the scalar: one word in pool A's region, lane 0 is the value
             for (int i = 0; i <= 512 + 1; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
 
             for (int i = 0; i < N; i++) begin
                 exp_r[i]             = lane_op (dram[A_BASE/8 + i], dram[B_BASE/8 + i],   1'b0);
                 exp_r[N + i]         = lane_mul(dram[A_BASE/8 + i], dram[B_BASE/8 + i],   1'b0);
-                exp_r[2*N + 1 + i]   = lane_mul(dram[A_BASE/8 + i], dram[B_BASE/8 + 128], 1'b1);
+                exp_r[2*N + 1 + i]   = lane_mul(dram[A_BASE/8 + 128], dram[B_BASE/8 + i], 1'b1);   // scalar x B
             end
             exp_r[2*N]     = ref_dot(1, 4 * N);
             exp_r[3*N + 1] = exp_r[2*N];
@@ -1320,18 +1398,18 @@ module simd_program_tb;
             plen = 0;
             emit_mat(4'd0, A_BASE,            1, 4 * N, 0);      // d0: A in pool A
             emit_mat(4'd1, B_BASE,            1, 4 * N, 0);      // d1: B in pool B, words 0..15
-            emit_mat(4'd5, B_BASE + 8 * 128,  1, 1,     100);    // d5: the scalar, pool B word 100
+            emit_mat(4'd5, A_BASE + 8 * 128,  1, 1,     100);    // d5: the scalar, pool A word 100
             emit_dst(4'd2, R_BASE,            0);                // VADD  result, output words 0..15
             emit_dst(4'd3, R_BASE + 8 * 128,  20);               // VMUL  result, words 20..35
             emit_dst(4'd4, R_BASE + 8 * 256,  40);               // VDOT  result, word 40
             emit_dst(4'd6, R_BASE + 8 * 384,  50);               // VMUL.S result, words 50..65
             emit_dst(4'd8, R_BASE + 8 * 512,  70);               // second VDOT result, word 70
             emit(i_vload_pair(4'd0, 4'd1));
-            emit(i_vload(4'd5, POOL_B));
+            emit(i_vload(4'd5, POOL_A));
             emit(i_comp  (OP_VADD, 4'd2, 4'd0, 4'd1));
             emit(i_comp  (OP_VMUL, 4'd3, 4'd0, 4'd1));
             emit(i_comp  (OP_VDOT, 4'd4, 4'd0, 4'd1));
-            emit(i_comp_s(OP_VMUL, 4'd6, 4'd0, 4'd5));
+            emit(i_comp_s(OP_VMUL, 4'd6, 4'd5, 4'd1));              // d6 = scalar d5 * vector d1
             emit(i_comp  (OP_VDOT, 4'd8, 4'd0, 4'd1));
             emit(i_vstore(4'd2));
             emit(i_vstore(4'd3));
@@ -1346,6 +1424,386 @@ module simd_program_tb;
             check_result("R3 VDOT   ", R_BASE/8 + 256, 2*N,       1);
             check_result("R4 VMUL.S ", R_BASE/8 + 384, 2*N + 1,   N);
             check_result("R5 VDOT #2", R_BASE/8 + 512, 3*N + 1,   1);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // =========================================================================
+    // matrix multiply C = A x B: A is m x k, B is k x n, C is m x n (all 16-bit elements, rows padded to words)
+    //   One MMUL instruction; the DFU runs m * ceil(n/4) * k steps, every step is 4 MACs (one per PE).
+    //   br: output-buffer word of C. Random operands, checked word for word against fill_exp_matmul.
+    // =========================================================================
+    task automatic test_matmul(input string name, input int m, input int k, input int n,
+                               input int src_gap, input int sink_lo, input int lite,
+                               input int br = 0);
+        int cwa, cwb, na, nb, nc;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            cwa = (k + 3) / 4;
+            cwb = (n + 3) / 4;
+            na  = m * cwa;
+            nb  = k * cwb;
+            nc  = m * cwb;
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            $display("     A %0dx%0d (%0d words)  x  B %0dx%0d (%0d words)  =  C %0dx%0d (%0d words) at output word %0d, %0d steps  src_gap=%0d%% sink_lo=%0d%% lite=%0d%%",
+                     m, k, na, k, n, nb, m, n, nc, br, nc * k, src_gap, sink_lo, lite);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            stall_in_a = 0; stall_in_b = 0; stall_out = 0;
+
+            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i <= nc; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;   // + guard word
+            fill_exp_matmul(m, k, n);
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, m, k, 0);
+            emit_mat(4'd1, B_BASE, k, n, 0);
+            emit_dst(4'd2, R_BASE, br);
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));
+            emit(i_vstore(4'd2));
+            emit(i_wait(4'd2, 1'b1));
+
+            run_prog(name, 400 + (nc * k + 6 * (na + nb + nc)) / 8, ok);
+
+            check_result("C", R_BASE/8, 0, nc);
+            if (ok) begin
+                check_desc(4'd0, POOL_A, 0,  m, k, na);
+                check_desc(4'd1, POOL_B, 0,  k, n, nb);
+                check_desc(4'd2, POOL_R, br, m, n, nc);        // the result shape and footprint come from the compute
+            end
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // directed 2x2 matrix multiply in Q1.15: A = B = [[0.5, 0.25], [0.25, 0.5]]  ->  C = [[0.3125, 0.25], [0.25, 0.3125]]
+    task automatic test_matmul_directed();
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: directed 2x2 matmul in Q1.15 ====", test_id);
+            p_src_gap = 0; p_sink_lo = 0; p_lite = 0;
+            dram[A_BASE/8 + 0] = {16'h0000, 16'h0000, 16'h2000, 16'h4000};     // row 0: 0.5, 0.25
+            dram[A_BASE/8 + 1] = {16'h0000, 16'h0000, 16'h4000, 16'h2000};     // row 1: 0.25, 0.5
+            dram[B_BASE/8 + 0] = {16'h0000, 16'h0000, 16'h2000, 16'h4000};
+            dram[B_BASE/8 + 1] = {16'h0000, 16'h0000, 16'h4000, 16'h2000};
+            for (int i = 0; i <= 2; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            exp_r[0] = {16'h0000, 16'h0000, 16'h2000, 16'h2800};               // 0.3125, 0.25
+            exp_r[1] = {16'h0000, 16'h0000, 16'h2800, 16'h2000};               // 0.25, 0.3125
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, 2, 2, 0);
+            emit_mat(4'd1, B_BASE, 2, 2, 0);
+            emit_dst(4'd2, R_BASE, 0);
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));
+            emit(i_vstore(4'd2));
+            emit(i_wait(4'd2, 1'b1));
+            run_prog("directed 2x2 matmul", 300, ok);
+            check_result("C", R_BASE/8, 0, 2);
+            if (ok) check_desc(4'd2, POOL_R, 0, 2, 2, 2);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // two MMULs back to back on the same operands into two result regions: the accumulators and the shift
+    // register must restart cleanly, and the second result must be as good as the first
+    task automatic test_matmul_chain(input int m, input int k, input int n,
+                                     input int src_gap, input int sink_lo, input int lite);
+        int cwa, cwb, na, nb, nc;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            cwa = (k + 3) / 4;
+            cwb = (n + 3) / 4;
+            na  = m * cwa;
+            nb  = k * cwb;
+            nc  = m * cwb;
+            $display("\n==== test %0d: two MMULs in one program (%0dx%0d x %0dx%0d) ====", test_id, m, k, k, n);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i <= nc; i++) begin
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            end
+            fill_exp_matmul(m, k, n);
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, m, k, 0);
+            emit_mat(4'd1, B_BASE, k, n, 0);
+            emit_dst(4'd2, R_BASE,           0);
+            emit_dst(4'd3, R_BASE + 8 * 128, 200);
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));
+            emit(i_comp(OP_MMUL, 4'd3, 4'd0, 4'd1));
+            emit(i_vstore(4'd2));
+            emit(i_vstore(4'd3));
+            emit(i_wait(4'd3, 1'b1));
+            run_prog("two matrix multiplies", 400 + (2 * nc * k + 6 * (na + nb + 2 * nc)) / 8, ok);
+
+            check_result("C1", R_BASE/8,       0, nc);
+            check_result("C2", R_BASE/8 + 128, 0, nc);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // =========================================================================
+    // results written into input buffer A / B (destination pool of the dst descriptor, SET_LBASE [17:16]) INSTEAD of the
+    // output buffer, and used as an operand of the next compute without a trip through DRAM. Such a result
+    // cannot be stored, so it is checked through the computes that read it. The monitors check that nothing
+    // else writes that buffer meanwhile.
+    //
+    // vectors: d2 = d0 + d1 written into pool A (to_b = 0) or B (to_b = 1), then
+    //          d3 = d2 * d4 and d7 = d2 - d4 (d2 in pool A, d4 in pool B)
+    //          or d3 = d4 * d2 and d7 = d4 - d2 (d4 in pool A, d2 in pool B)
+    // =========================================================================
+    task automatic test_wb_vec(input string name, input bit to_b, input int src_gap, input int sink_lo, input int lite);
+        localparam int N = 16;                                  // 16 words = 64 elements
+        bit          ok;
+        logic [63:0] c1;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < N; i++) begin
+                dram[A_BASE/8 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[E_BASE/8 + i] = {$urandom, $urandom};
+            end
+            for (int i = 0; i <= N; i++) begin
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            end
+            for (int i = 0; i < N; i++) begin
+                c1           = lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0);     // the result written into the pool
+                exp_r[i]     = to_b ? lane_mul(dram[E_BASE/8 + i], c1, 1'b0) : lane_mul(c1, dram[E_BASE/8 + i], 1'b0);
+                exp_r[N + i] = to_b ? lane_op (dram[E_BASE/8 + i], c1, 1'b1) : lane_op (c1, dram[E_BASE/8 + i], 1'b1);
+            end
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, 1, 4 * N, 0);                // d0: pool A word 0
+            emit_mat(4'd1, B_BASE, 1, 4 * N, 0);                // d1: pool B word 0
+            emit_mat(4'd4, E_BASE, 1, 4 * N, 300);              // d4: third operand, in the buffer the result does not go to
+            emit_dst(4'd2, R_BASE, 100, 0, to_b ? 2'b10 : 2'b01);   // d2: the result lives at word 100 of the pool (never stored)
+            emit_dst(4'd3, R_BASE,           200);              // d3: second result, output buffer word 200
+            emit_dst(4'd7, R_BASE + 8 * 128, 300);              // d7: third result, output buffer word 300
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_vload(4'd4, to_b ? POOL_A : POOL_B));        // overlaps with the compute below (other buffer)
+            emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));            // d2 goes to the pool its SET_LBASE names
+            emit(to_b ? i_comp(OP_VMUL, 4'd3, 4'd4, 4'd2) : i_comp(OP_VMUL, 4'd3, 4'd2, 4'd4));
+            emit(to_b ? i_comp(OP_VSUB, 4'd7, 4'd4, 4'd2) : i_comp(OP_VSUB, 4'd7, 4'd2, 4'd4));
+            emit(i_vstore(4'd3));
+            emit(i_vstore(4'd7));
+            emit(i_wait(4'd7, 1'b1));
+
+            run_prog(name, 1500, ok);
+            check_result("R1 = C1 * E from the written-back C1", R_BASE/8,       0, N);
+            check_result("R2 = C1 - E from the written-back C1", R_BASE/8 + 128, N, N);
+            if (ok) check_desc(4'd2, to_b ? POOL_B : POOL_A, 100, 1, 4 * N, N);   // d2 now lives in that pool
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // matrices: C1 = A x B written back into pool A (to_b = 0) or B (to_b = 1), then
+    //           C2 = C1 x E  (C1 in pool A, E in pool B)   or   C2 = F x C1  (F in pool A, C1 in pool B)
+    task automatic test_wb_matmul(input string name, input bit to_b, input int m, input int k, input int n, input int p,
+                                  input int src_gap, input int sink_lo, input int lite);
+        int na, nb, nc1, nc2, ne;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            na  = m * ((k + 3) / 4);
+            nb  = k * ((n + 3) / 4);
+            nc1 = m * ((n + 3) / 4);
+            nc2 = to_b ? p * ((n + 3) / 4) : m * ((p + 3) / 4);          // F x C1 is p x n, C1 x E is m x p
+            ne  = to_b ? p * ((m + 3) / 4) : n * ((p + 3) / 4);          // F is p x m, E is n x p
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            $display("     C1 = A(%0dx%0d) x B(%0dx%0d) into pool %0s, then C2 = %0s  (%0d, %0d words)  src_gap=%0d%% sink_lo=%0d%% lite=%0d%%",
+                     m, k, k, n, to_b ? "B" : "A", to_b ? "F x C1" : "C1 x E", nc1, nc2, src_gap, sink_lo, lite);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i < ne; i++) dram[E_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i <= nc2; i++) dram[R_BASE/8 + 512 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+
+            // expected: C1, then C2 from C1 (kept in a scratch area of the DRAM model)
+            exp_matmul_gen(A_BASE/8, B_BASE/8, m, k, n, 0);
+            for (int i = 0; i < nc1; i++) dram[SCR_W + i] = exp_r[i];
+            if (to_b) exp_matmul_gen(E_BASE/8, SCR_W, p, m, n, nc1);
+            else      exp_matmul_gen(SCR_W, E_BASE/8, m, n, p, nc1);
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, m, k, 0);                    // d0: A, pool A word 0
+            emit_mat(4'd1, B_BASE, k, n, 0);                    // d1: B, pool B word 0
+            if (to_b) emit_mat(4'd4, E_BASE, p, m, 512);        // d4: F (p x m) in pool A word 512
+            else      emit_mat(4'd4, E_BASE, n, p, 512);        // d4: E (n x p) in pool B word 512
+            emit_dst(4'd2, R_BASE, 700, 0, to_b ? 2'b10 : 2'b01);   // C1: word 700 of the pool it is written into (never stored)
+            emit_dst(4'd3, R_BASE + 8 * 512, 0);                // C2: output buffer word 0
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_vload(4'd4, to_b ? POOL_A : POOL_B));
+            emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));            // C1 goes to the pool its SET_LBASE names
+            emit(to_b ? i_comp(OP_MMUL, 4'd3, 4'd4, 4'd2) : i_comp(OP_MMUL, 4'd3, 4'd2, 4'd4));
+            emit(i_vstore(4'd3));                               // only C2 can be stored; C1 is checked through C2
+            emit(i_wait(4'd3, 1'b1));
+
+            run_prog(name, 3000 + (nc1 + nc2) * 10, ok);
+            check_result("C2 computed from the written-back C1", R_BASE/8 + 512, nc1, nc2);
+            if (ok) check_desc(4'd2, to_b ? POOL_B : POOL_A, 700, m, n, nc1);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // a load into the buffer a compute writes must wait for that compute: d2 = d0 + d1 is written back into
+    // pool A, d5 is loaded into pool A right behind it (waits), then d6 = d5 + d1
+    task automatic test_wb_load_wait(input int src_gap, input int sink_lo, input int lite);
+        localparam int N = 16;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: a load into the pool a compute writes waits for the compute ====", test_id);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < N; i++) begin
+                dram[A_BASE/8 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[E_BASE/8 + i] = {$urandom, $urandom};
+            end
+            for (int i = 0; i <= N; i++) begin
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            end
+            for (int i = 0; i < N; i++) begin
+                exp_r[i]     = lane_op(dram[E_BASE/8 + i], dram[B_BASE/8 + i], 1'b0);                                      // d6 = X + B
+                exp_r[N + i] = lane_op(lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0), dram[B_BASE/8 + i], 1'b1);   // d7 = (A + B) - B
+            end
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, 1, 4 * N, 0);                // d0: pool A word 0
+            emit_mat(4'd1, B_BASE, 1, 4 * N, 0);                // d1: pool B word 0
+            emit_mat(4'd5, E_BASE, 1, 4 * N, 300);              // d5: loaded into pool A while d2 is written into pool A
+            emit_dst(4'd2, R_BASE, 100, 0, 2'b01);              // d2: lives in pool A word 100 (never stored)
+            emit_dst(4'd6, R_BASE,           200);              // d6: output buffer word 200
+            emit_dst(4'd7, R_BASE + 8 * 128, 300);              // d7: output buffer word 300
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));            // d2 goes into pool A
+            emit(i_vload(4'd5, POOL_A));                        // must wait until the compute is done
+            emit(i_comp(OP_VADD, 4'd6, 4'd5, 4'd1));
+            emit(i_comp(OP_VSUB, 4'd7, 4'd2, 4'd1));            // (A + B) - B = A: checks the written-back d2
+            emit(i_vstore(4'd6));
+            emit(i_vstore(4'd7));
+            emit(i_wait(4'd7, 1'b1));
+
+            run_prog("load into the written pool waits", 1500, ok);
+            check_result("R1 = the load behind the compute + B", R_BASE/8,       0, N);
+            check_result("R2 = (A + B) - B from the written-back d2", R_BASE/8 + 128, N, N);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // d2 = d0 + d1 written back into pool A (to_b = 0) or B (to_b = 1) at dbase; A and B at abase / bbase. A region
+    // that overlaps only the OTHER buffer's source is fine (different BRAM).
+    task automatic test_wb_single(input string name, input bit to_b, input int abase, input int bbase, input int dbase);
+        localparam int N = 16;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            p_src_gap = 0; p_sink_lo = 0; p_lite = 0;
+            for (int i = 0; i < N; i++) begin
+                dram[A_BASE/8 + i] = {$urandom, $urandom};
+                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[E_BASE/8 + i] = {$urandom, $urandom};
+                // d3 = d2 - d4 (d2 in pool A) or d4 - d2 (d2 in pool B), d2 = A + B is only in the input buffer
+                exp_r[i] = to_b ? lane_op(dram[E_BASE/8 + i], lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0), 1'b1)
+                                : lane_op(lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0), dram[E_BASE/8 + i], 1'b1);
+            end
+            for (int i = 0; i <= N; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, 1, 4 * N, abase);
+            emit_mat(4'd1, B_BASE, 1, 4 * N, bbase);
+            emit_mat(4'd4, E_BASE, 1, 4 * N, 300);              // d4: in the buffer the result does not go to
+            emit_dst(4'd2, R_BASE, dbase, 0, to_b ? 2'b10 : 2'b01);   // d2: the written-back result (never stored)
+            emit_dst(4'd3, R_BASE, 600);                        // d3: output buffer word 600
+            emit(i_vload_pair(4'd0, 4'd1));
+            emit(i_vload(4'd4, to_b ? POOL_A : POOL_B));
+            emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));
+            emit(to_b ? i_comp(OP_VSUB, 4'd3, 4'd4, 4'd2) : i_comp(OP_VSUB, 4'd3, 4'd2, 4'd4));
+            emit(i_vstore(4'd3));
+            emit(i_wait(4'd3, 1'b1));
+
+            run_prog(name, 800, ok);
+            check_result("d3 computed from the written-back d2", R_BASE/8, 0, N);
+            if (ok) check_desc(4'd2, to_b ? POOL_B : POOL_A, dbase, 1, 4 * N, N);
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // =========================================================================
+    // the highest descriptors (d8..d15) of the 16-entry table: loads, VADD, VMUL.S, VDOT and MMUL on high ids,
+    // results stored through VSTORE of a high id. Checks that every instruction field carries a 5-bit id correctly.
+    //   d10 = A (4x8, pool A), d11 = B (4x8, pool B), d9 = scalar (pool A), d14 = E (8x5, pool B)
+    //   d15 = d10 + d11, d12 = d9 * d11 (VMUL.S), d13 = d10 . d11, d8 = d10 x d14
+    // =========================================================================
+    task automatic test_high_ids(input int src_gap, input int sink_lo, input int lite);
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            $display("\n==== test %0d: compute and load/store with descriptor ids d8..d15 ====", test_id);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            for (int i = 0; i < 8;  i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i < 8;  i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
+            for (int i = 0; i < 16; i++) dram[E_BASE/8 + i] = {$urandom, $urandom};
+            dram[E_BASE/8 + 512] = {$urandom, $urandom};                      // the scalar, in its own word
+            for (int i = 0; i <= 8; i++) begin
+                dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+                dram[R_BASE/8 + 384 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            end
+            dram[R_BASE/8 + 256] = 64'hDEAD_BEEF_DEAD_BEEF;
+            dram[R_BASE/8 + 257] = 64'hDEAD_BEEF_DEAD_BEEF;
+
+            for (int i = 0; i < 8; i++) begin
+                exp_r[i]     = lane_op (dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0);                  // d15
+                exp_r[8 + i] = lane_mul(dram[E_BASE/8 + 512], dram[B_BASE/8 + i], 1'b1);                // d12
+            end
+            exp_r[16] = ref_dot(4, 8);                                                                  // d13
+            exp_matmul_gen(A_BASE/8, E_BASE/8, 4, 8, 5, 17);                                            // d8: 8 words
+
+            plen = 0;
+            emit_mat(5'd10, A_BASE,            4, 8, 0);        // A: pool A word 0
+            emit_mat(5'd11, B_BASE,            4, 8, 0);        // B: pool B word 0
+            emit_mat(5'd9,  E_BASE + 8 * 512,  1, 1, 300);      // the scalar: pool A word 300
+            emit_mat(5'd14, E_BASE,            8, 5, 500);      // E: pool B word 500
+            emit_dst(5'd15, R_BASE,            0);              // VADD result, output words 0..7
+            emit_dst(5'd12, R_BASE + 8 * 128,  20);             // VMUL.S result, words 20..27
+            emit_dst(5'd13, R_BASE + 8 * 256,  40);             // VDOT result, word 40
+            emit_dst(5'd8,  R_BASE + 8 * 384,  50);             // MMUL result, words 50..57
+            emit(i_vload_pair(5'd10, 5'd11));
+            emit(i_vload(5'd9, POOL_A));
+            emit(i_vload(5'd14, POOL_B));
+            emit(i_comp  (OP_VADD, 5'd15, 5'd10, 5'd11));
+            emit(i_comp_s(OP_VMUL, 5'd12, 5'd9,  5'd11));
+            emit(i_comp  (OP_VDOT, 5'd13, 5'd10, 5'd11));
+            emit(i_comp  (OP_MMUL, 5'd8,  5'd10, 5'd14));
+            emit(i_vstore(5'd15));
+            emit(i_vstore(5'd12));
+            emit(i_vstore(5'd13));
+            emit(i_vstore(5'd8));
+            emit(i_wait(5'd8, 1'b1));
+
+            run_prog("descriptor ids d8..d15", 2000, ok);
+            check_result("d15 = d10 + d11       ", R_BASE/8,       0,  8);
+            check_result("d12 = scalar d9 * d11 ", R_BASE/8 + 128, 8,  8);
+            check_result("d13 = d10 . d11       ", R_BASE/8 + 256, 16, 1);
+            check_result("d8  = d10 x d14       ", R_BASE/8 + 384, 17, 8);
+            if (ok) begin
+                check_desc(5'd10, POOL_A, 0,   4, 8, 8);
+                check_desc(5'd11, POOL_B, 0,   4, 8, 8);
+                check_desc(5'd15, POOL_R, 0,   4, 8, 8);
+                check_desc(5'd8,  POOL_R, 50,  4, 5, 8);
+            end
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1494,7 +1952,7 @@ module simd_program_tb;
             br   = $urandom_range(0, 1024 - n);
             test_mat($sformatf("random #%0d (%0dx%0d, A=d%0d@%0d B=d%0d@%0d R=d%0d@%0d)", t, rows, cols, ra, ba, rb, bb, rr, br),
                      rows, cols, $urandom_range(0, 1), $urandom_range(0, 70), $urandom_range(0, 80), $urandom_range(0, 60),
-                     ra[3:0], rb[3:0], rr[3:0], $urandom_range(0, 1), ba, bb, br);
+                     ra[4:0], rb[4:0], rr[4:0], $urandom_range(0, 1), ba, bb, br);
         end
 
         // ---- every compute instruction on scalars, vectors and matrices ----
@@ -1509,10 +1967,10 @@ module simd_program_tb;
                                shape_rows(s), shape_cols(s), 1'b0, g, lo, lt);
                 end
 
-            // vector x scalar: VMUL with bit 14, srcB is a 1x1 scalar whose lane 0 goes to every lane
+            // scalar x vector / matrix: VMUL with bit 14, srcA is a 1x1 scalar whose lane 0 goes to every lane
             for (int s = 0; s < 5; s++) begin
                 g = (s % 2) * 30; lo = (s % 2) * 40; lt = (s % 2) * 20;
-                test_arith($sformatf("VMUL.S: %0s x scalar", shape_name(s)), OP_VMUL,
+                test_arith($sformatf("VMUL.S: scalar x %0s", shape_name(s)), OP_VMUL,
                            shape_rows(s), shape_cols(s), 1'b1, g, lo, lt);
             end
         end
@@ -1520,7 +1978,7 @@ module simd_program_tb;
         // ---- bigger operands and placement of the result ----
         test_arith("VMUL 64x64: whole buffer",                           OP_VMUL, 64, 64, 1'b0,  0,  0,  0);
         test_arith("VDOT 64x64: 4096 products, the 32-bit sum wraps",    OP_VDOT, 64, 64, 1'b0, 20, 30, 20);
-        test_arith("VMUL.S 63x63 x scalar, stalls",                      OP_VMUL, 63, 63, 1'b1, 15, 15, 15);
+        test_arith("VMUL.S scalar x 63x63, stalls",                      OP_VMUL, 63, 63, 1'b1, 15, 15, 15);
         test_arith("VDOT 4x64, result at output word 1023 (one word)",   OP_VDOT,  4, 64, 1'b0,  0,  0,  0, 1023);
         test_arith("VDOT 8x25, result placed at output word 500",        OP_VDOT,  8, 25, 1'b0, 30, 40, 30,  500);
 
@@ -1533,7 +1991,7 @@ module simd_program_tb;
         expect_lane0("0.5 * 0.25", 16'h1000);
         test_arith("directed scalar mul:  -0.5 * 0.25",    OP_VMUL, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'hC000, 16'h2000);
         expect_lane0("-0.5 * 0.25", 16'hF000);
-        test_arith("directed VMUL.S: 4 x 0.5 times scalar 0.25", OP_VMUL, 1, 4, 1'b1, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
+        test_arith("directed VMUL.S: scalar 0.5 times 4 x 0.25", OP_VMUL, 1, 4, 1'b1, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
         expect_lane0("0.5 * 0.25 (lane 0)", 16'h1000);
         test_arith("directed dot, 1 element:  0.5 * 0.25", OP_VDOT, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
         expect_lane0("dot of one element", 16'h1000);
@@ -1546,10 +2004,69 @@ module simd_program_tb;
         test_chain(0, 0, 0);
         test_chain(30, 40, 30);
 
+        // ---- matrix multiply C = A x B (A is m x k, B is k x n, C is m x n) ----
+        //   every PE accumulates one output column of the output word, A[i][k] is broadcast, B row-major
+        //              name                                                  m   k   n  gap  lo lite  C base
+        test_matmul_directed();
+        test_matmul("1x1 times 1x1",                                          1,  1,  1,   0,  0,  0);
+        test_matmul("1x4 times 4x4: one output word, one row",                1,  4,  4,   0,  0,  0);
+        test_matmul("4x4 times 4x4",                                          4,  4,  4,   0,  0,  0);
+        test_matmul("K = 1: 5x1 times 1x9 (outer product)",                   5,  1,  9,   0,  0,  0);
+        test_matmul("3x5 times 5x7: K and N not multiples of 4",              3,  5,  7,   0,  0,  0);
+        test_matmul("1x16 times 16x1: a dot product as a matmul",             1, 16,  1,   0,  0,  0);
+        test_matmul("8x8 times 8x8",                                          8,  8,  8,   0,  0,  0);
+        test_matmul("6x10 times 10x6 with stalls",                            6, 10,  6,  30, 40, 30);
+        test_matmul("16x16 times 16x16",                                     16, 16, 16,  10, 20, 10);
+        test_matmul("4x6 times 6x9, C at output word 500",                    4,  6,  9,   0,  0,  0, 500);
+        test_matmul("32x32 times 32x32 with stalls",                         32, 32, 32,  20, 30, 20);
+        test_matmul("64x16 times 16x64: C fills the whole output buffer",    64, 16, 64,   0,  0,  0);
+        test_matmul("1x1000 times 1000x1: long accumulation",                 1,1000,  1,   0,  0,  0);
+        test_matmul("vector x matrix: 1x5 times 5x6 (K, N not multiples of 4)", 1,  5,  6,   0,  0,  0);
+        test_matmul("vector x matrix: 1x9 times 9x13 with stalls",            1,  9, 13,  30, 40, 30);
+        test_matmul_chain(5, 6, 7,   0,  0,  0);
+        test_matmul_chain(9, 13, 10, 30, 40, 30);
+        for (int t = 0; t < 10; t++) begin
+            int m, k, n;
+            m = $urandom_range(1, 12);
+            k = $urandom_range(1, 20);
+            n = $urandom_range(1, 20);
+            test_matmul($sformatf("random matmul #%0d (%0dx%0d times %0dx%0d)", t, m, k, k, n), m, k, n,
+                        $urandom_range(0, 60), $urandom_range(0, 70), $urandom_range(0, 50));
+        end
+        // the DPU must go back to the other operations after a matmul
+        test_arith("VADD after a matmul",  OP_VADD, 6, 10, 1'b0, 0, 0, 0);
+        test_arith("VDOT after a matmul",  OP_VDOT, 6, 10, 1'b0, 0, 0, 0);
+        test_arith("VMUL after a matmul",  OP_VMUL, 6, 10, 1'b0, 0, 0, 0);
+
+        // ---- results written into input buffer A / B instead of the output buffer (destination pool field) ----
+        //   they are used as operands of the next compute (not stored); the monitors check that no load into the
+        //   written buffer overlaps the compute and that no compute starts while a load into it is in flight
+        test_wb_vec("result into pool A: C1 = A + B, then C1 * E and C1 - E", 1'b0,  0,  0,  0);
+        test_wb_vec("result into pool B: C1 = A + B, then E * C1 and E - C1", 1'b1,  0,  0,  0);
+        test_wb_vec("result into pool A with stalls",                     1'b0, 30, 40, 30);
+        test_wb_vec("result into pool B with stalls",                     1'b1, 30, 40, 30);
+        test_wb_matmul("(A x B) x E: C1 written back into pool A",        1'b0, 5,  6,  7, 9,   0,  0,  0);
+        test_wb_matmul("F x (A x B): C1 written back into pool B",        1'b1, 5,  6,  7, 9,   0,  0,  0);
+        test_wb_matmul("(A x B) x E with stalls",                         1'b0, 8,  8,  8, 8,  30, 40, 30);
+        test_wb_matmul("F x (A x B) with stalls, K and N not multiples of 4", 1'b1, 3, 13, 10, 5, 30, 40, 30);
+        test_wb_load_wait(0, 0, 0);
+        test_wb_load_wait(30, 40, 30);
+        //                 name                                                           to_b  abase bbase dbase
+        test_wb_single("pool A result overlapping only buffer B's source",              1'b0,  100,    0,    0);
+        test_wb_single("pool B result overlapping only buffer A's source",              1'b1,    0,  100,    0);
+
+        // ---- the highest descriptors of the 16-entry table (the id field is 5 bits, ids 16..31 are errors) ----
+        //              name                                              rows cols pair gap lo lite  dA      dB      dR     sub baseA baseB baseR
+        test_mat("high ids: A=d10 B=d15 R=d13, matrix 6x10",                6, 10, 1,   0,  0,  0, 5'd10, 5'd15, 5'd13, 1'b0,    0,    0,    0);
+        test_mat("high ids, VLOAD x2 + WAIT, MSUB 5x9 with stalls",         5,  9, 0,  30, 40, 30, 5'd14, 5'd11, 5'd12, 1'b1,    0,    0,    0);
+        test_ab("vector with ids A=d15 B=d10 R=d11",                       40, 1,   0,  0,  0, 5'd15, 5'd10, 5'd11);
+        test_high_ids(0, 0, 0);
+        test_high_ids(30, 40, 30);
+
         // ---- bad programs ----
         // the random tests configured arbitrary descriptors: start from an empty table
         recover_reset();
-        plen = 0; emit({OP_MMUL_UNIMPL, 27'd0});                               // reserved compute opcode, not implemented
+        plen = 0; emit({OP_ILLEGAL_UNIMPL, 27'd0});                            // reserved compute opcode, not implemented
         test_err("illegal opcode", 1, -1);
 
         plen = 0; emit({OP_SET_SCALAR_UNIMPL, 27'd0});                         // SET_SCALAR_HI is not implemented
@@ -1557,6 +2074,26 @@ module simd_program_tb;
 
         plen = 0; emit(i_vload(4'd7, POOL_A));                                 // descriptor never configured
         test_err("VLOAD of an unconfigured descriptor", 2, -1);
+
+        plen = 0; emit(i_vload(5'd15, POOL_A));                                // the highest descriptor, never configured
+        test_err("VLOAD of an unconfigured descriptor d15", 2, -1);
+
+        // ids beyond the 16-entry table must be rejected, never alias onto a low descriptor
+        plen = 0; emit(i_vload(5'd16, POOL_A));
+        test_err("VLOAD of descriptor id 16 (beyond the table)", 2, -1);
+
+        plen = 0; emit(i_set(OP_SET_DDR_LO, 5'd31, 16'h1234));
+        test_err("SET_DDR_LO of descriptor id 31 (beyond the table)", 2, -1);
+
+        plen = 0; emit_desc(5'd0, A_BASE, 8); emit_desc(5'd1, B_BASE, 8);
+        emit(i_vload_pair(5'd0, 5'd1));
+        emit(i_comp(OP_VADD, 5'd2, 5'd0, 5'd17));                              // srcB id 17
+        test_err("compute with srcB id 17 (beyond the table)", 2, -1);
+
+        plen = 0; emit_desc(5'd0, A_BASE, 8); emit_desc(5'd1, B_BASE, 8);
+        emit(i_vload_pair(5'd0, 5'd1));
+        emit(i_comp(OP_VADD, 5'd18, 5'd0, 5'd1));                              // dst id 18
+        test_err("compute with dst id 18 (beyond the table)", 2, -1);
 
         plen = 0; emit_desc(4'd0, A_BASE, 8); emit(i_vload(4'd0, POOL_R));     // result pool is not a load target
         test_err("VLOAD into the result pool", 2, -1);
@@ -1652,15 +2189,15 @@ module simd_program_tb;
         plen = 0; emit({OP_RESERVED_UNIMPL, 27'd0});                           // reserved compute opcode 00111
         test_err("reserved compute opcode 00111", 1, -1);
 
-        plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 8, 0);
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 8, 0); emit_mat(4'd1, B_BASE, 1, 32, 0);
         emit(i_vload_pair(4'd0, 4'd1));
-        emit(i_comp_s(OP_VMUL, 4'd2, 4'd0, 4'd1));                             // scalar flag, but srcB is 1 x 8
-        test_err("VMUL.S with a srcB that is not 1x1", 4, -1);
+        emit(i_comp_s(OP_VMUL, 4'd2, 4'd0, 4'd1));                             // scalar flag, but srcA is 1 x 8
+        test_err("VMUL.S with a srcA that is not 1x1", 4, -1);
 
-        plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 1, 0);
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 1, 0); emit_mat(4'd1, B_BASE, 1, 32, 0);
         emit(i_vload_pair(4'd0, 4'd1));
-        emit(i_comp(OP_VMUL, 4'd2, 4'd0, 4'd1));                               // no scalar flag: 1 x 32 against 1 x 1
-        test_err("VMUL of a vector and a scalar without the scalar flag", 4, -1);
+        emit(i_comp(OP_VMUL, 4'd2, 4'd0, 4'd1));                               // no scalar flag: 1 x 1 against 1 x 32
+        test_err("VMUL of a scalar and a vector without the scalar flag", 4, -1);
 
         plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 16, 0);
         emit(i_vload_pair(4'd0, 4'd1));
@@ -1680,6 +2217,58 @@ module simd_program_tb;
         plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
         emit(i_comp(OP_VMUL, 4'd2, 4'd0, 4'd1));                               // d0 / d1 never loaded
         test_err("VMUL of descriptors that were never loaded", 2, -1);
+
+        // ---- bad programs for MMUL ----
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 8, 0); emit_mat(4'd1, B_BASE, 4, 4, 0);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));                               // cols(A) = 8, rows(B) = 4
+        test_err("MMUL with cols(A) different from rows(B)", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 40, 4, 0); emit_mat(4'd1, B_BASE, 4, 1000, 0);
+        emit_dst(4'd2, R_BASE, 0);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));                               // C = 40 x 250 words = 10000 words
+        test_err("MMUL whose result does not fit the output buffer", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 4, 0); emit_mat(4'd1, B_BASE, 4, 4, 0);
+        emit_dst(4'd2, R_BASE, 1021);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));                               // C = 4 words at base 1021: 1025 > 1024
+        test_err("MMUL whose result does not fit at dst's base", 4, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MMUL, 4'd0, 4'd0, 4'd1));                               // dst = srcA
+        test_err("MMUL with dst equal to a source", 2, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
+        emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));                               // d0 / d1 never loaded
+        test_err("MMUL of descriptors that were never loaded", 2, -1);
+
+        // ---- bad programs for the destination pool ----
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 32, 0); emit_dst(4'd2, R_BASE, 4, 0, 2'b01);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // dst (pool A) words 4..11 overlap srcA words 0..7
+        test_err("result into pool A overlapping srcA", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 32, 0); emit_dst(4'd2, R_BASE, 4, 0, 2'b10);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // dst (pool B) words 4..11 overlap srcB words 0..7
+        test_err("result into pool B overlapping srcB", 4, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 4, 4, 0); emit_mat(4'd1, B_BASE, 4, 4, 0); emit_dst(4'd2, R_BASE, 2, 0, 2'b01);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_MMUL, 4'd2, 4'd0, 4'd1));                               // C (pool A) words 2..5 overlap A words 0..3
+        test_err("MMUL result into pool A overlapping srcA", 4, -1);
+
+        plen = 0; emit(i_set_lbase(4'd2, 16'd0, 2'b11));                       // no destination pool 11
+        test_err("SET_LBASE with destination pool 11", 1, -1);
+
+        plen = 0; emit_mat(4'd0, A_BASE, 1, 32, 0); emit_mat(4'd1, B_BASE, 1, 32, 0); emit_dst(4'd2, R_BASE, 100, 0, 2'b01);
+        emit(i_vload_pair(4'd0, 4'd1));
+        emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // the result goes only into pool A ...
+        emit(i_vstore(4'd2));                                                  // ... so it is not in the output buffer
+        test_err("VSTORE of a result that was written only into pool A", 2, -1);
 
         $display("");
         if (errors == 0) $display("*** TEST PASSED: %0d tests ***", test_id);

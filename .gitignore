@@ -1,0 +1,67 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.vscode/
+.idea/
+
+# Vivado generated
+*.jou
+*.log
+*.str
+*.backup.jou
+*.backup.log
+.Xil/
+*.cache/
+*.hw/
+*.ip_user_files/
+*.runs/
+*.sim/
+*.gen/
+*.srcs/sources_1/bd/*/hdl/
+*.srcs/sources_1/bd/*/ip/
+*.srcs/sources_1/bd/*/ipshared/
+webtalk*
+vivado_pid*.str
+vivado*.zip
+hs_err_pid*
+
+# Simulation outputs
+*.wdb
+*.vcd
+*.fst
+*.vvp
+xsim.dir/
+xvlog.pb
+xelab.pb
+xsim*.backup.*
+work/
+transcript
+*.ghw
+
+# Vitis / SDK
+.metadata/
+.sdk/
+.analytics
+RemoteSystemsTempFiles/
+*.elf
+*.o
+*.d
+*.map
+Debug/
+Release/
+_ide/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Temp / scratch
+tmp/
+temp/
+*.tmp

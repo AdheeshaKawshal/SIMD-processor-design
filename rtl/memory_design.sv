@@ -8,13 +8,18 @@ module memory_design #(
     input  logic                    clk,
     input  logic                    rst_n,
 
-    // ---------------- AXI4-Stream slave: fills input_buffer ----------------
-    input  logic [DATA_WIDTH-1:0]    s_axis_tdata,
-    input  logic [KEEP_WIDTH-1:0]    s_axis_tkeep,
-    input  logic                    s_axis_tvalid,
-    output logic                    s_axis_tready,
-    input  logic                    s_axis_tlast,
-
+    // ---------------- AXI4-Stream slave: fills input_buffer_a ----------------
+    input  logic [DATA_WIDTH-1:0]    s_axis_a_tdata,
+    input  logic [KEEP_WIDTH-1:0]    s_axis_a_tkeep,
+    input  logic                    s_axis_a_tvalid,
+    output logic                    s_axis_a_tready,
+    input  logic                    s_axis_a_tlast,
+    // ---------------- AXI4-Stream slave B: fills input_buffer_b ----------------
+    input  logic [DATA_WIDTH-1:0]    s_axis_b_tdata,
+    input  logic [KEEP_WIDTH-1:0]    s_axis_b_tkeep,
+    input  logic                    s_axis_b_tvalid,
+    output logic                    s_axis_b_tready,
+    input  logic                    s_axis_b_tlast,
     // ---------------- AXI4-Stream master: drains output_buffer -------------
     output logic [DATA_WIDTH-1:0]    m_axis_tdata,
     output logic [KEEP_WIDTH-1:0]    m_axis_tkeep,
@@ -22,20 +27,13 @@ module memory_design #(
     input  logic                    m_axis_tready,
     output logic                    m_axis_tlast,
 
-    // ---------------- AXI4-Stream slave B: fills input_buffer_b ----------------
-    input  logic [DATA_WIDTH-1:0]    s_axis_b_tdata,
-    input  logic [KEEP_WIDTH-1:0]    s_axis_b_tkeep,
-    input  logic                    s_axis_b_tvalid,
-    output logic                    s_axis_b_tready,
-    input  logic                    s_axis_b_tlast,
-
     // AXI-Stream side transfer sizing (in words), set before starting a stream
     // Each transfer also has a base: the BRAM word address of the first beat
     // (the slot of the descriptor in its pool, see AGU.sv).
-    input  logic [LEN_W-1:0]         in_xfer_len,   // words to accept on s_axis
-    input  logic [ADDR_WIDTH-1:0]    in_xfer_base,  // first input_buffer address
-    input  logic                    in_xfer_start,
-    output logic                    in_xfer_done,
+    input  logic [LEN_W-1:0]         in_a_xfer_len,   // words to accept on s_axis
+    input  logic [ADDR_WIDTH-1:0]    in_a_xfer_base,  // first input_buffer_a address
+    input  logic                    in_a_xfer_start,
+    output logic                    in_a_xfer_done,
 
     input  logic [LEN_W-1:0]         in_b_xfer_len,   // words to accept on s_axis_b
     input  logic [ADDR_WIDTH-1:0]    in_b_xfer_base,  // first input_buffer_b address
@@ -47,9 +45,9 @@ module memory_design #(
     input  logic                    out_xfer_start,
     output logic                    out_xfer_done,
 
-    // ---------------- Compute-core side: reads input_buffer ----------------
-    input  logic [ADDR_WIDTH-1:0]    core_in_addr,
-    output logic [DATA_WIDTH-1:0]    core_in_data,
+    // ---------------- Compute-core side: reads input_buffer_a ----------------
+    input  logic [ADDR_WIDTH-1:0]    core_in_a_addr,
+    output logic [DATA_WIDTH-1:0]    core_in_a_data,
 
     // ---------------- Compute-core side: reads input_buffer_b --------------
     input  logic [ADDR_WIDTH-1:0]    core_in_b_addr,
@@ -71,64 +69,64 @@ module memory_design #(
     wire core_to_a = (core_wr_pool == 2'b01);
     wire core_to_b = (core_wr_pool == 2'b10);
 
-    // ===================== input_buffer: S_AXIS write side ==================
-    logic [ADDR_WIDTH-1:0] in_wr_addr;
-    logic [LEN_W-1:0]      in_wr_count;
-    logic                  in_busy;
+    // ===================== input_buffer_a: S_AXIS write side ==================
+    logic [ADDR_WIDTH-1:0] in_a_wr_addr;
+    logic [LEN_W-1:0]      in_a_wr_count;
+    logic                  in_a_busy;
 
-    wire in_wr_en = s_axis_tvalid && s_axis_tready;
+    wire in_a_wr_en = s_axis_a_tvalid && s_axis_a_tready;
     // byte-level write enable: only the lanes marked valid by tkeep are written,
     // so a short last beat doesn't corrupt the untouched bytes already in the BRAM.
-    // Requires input_buffer regenerated with Write Enable width = KEEP_WIDTH (byte-write enable).
-    wire [KEEP_WIDTH-1:0] in_wea_bytes = in_wr_en ? s_axis_tkeep : {KEEP_WIDTH{1'b0}};
+    // Requires input_buffer_a regenerated with Write Enable width = KEEP_WIDTH (byte-write enable).
+    wire [KEEP_WIDTH-1:0] in_a_wea_bytes = in_a_wr_en ? s_axis_a_tkeep : {KEEP_WIDTH{1'b0}};
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
-            in_wr_addr    <= '0;
-            in_wr_count   <= '0;
-            in_busy       <= 1'b0;
-            in_xfer_done  <= 1'b0;
-            s_axis_tready <= 1'b0;
+            in_a_wr_addr    <= '0;
+            in_a_wr_count   <= '0;
+            in_a_busy       <= 1'b0;
+            in_a_xfer_done  <= 1'b0;
+            s_axis_a_tready <= 1'b0;
             
         end else begin
-            in_xfer_done <= 1'b0;
+            in_a_xfer_done <= 1'b0;
 
-            if (!in_busy) begin
-                s_axis_tready <= 1'b0;
-                if (in_xfer_start) begin
-                    in_busy     <= 1'b1;
-                    in_wr_addr  <= in_xfer_base;
-                    in_wr_count <= in_xfer_len;
-                    s_axis_tready <= 1'b1;
+            if (!in_a_busy) begin
+                s_axis_a_tready <= 1'b0;
+                if (in_a_xfer_start) begin
+                    in_a_busy     <= 1'b1;
+                    in_a_wr_addr  <= in_a_xfer_base;
+                    in_a_wr_count <= in_a_xfer_len;
+                    s_axis_a_tready <= 1'b1;
                 end
             end else begin
-                s_axis_tready <= (in_wr_count != '0);
-                if (in_wr_en) begin
-                    in_wr_addr  <= in_wr_addr + 1'b1;
-                    in_wr_count <= in_wr_count - 1'b1;
-                    if (in_wr_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1} || s_axis_tlast) begin
-                        in_busy       <= 1'b0;
-                        s_axis_tready <= 1'b0;
-                        in_xfer_done  <= 1'b1;
+                s_axis_a_tready <= (in_a_wr_count != '0);
+                if (in_a_wr_en) begin
+                    in_a_wr_addr  <= in_a_wr_addr + 1'b1;
+                    in_a_wr_count <= in_a_wr_count - 1'b1;
+                    if (in_a_wr_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1} || s_axis_a_tlast) begin
+                        in_a_busy       <= 1'b0;
+                        s_axis_a_tready <= 1'b0;
+                        in_a_xfer_done  <= 1'b1;
                     end
                 end
             end
         end
     end
 
-    blk_mem_gen_0 input_buffer (
+    blk_mem_gen_0 input_buffer_a (
         .clka  (clk),             // input logic clka
-        .wea   (core_to_a ? core_wea       : in_wea_bytes),   // byte-write enable: DPU result or DMA stream
-        .addra (core_to_a ? core_out_addr  : in_wr_addr),
-        .dina  (core_to_a ? core_out_data  : s_axis_tdata),
+        .wea   (core_to_a ? core_wea       : in_a_wea_bytes),   // byte-write enable: DPU result or DMA stream
+        .addra (core_to_a ? core_out_addr  : in_a_wr_addr),
+        .dina  (core_to_a ? core_out_data  : s_axis_a_tdata),
         .clkb  (clk),          // input logic clkb
         .enb   (1'b1),         // input logic enb
-        .addrb (core_in_addr), // input logic [9 : 0] addrb
-        .doutb (core_in_data)  // output logic [63 : 0] doutb
+        .addrb (core_in_a_addr), // input logic [9 : 0] addrb
+        .doutb (core_in_a_data)  // output logic [63 : 0] doutb
     );
 
     // ===================== input_buffer_b: S_AXIS_B write side ==============
-    // Same as input_buffer above, fed by the second read DMA.
+    // Same as input_buffer_a above, fed by the second read DMA.
     // Needs blk_mem_gen_2 generated with the same settings as blk_mem_gen_0.
     logic [ADDR_WIDTH-1:0] in_b_wr_addr;
     logic [LEN_W-1:0]      in_b_wr_count;

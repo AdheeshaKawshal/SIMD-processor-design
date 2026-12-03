@@ -19,8 +19,14 @@
  *   8. MMUL           matrix multiply: square, K = 1, odd K and N, vector x matrix, matrix x column
  *   9. write-back     results written into pool A / B (SET_LBASE pool field) and used by the next MMUL
  *  10. high descriptor ids (d10..d15) and the accumulators restarting between two VDOTs
- *  11. error codes    bad programs must stop with the expected code
- * Tests 4..11 print one line per case (PASS / FAIL, the first wrong elements in hex).
+ *  11. error codes    bad programs must stop with the expected code (also a JUMP target beyond the program)
+ *  12. JUMP + GO      the PS handshake: JUMP <next>,wait ends a round with DONE (BUSY stays 1); the PS reads
+ *                     the result, writes new input and sets PROC_CTRL.GO; the program goes on (3 rounds)
+ *  13. GO rules       a GO written right after START is remembered (the first wait passes by itself); a GO
+ *                     written while the processor is idle is ignored (the next wait does stop and raise DONE)
+ *  14. JUMP loop      backward jump + wait: the same round runs again and again, once per GO. Needs a reset
+ *                     to stop (there is no CSR for it), so it runs last
+ * Tests 4..14 print one line per case (PASS / FAIL, the first wrong elements in hex).
  *
  * Reading the printout
  *   - vectors are printed 16 elements per line, with the index range of the line
@@ -53,8 +59,13 @@
 #include "xil_types.h"
 
 #define REG             0x40000000u     /* base address of S_AXI of SIMD_top */
-#define PROC_CTRL       0x80            /* bit0 START, bit3 CLR_ERR */
+#define PROC_CTRL       0x80            /* bit0 START, bit1 GO, bit3 CLR_ERR (all self-clearing) */
 #define PROC_STATUS     0x84            /* bit0 idle, bit1 busy, bit2 done, bit3 error */
+#define CTRL_START      0x1u
+#define CTRL_GO         0x2u            /* releases a JUMP with the wait bit; sticky until consumed, ignored while idle */
+#define ST_BUSY         0x2u
+#define ST_DONE         0x4u
+#define ST_ERR          0x8u
 #define PROC_INST_COUNT 0x88
 #define PROC_ERR_CODE   0x90
 #define INSTR_BASE      0x800
@@ -76,6 +87,7 @@
 #define VLOAD_PAIR      0x19u
 #define VSTORE          0x1Au
 #define WAIT            0x1Du
+#define JUMP_OP         0x1Eu           /* pc = target [9:0]; bit 26 = wait: finish, raise DONE, wait for GO, then jump */
 
 #define W(o, v)  Xil_Out32(REG + (o), (v))
 #define R(o)     Xil_In32(REG + (o))
@@ -91,6 +103,7 @@
 #define COMP(op, dst, a, b) (((u32)(op) << 27) | ((u32)(dst) << 22) | ((u32)(a) << 17) | ((u32)(b) << 12))
 #define STORE(d)          INSTR(VSTORE, d, 0)
 #define WAIT_IDLE(d)      (((u32)WAIT << 27) | ((u32)(d) << 22) | (1u << 21))
+#define JUMP(target, wait) (((u32)JUMP_OP << 27) | ((u32)(wait) << 26) | (u32)(target))   /* target: instruction index */
 #define COMP_S(op, dst, a, b) (COMP(op, dst, a, b) | (1u << 11))          /* VMUL.S: srcA is a 1 x 1 scalar */
 #define LBASE_P(d, base, pool) INSTR(SET_LBASE, d, ((u32)(pool) << 16) | (u32)(base))   /* pool: 0 output buffer, 1 A, 2 B */
 #define VLOAD_D(d, pool)  INSTR(VLOAD, d, (u32)(pool) << 20)              /* pool: 0 = A, 1 = B */
@@ -510,21 +523,26 @@ static u16 rnd16(void)                  /* xorshift32 */
     return (u16)(rng_state >> 8);
 }
 
-/* Q1.15 product: signed 16 x 16 -> 32 bits, the low 15 bits dropped, 16 bits kept (no rounding, no saturation) */
-static u16 mulq(u16 a, u16 b)
+/* Q1.15 product: signed 16 x 16 -> 32 bits, add 0.5 (0x4000), the low 15 bits dropped, 16 bits kept
+ * (round half up, no saturation); matches DPU FRAC_BITS = 15, ROUND_EN = 1 */
+static u16 narrow_q15(long long sum)
 {
-    s32 p = (s32)(s16)a * (s32)(s16)b;
-    return (u16)(p >> 15);
+    return (u16)((sum + 0x4000LL) >> 15);   /* arithmetic shift of a signed value */
 }
 
-/* dot product: 32-bit wrapping sum of the products, then the same narrowing */
+static u16 mulq(u16 a, u16 b)
+{
+    return narrow_q15((long long)(s16)a * (long long)(s16)b);
+}
+
+/* dot product: 48-bit accumulator in the hardware (a 64-bit sum here never overflows), then the same narrowing */
 static u16 dot_ref(const u16 *a, const u16 *b, int n)
 {
-    u32 sum = 0;
+    long long sum = 0;
 
     for (int i = 0; i < n; i++)
-        sum += (u32)((s32)(s16)a[i] * (s32)(s16)b[i]);
-    return (u16)((s32)sum >> 15);
+        sum += (long long)(s16)a[i] * (long long)(s16)b[i];
+    return narrow_q15(sum);
 }
 
 /* C = A x B for an m x k matrix (row pitch pa) and a k x n matrix (row pitch pb); the result has the pitch pb,
@@ -533,11 +551,11 @@ static void ref_mmul(const volatile u16 *a, int pa, const volatile u16 *b, int p
 {
     for (int i = 0; i < m; i++)
         for (int c = 0; c < pb; c++) {
-            u32 sum = 0;
+            long long sum = 0;
             if (c < n)
                 for (int kk = 0; kk < k; kk++)
-                    sum += (u32)((s32)(s16)a[i * pa + kk] * (s32)(s16)b[kk * pb + c]);
-            e[i * pb + c] = (c < n) ? (u16)((s32)sum >> 15) : 0;
+                    sum += (long long)(s16)a[i * pa + kk] * (long long)(s16)b[kk * pb + c];
+            e[i * pb + c] = (c < n) ? narrow_q15(sum) : 0;
         }
 }
 
@@ -935,6 +953,220 @@ static void test_errors(void)
     glen = 0;
     emit(0x08u << 27);                                           /* reserved opcode 01000 */
     err_case("reserved opcode 01000", 1);
+
+    glen = 0;
+    emit(JUMP(5, 0));                                            /* a 1-instruction program: target 5 is outside it */
+    err_case("JUMP target beyond the program", 5);
+
+    glen = 0;
+    emit(JUMP(1, 1));                                            /* the wait bit does not change the check */
+    err_case("JUMP (wait) target beyond the program", 5);
+}
+
+/* ================================================================== 12..14. JUMP and the GO handshake */
+/* One round = VLOAD_PAIR, VADD, VSTORE on 16 elements (4 words), the same descriptors every round. The PS puts new
+ * random input into DDR before every round and clears the result region to a marker, so a stale DONE or a stale
+ * result shows up as a wrong value. */
+#define J_NE            16
+
+static u16 j_exp[J_NE];
+
+static void j_new_round(void)                   /* PS side: new input in DDR, result region cleared */
+{
+    volatile u16 *a = (u16 *)X_A;
+    volatile u16 *b = (u16 *)X_B;
+    volatile u16 *r = (u16 *)X_R1;
+
+    for (int i = 0; i < J_NE; i++) {
+        a[i] = rnd16();
+        b[i] = rnd16();
+        j_exp[i] = (u16)(a[i] + b[i]);
+    }
+    for (int i = 0; i < J_NE + 4; i++) r[i] = 0xBEEF;
+    Xil_DCacheFlushRange(X_A, J_NE * 2);
+    Xil_DCacheFlushRange(X_B, J_NE * 2);
+    Xil_DCacheFlushRange(X_R1, (J_NE + 4) * 2);
+}
+
+static void j_setup(void)                       /* descriptors, set once: d0 = A, d1 = B, d2 = result */
+{
+    glen = 0;
+    p_mat(0, X_A, 1, J_NE, 0);
+    p_mat(1, X_B, 1, J_NE, 0);
+    p_dst(2, X_R1, 0, 0);
+}
+
+static void j_body(void)                        /* one round */
+{
+    emit(LOAD_PAIR(0, 1));
+    emit(COMP(VADD, 2, 0, 1));
+    emit(STORE(2));
+}
+
+static void j_load(void)                        /* write gprog into the instruction memory (START is separate) */
+{
+    for (int i = 0; i < glen; i++)
+        W(INSTR_BASE + 4 * i, gprog[i]);
+    W(PROC_INST_COUNT, glen);
+}
+
+/* poll PROC_STATUS until one of the bits in `mask` is set; 0 on a timeout */
+static u32 j_poll(u32 mask)
+{
+    for (u32 t = 0; t < 4000000u; t++) {
+        u32 st = R(PROC_STATUS);
+        if (st & mask) return st;
+    }
+    return 0;
+}
+
+/* the round's result in DDR against the reference */
+static void j_check(const char *name)
+{
+    volatile u16 *r = (u16 *)X_R1;
+
+    Xil_DCacheInvalidateRange(X_R1, (J_NE + 4) * 2);
+    case_result(name, compare16(r, j_exp, J_NE) + guard_bad(r, J_NE), J_NE);
+}
+
+/* the program is waiting for the PS: DONE and BUSY both set. returns 0 when so */
+static int j_expect_waiting(const char *name)
+{
+    u32 st = j_poll(ST_DONE | ST_ERR);
+
+    if (st == 0 || (st & ST_ERR)) {
+        xil_printf("  [FAIL] %s: no DONE (status %d)\r\n", name, (int)st);
+        failures++;
+        return -1;
+    }
+    if (!(st & ST_BUSY)) {
+        xil_printf("  [FAIL] %s: DONE but BUSY is 0, the program ended instead of waiting for GO\r\n", name);
+        failures++;
+        return -1;
+    }
+    return 0;
+}
+
+/* the program has ended (DONE, BUSY = 0). returns 0 when so */
+static int j_expect_finished(const char *name)
+{
+    u32 st = j_poll(ST_DONE | ST_ERR);
+
+    if (st == 0 || (st & ST_ERR)) {
+        xil_printf("  [FAIL] %s: no DONE (status %d)\r\n", name, (int)st);
+        failures++;
+        return -1;
+    }
+    if (st & ST_BUSY) {
+        xil_printf("  [FAIL] %s: DONE and BUSY, the program is still waiting for a GO\r\n", name);
+        failures++;
+        return -1;
+    }
+    return 0;
+}
+
+/* 3 rounds: round, JUMP <next>,1, round, JUMP <next>,1, round. The target is the next instruction: the wait is a
+ * sync point with the PS, the program does not loop and ends after the last round. */
+static void test_jump_sync(void)
+{
+    banner("TEST 12: JUMP <next>,wait  and  PROC_CTRL.GO  (3 rounds, new input every round)");
+    xil_printf(" program: setup | round | JUMP next,wait | round | JUMP next,wait | round | WAIT\r\n");
+    xil_printf(" PS: START, then per round: wait for DONE with BUSY (program is waiting), check the result,\r\n");
+    xil_printf("     new input, GO. After the last round the program ends (DONE, BUSY = 0).\r\n");
+
+    j_setup();
+    for (int k = 0; k < 3; k++) {
+        j_body();
+        if (k < 2) emit(JUMP(glen + 1, 1));                      /* sync point, then on to the next instruction */
+    }
+    emit(WAIT_IDLE(2));
+
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+
+    for (int k = 0; k < 3; k++) {
+        char name[24] = "round 0";
+        name[6] = (char)('0' + k);
+
+        if (k < 2) { if (j_expect_waiting(name)) return; }
+        else       { if (j_expect_finished(name)) return; }
+        j_check(name);
+
+        if (k < 2) {
+            j_new_round();                                       /* result region cleared, new input */
+            W(PROC_CTRL, CTRL_GO);
+        }
+    }
+}
+
+/* a program with one sync point between two rounds */
+static void j_two_rounds(void)
+{
+    j_setup();
+    j_body();
+    emit(JUMP(glen + 1, 1));
+    j_body();
+    emit(WAIT_IDLE(2));
+}
+
+/* early GO is remembered, GO while idle is ignored */
+static void test_jump_go_rules(void)
+{
+    banner("TEST 13: GO is sticky until used, and ignored while the processor is idle");
+
+    /* (a) a GO right after START: it arrives before the program reaches the wait and has to be remembered, so
+     *     the wait passes by itself and the program finishes without another GO */
+    j_two_rounds();
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+    W(PROC_CTRL, CTRL_GO);
+    if (j_expect_finished("early GO: the program ends without a second GO") == 0)
+        j_check("early GO: result");
+
+    /* (b) a GO while idle must not be remembered: the next program has to stop at its wait */
+    W(PROC_CTRL, CTRL_GO);                                       /* idle: ignored */
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+    if (j_expect_waiting("GO while idle: the program waits at the sync point") == 0) {
+        j_check("GO while idle: round 0");
+        j_new_round();
+        W(PROC_CTRL, CTRL_GO);
+        if (j_expect_finished("GO while idle: after the GO") == 0)
+            j_check("GO while idle: round 1");
+    }
+}
+
+/* backward JUMP with the wait bit: the same round runs once per GO. Nothing stops it (no CSR for that), so
+ * this test is the last one; a reset of the PL is needed afterwards. */
+static void test_jump_loop(void)
+{
+    banner("TEST 14: JUMP back to the round + wait  (loop, one round per GO, 4 rounds)");
+    xil_printf(" program: setup | loop: round | JUMP loop,wait   (descriptors are set once, only the round repeats)\r\n");
+    xil_printf(" the program keeps waiting for a GO at the end: reset the PL before running anything else\r\n");
+
+    j_setup();
+    int loop_pc = glen;
+    j_body();
+    emit(JUMP(loop_pc, 1));
+
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+
+    for (int k = 0; k < 4; k++) {
+        char name[24] = "loop round 0";
+        name[11] = (char)('0' + k);
+
+        if (j_expect_waiting(name)) return;
+        j_check(name);
+        if (k < 3) {
+            j_new_round();
+            W(PROC_CTRL, CTRL_GO);
+        }
+    }
 }
 
 int main(void)
@@ -953,6 +1185,9 @@ int main(void)
     test_writeback();
     test_high_ids();
     test_errors();
+    test_jump_sync();
+    test_jump_go_rules();
+    test_jump_loop();                   /* last: the loop keeps waiting for a GO, only a reset stops it */
 
     rule('=');
     if (failures == 0)

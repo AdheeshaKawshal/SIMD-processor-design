@@ -9,22 +9,22 @@ module memory_design #(
     input  logic                    rst_n,
 
     // ---------------- AXI4-Stream slave: fills input_buffer ----------------
-    input  logic [DATA_WIDTH-1:0]    s_axis_tdata,
-    input  logic [KEEP_WIDTH-1:0]    s_axis_tkeep,
+    input  logic [DATA_WIDTH-1:0]   s_axis_tdata,
+    input  logic [KEEP_WIDTH-1:0]   s_axis_tkeep,
     input  logic                    s_axis_tvalid,
     output logic                    s_axis_tready,
     input  logic                    s_axis_tlast,
 
     // ---------------- AXI4-Stream master: drains output_buffer -------------
-    output logic [DATA_WIDTH-1:0]    m_axis_tdata,
-    output logic [KEEP_WIDTH-1:0]    m_axis_tkeep,
+    output logic [DATA_WIDTH-1:0]   m_axis_tdata,
+    output logic [KEEP_WIDTH-1:0]   m_axis_tkeep,
     output logic                    m_axis_tvalid,
     input  logic                    m_axis_tready,
     output logic                    m_axis_tlast,
 
     // ---------------- AXI4-Stream slave B: fills input_buffer_b ----------------
-    input  logic [DATA_WIDTH-1:0]    s_axis_b_tdata,
-    input  logic [KEEP_WIDTH-1:0]    s_axis_b_tkeep,
+    input  logic [DATA_WIDTH-1:0]   s_axis_b_tdata,
+    input  logic [KEEP_WIDTH-1:0]   s_axis_b_tkeep,
     input  logic                    s_axis_b_tvalid,
     output logic                    s_axis_b_tready,
     input  logic                    s_axis_b_tlast,
@@ -32,18 +32,18 @@ module memory_design #(
     // AXI-Stream side transfer sizing (in words), set before starting a stream
     // Each transfer also has a base: the BRAM word address of the first beat
     // (the slot of the descriptor in its pool, see AGU.sv).
-    input  logic [LEN_W-1:0]         in_xfer_len,   // words to accept on s_axis
-    input  logic [ADDR_WIDTH-1:0]    in_xfer_base,  // first input_buffer address
+    input  logic [LEN_W-1:0]        in_xfer_len,   // words to accept on s_axis
+    input  logic [ADDR_WIDTH-1:0]   in_xfer_base,  // first input_buffer address
     input  logic                    in_xfer_start,
     output logic                    in_xfer_done,
 
-    input  logic [LEN_W-1:0]         in_b_xfer_len,   // words to accept on s_axis_b
-    input  logic [ADDR_WIDTH-1:0]    in_b_xfer_base,  // first input_buffer_b address
+    input  logic [LEN_W-1:0]        in_b_xfer_len,   // words to accept on s_axis_b
+    input  logic [ADDR_WIDTH-1:0]   in_b_xfer_base,  // first input_buffer_b address
     input  logic                    in_b_xfer_start,
     output logic                    in_b_xfer_done,
 
-    input  logic [LEN_W-1:0]         out_xfer_len,  // words to send on m_axis
-    input  logic [ADDR_WIDTH-1:0]    out_xfer_base, // first output_buffer address to send
+    input  logic [LEN_W-1:0]        out_xfer_len,  // words to send on m_axis
+    input  logic [ADDR_WIDTH-1:0]   out_xfer_base, // first output_buffer address to send
     input  logic                    out_xfer_start,
     output logic                    out_xfer_done,
 
@@ -67,9 +67,9 @@ module memory_design #(
 );
 
     // result write into an input buffer: all bytes of the word, at the result's address
-    wire [KEEP_WIDTH-1:0] core_wea = core_out_we ? {KEEP_WIDTH{1'b1}} : {KEEP_WIDTH{1'b0}};
-    wire core_to_a = (core_wr_pool == 2'b01);
-    wire core_to_b = (core_wr_pool == 2'b10);
+    wire [KEEP_WIDTH-1:0]   core_wea    = core_out_we ? {KEEP_WIDTH{1'b1}} : {KEEP_WIDTH{1'b0}};
+    wire                    core_to_a   = (core_wr_pool == 2'b01);
+    wire                    core_to_b   = (core_wr_pool == 2'b10);
 
     // ===================== input_buffer: S_AXIS write side ==================
     logic [ADDR_WIDTH-1:0] in_wr_addr;
@@ -96,10 +96,10 @@ module memory_design #(
             if (!in_busy) begin
                 s_axis_tready <= 1'b0;
                 if (in_xfer_start) begin
-                    in_busy     <= 1'b1;
-                    in_wr_addr  <= in_xfer_base;
-                    in_wr_count <= in_xfer_len;
-                    s_axis_tready <= 1'b1;
+                    in_busy         <= 1'b1;
+                    in_wr_addr      <= in_xfer_base;
+                    in_wr_count     <= in_xfer_len;
+                    s_axis_tready   <= 1'b1;
                 end
             end else begin
                 s_axis_tready <= (in_wr_count != '0);

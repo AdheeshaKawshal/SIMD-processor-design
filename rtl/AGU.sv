@@ -65,137 +65,137 @@ module AGU #(
 
     // ---------------- descriptor config write (from decoder) ----------------
     input  logic                        cfg_we,
-    input  logic [DESC_ID_W-1:0]         cfg_desc,
-    input  logic [2:0]                   cfg_field,       // FIELD_*
-    input  logic [15:0]                  cfg_value,       // SET_DDR_HI / SET_DDR_LO / SET_LBASE
-    input  logic [1:0]                   cfg_dpool,       // SET_LBASE: destination pool of a compute result (00 output buffer, 01 A, 10 B)
-    input  logic [10:0]                  cfg_rows,        // SET_SHAPE
-    input  logic [10:0]                  cfg_cols,        // SET_SHAPE
+    input  logic [DESC_ID_W-1:0]        cfg_desc,
+    input  logic [2:0]                  cfg_field,       // FIELD_*
+    input  logic [15:0]                 cfg_value,       // SET_DDR_HI / SET_DDR_LO / SET_LBASE
+    input  logic [1:0]                  cfg_dpool,       // SET_LBASE: destination pool of a compute result (00 output buffer, 01 A, 10 B)
+    input  logic [10:0]                 cfg_rows,        // SET_SHAPE
+    input  logic [10:0]                 cfg_cols,        // SET_SHAPE
     output logic                        cfg_busy,        // the footprint unit is running: SET_SHAPE must wait
 
     // ---------------- DMA issue request (from decoder) ----------------
     input  logic                        flags_clr,       // new program: clear pending/busy/ready/computing
     input  logic                        issue_req,       // held by the decoder until ack or fail
-    input  logic [1:0]                   issue_kind,      // K_VLOAD / K_PAIR / K_VSTORE
-    input  logic [DESC_ID_W-1:0]         issue_desc_a,    // VLOAD / VSTORE desc, or the pool-A desc of a pair
-    input  logic [DESC_ID_W-1:0]         issue_desc_b,    // pool-B desc of a pair
-    input  logic [1:0]                   issue_pool,      // VLOAD only: POOL_A or POOL_B
+    input  logic [1:0]                  issue_kind,      // K_VLOAD / K_PAIR / K_VSTORE
+    input  logic [DESC_ID_W-1:0]        issue_desc_a,    // VLOAD / VSTORE desc, or the pool-A desc of a pair
+    input  logic [DESC_ID_W-1:0]        issue_desc_b,    // pool-B desc of a pair
+    input  logic [1:0]                  issue_pool,      // VLOAD only: POOL_A or POOL_B
     output logic                        issue_ack,       // request accepted this cycle
     output logic                        issue_fail,      // descriptor or size error
-    output logic [2:0]                   issue_fail_code, // ERR_DESC / ERR_BOUNDS
-    input  logic [DESC_ID_W-1:0]         wait_desc,       // descriptor inspected by WAIT
+    output logic [2:0]                  issue_fail_code, // ERR_DESC / ERR_BOUNDS
+    input  logic [DESC_ID_W-1:0]        wait_desc,       // descriptor inspected by WAIT
 
     // ---------------- per-channel DMA parameters (latched at issue) ----------------
-    output logic  [ADDR_WIDTH-1:0]        cha_ddr_base,    // channel A: Input A DMA
-    output logic  [WORDS_W-1:0]           cha_words,
-    output logic  [ADDR_WIDTH-1:0]        chb_ddr_base,    // channel B: Input B DMA
-    output logic  [WORDS_W-1:0]           chb_words,
-    output logic  [ADDR_WIDTH-1:0]        st_ddr_base,     // channel S: Output DMA
-    output logic  [WORDS_W-1:0]           st_words,
+    output logic  [ADDR_WIDTH-1:0]       cha_ddr_base,    // channel A: Input A DMA
+    output logic  [WORDS_W-1:0]          cha_words,
+    output logic  [ADDR_WIDTH-1:0]       chb_ddr_base,    // channel B: Input B DMA
+    output logic  [WORDS_W-1:0]          chb_words,
+    output logic  [ADDR_WIDTH-1:0]       st_ddr_base,     // channel S: Output DMA
+    output logic  [WORDS_W-1:0]          st_words,
 
     // ---------------- per-channel BRAM start address (latched at issue) ----------------
-    output logic  [MEM_ADDR_WIDTH-1:0]    cha_base,        // first word in input_buffer A
-    output logic  [MEM_ADDR_WIDTH-1:0]    chb_base,        // first word in input_buffer B
-    output logic  [MEM_ADDR_WIDTH-1:0]    st_base,         // first word in output_buffer
+    output logic  [MEM_ADDR_WIDTH-1:0]   cha_base,        // first word in input_buffer A
+    output logic  [MEM_ADDR_WIDTH-1:0]   chb_base,        // first word in input_buffer B
+    output logic  [MEM_ADDR_WIDTH-1:0]   st_base,         // first word in output_buffer
 
     // ---------------- DFU (compute) side ----------------
     // lookup ports: the DFU reads srcA / srcB / dst descriptors by id
     input  logic [DESC_ID_W-1:0]         look_a,
     input  logic [DESC_ID_W-1:0]         look_b,
     input  logic [DESC_ID_W-1:0]         look_d,
-    output logic                        la_valid,
-    output logic                        la_ready,
-    output logic                        la_pending,
-    output logic                        la_sbusy,
-    output logic                        la_computing,
-    output logic [1:0]                  la_pool,
-    output logic [MEM_ADDR_WIDTH-1:0]   la_base,
-    output logic [10:0]                 la_rows,
-    output logic [10:0]                 la_cols,
-    output logic [WORDS_W-1:0]          la_words,
-    output logic                        lb_valid,
-    output logic                        lb_ready,
-    output logic                        lb_pending,
-    output logic                        lb_sbusy,
-    output logic                        lb_computing,
-    output logic [1:0]                  lb_pool,
-    output logic [MEM_ADDR_WIDTH-1:0]   lb_base,
-    output logic [10:0]                 lb_rows,
-    output logic [10:0]                 lb_cols,
-    output logic [WORDS_W-1:0]          lb_words,
-    output logic                        ld_pending,
-    output logic                        ld_busy,
-    output logic                        ld_sbusy,
-    output logic [15:0]                 ld_lbase,        // dst: where SET_LBASE put the result
-    output logic [1:0]                  ld_dpool,        // dst: where a compute writes its result: 00 output buffer, 01 pool A, 10 pool B
-    output logic [WORDS_W-1:0]          ld_words,        // dst: its footprint (matmul reads it after the sizing)
-    output logic                        ld_oob,          // dst: its footprint does not fit the buffer
-    input  logic [WORDS_W-1:0]          hold_words,      // words the running / starting compute writes at dst
-    output logic                        comp_hold,       // the dst region is still being drained by a store
+    output logic                         la_valid,
+    output logic                         la_ready,
+    output logic                         la_pending,
+    output logic                         la_sbusy,
+    output logic                         la_computing,
+    output logic [1:0]                   la_pool,
+    output logic [MEM_ADDR_WIDTH-1:0]    la_base,
+    output logic [10:0]                  la_rows,
+    output logic [10:0]                  la_cols,
+    output logic [WORDS_W-1:0]           la_words,
+    output logic                         lb_valid,
+    output logic                         lb_ready,
+    output logic                         lb_pending,
+    output logic                         lb_sbusy,
+    output logic                         lb_computing,
+    output logic [1:0]                   lb_pool,
+    output logic [MEM_ADDR_WIDTH-1:0]    lb_base,
+    output logic [10:0]                  lb_rows,
+    output logic [10:0]                  lb_cols,
+    output logic [WORDS_W-1:0]           lb_words,
+    output logic                         ld_pending,
+    output logic                         ld_busy,
+    output logic                         ld_sbusy,
+    output logic [15:0]                  ld_lbase,        // dst: where SET_LBASE put the result
+    output logic [1:0]                   ld_dpool,        // dst: where a compute writes its result: 00 output buffer, 01 pool A, 10 pool B
+    output logic [WORDS_W-1:0]           ld_words,        // dst: its footprint (matmul reads it after the sizing)
+    output logic                         ld_oob,          // dst: its footprint does not fit the buffer
+    input  logic [WORDS_W-1:0]           hold_words,      // words the running / starting compute writes at dst
+    output logic                         comp_hold,       // the dst region is still being drained by a store
     // matmul: the DFU asks for dst's footprint (rows x ceil(cols / LANES)); the footprint unit computes it
-    input  logic                        sz_go,
+    input  logic                         sz_go,
     input  logic [DESC_ID_W-1:0]         sz_dst,
-    input  logic [10:0]                 sz_rows,
-    input  logic [10:0]                 sz_cols,
+    input  logic [10:0]                  sz_rows,
+    input  logic [10:0]                  sz_cols,
     // compute accepted / finished (dst becomes "computing" / "ready")
-    input  logic                        dfu_go,
+    input  logic                         dfu_go,
     input  logic [DESC_ID_W-1:0]         dfu_go_dst,
-    input  logic [10:0]                 dfu_go_rows,
-    input  logic [10:0]                 dfu_go_cols,
-    input  logic [WORDS_W-1:0]          dfu_go_words,
-    input  logic [1:0]                  dfu_wr_pool,     // the running compute writes input buffer A (01) / B (10): no load into it meanwhile
-    input  logic                        dfu_done,
+    input  logic [10:0]                  dfu_go_rows,
+    input  logic [10:0]                  dfu_go_cols,
+    input  logic [WORDS_W-1:0]           dfu_go_words,
+    input  logic [1:0]                   dfu_wr_pool,     // the running compute writes input buffer A (01) / B (10): no load into it meanwhile
+    input  logic                         dfu_done,
     input  logic [DESC_ID_W-1:0]         dfu_done_dst,
     // regions the running compute reads / writes: a load or store must not touch them
-    input  logic                        dfu_busy,
-    input  logic [MEM_ADDR_WIDTH-1:0]   dfu_a_base,
-    input  logic [WORDS_W-1:0]          dfu_a_words,
-    input  logic [MEM_ADDR_WIDTH-1:0]   dfu_b_base,
-    input  logic [WORDS_W-1:0]          dfu_b_words,
-    input  logic [MEM_ADDR_WIDTH-1:0]   dfu_d_base,
-    input  logic [WORDS_W-1:0]          dfu_d_words,
+    input  logic                         dfu_busy,
+    input  logic [MEM_ADDR_WIDTH-1:0]    dfu_a_base,
+    input  logic [WORDS_W-1:0]           dfu_a_words,
+    input  logic [MEM_ADDR_WIDTH-1:0]    dfu_b_base,
+    input  logic [WORDS_W-1:0]           dfu_b_words,
+    input  logic [MEM_ADDR_WIDTH-1:0]    dfu_d_base,
+    input  logic [WORDS_W-1:0]           dfu_d_words,
 
     // ---------------- channel start pulses ----------------
-    output logic                        cha_start,       // registered: start input buffer A + read DMA A
-    output logic                        chb_start,       // registered: start input buffer B + read DMA B
-    output logic                        st_go,           // combinational: output buffer starts draining
-    output logic                        st_start,        // registered: start the write DMA
+    output logic                         cha_start,       // registered: start input buffer A + read DMA A
+    output logic                         chb_start,       // registered: start input buffer B + read DMA B
+    output logic                         st_go,           // combinational: output buffer starts draining
+    output logic                         st_start,        // registered: start the write DMA 
 
     // ---------------- completion / status ----------------
-    input  logic                        in_a_done,       // input_buffer A completely filled
-    input  logic                        in_b_done,       // input_buffer B completely filled
-    input  logic                        dma_a_done,      // read DMA A config master finished (DMA idle again)
-    input  logic                        dma_b_done,      // read DMA B config master finished
-    input  logic                        wr_done,         // write DMA finished
+    input  logic                         in_a_done,       // input_buffer A completely filled
+    input  logic                         in_b_done,       // input_buffer B completely filled
+    input  logic                         dma_a_done,      // read DMA A config master finished (DMA idle again)
+    input  logic                         dma_b_done,      // read DMA B config master finished
+    input  logic                         wr_done,         // write DMA finished
 
-    output logic                        cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
-    output logic                        chb_busy,        // a load into pool B is in flight
-    output logic                        any_pending,     // a load is in flight (channel A or B)
-    output logic                        any_busy,        // a store is in flight
-    output logic                        wait_ready,
-    output logic                        wait_pending,
-    output logic                        wait_busy
+    output logic                         cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
+    output logic                         chb_busy,        // a load into pool B is in flight
+    output logic                         any_pending,     // a load is in flight (channel A or B)
+    output logic                         any_busy,        // a store is in flight
+    output logic                         wait_ready,
+    output logic                         wait_pending,
+    output logic                         wait_busy
 );
 
     // cfg_field encoding, equal to opcode[2:0] of the SET_* instructions (keep in sync with decoder.sv)
-    localparam [2:0] FIELD_DDR_HI  = 3'd0;
-    localparam [2:0] FIELD_DDR_LO  = 3'd1;
-    localparam [2:0] FIELD_LBASE   = 3'd2;
-    localparam [2:0] FIELD_STRIDE  = 3'd3;
-    localparam [2:0] FIELD_SHAPE   = 3'd4;
+    localparam [2:0] FIELD_DDR_HI   = 3'd0;
+    localparam [2:0] FIELD_DDR_LO   = 3'd1;
+    localparam [2:0] FIELD_LBASE    = 3'd2;
+    localparam [2:0] FIELD_STRIDE   = 3'd3;
+    localparam [2:0] FIELD_SHAPE    = 3'd4;
 
     // issue_kind encoding (keep in sync with decoder.sv)
-    localparam [1:0] K_VLOAD  = 2'd0;
-    localparam [1:0] K_PAIR   = 2'd1;
-    localparam [1:0] K_VSTORE = 2'd2;
+    localparam [1:0] K_VLOAD        = 2'd0;
+    localparam [1:0] K_PAIR         = 2'd1;
+    localparam [1:0] K_VSTORE       = 2'd2;
 
     // error codes (keep in sync with decoder.sv)
-    localparam [2:0] ERR_DESC   = 3'd2;
-    localparam [2:0] ERR_BOUNDS = 3'd4;
+    localparam [2:0] ERR_DESC       = 3'd2;
+    localparam [2:0] ERR_BOUNDS     = 3'd4;
 
-    localparam [1:0] POOL_A      = 2'b00;
-    localparam [1:0] POOL_B      = 2'b01;
-    localparam [1:0] POOL_RESULT = 2'b10;
+    localparam [1:0] POOL_A         = 2'b00;
+    localparam [1:0] POOL_B         = 2'b01;
+    localparam [1:0] POOL_RESULT    = 2'b10;
 
     localparam NUM_DESC   = 1 << DESC_ID_W;
     localparam LANES_LOG2 = $clog2(LANES);               // log2(elements per word)
@@ -228,33 +228,33 @@ module AGU #(
     logic [NUM_DESC-1:0]   desc_oob;       // footprint larger than the buffer
 
     // lookup ports for the DFU
-    assign la_valid   = desc_valid[look_a];
-    assign la_ready   = desc_ready[look_a];
-    assign la_pending = desc_pending[look_a];
-    assign la_sbusy   = desc_sbusy[look_a];
+    assign la_valid     = desc_valid[look_a];
+    assign la_ready     = desc_ready[look_a];
+    assign la_pending   = desc_pending[look_a];
+    assign la_sbusy     = desc_sbusy[look_a];
     assign la_computing = desc_computing[look_a];
-    assign la_pool    = desc_pool[look_a];
-    assign la_base    = desc_lbase[look_a][MEM_ADDR_WIDTH-1:0];
-    assign la_rows    = desc_rows[look_a];
-    assign la_cols    = desc_cols[look_a];
-    assign la_words   = desc_words[look_a];
-    assign lb_valid   = desc_valid[look_b];
-    assign lb_ready   = desc_ready[look_b];
-    assign lb_pending = desc_pending[look_b];
-    assign lb_sbusy   = desc_sbusy[look_b];
+    assign la_pool      = desc_pool[look_a];
+    assign la_base      = desc_lbase[look_a][MEM_ADDR_WIDTH-1:0];
+    assign la_rows      = desc_rows[look_a];
+    assign la_cols      = desc_cols[look_a];
+    assign la_words     = desc_words[look_a];
+    assign lb_valid     = desc_valid[look_b];
+    assign lb_ready     = desc_ready[look_b];
+    assign lb_pending   = desc_pending[look_b];
+    assign lb_sbusy     = desc_sbusy[look_b];
     assign lb_computing = desc_computing[look_b];
-    assign lb_pool    = desc_pool[look_b];
-    assign lb_base    = desc_lbase[look_b][MEM_ADDR_WIDTH-1:0];
-    assign lb_rows    = desc_rows[look_b];
-    assign lb_cols    = desc_cols[look_b];
-    assign lb_words   = desc_words[look_b];
-    assign ld_pending = desc_pending[look_d];
-    assign ld_busy    = desc_busy[look_d];
-    assign ld_sbusy   = desc_sbusy[look_d];
-    assign ld_lbase   = desc_lbase[look_d];
-    assign ld_dpool   = desc_dpool[look_d];
-    assign ld_words   = desc_words[look_d];
-    assign ld_oob     = desc_oob[look_d];
+    assign lb_pool      = desc_pool[look_b];
+    assign lb_base      = desc_lbase[look_b][MEM_ADDR_WIDTH-1:0];
+    assign lb_rows      = desc_rows[look_b];
+    assign lb_cols      = desc_cols[look_b];
+    assign lb_words     = desc_words[look_b];
+    assign ld_pending   = desc_pending[look_d];
+    assign ld_busy      = desc_busy[look_d];
+    assign ld_sbusy     = desc_sbusy[look_d];
+    assign ld_lbase     = desc_lbase[look_d];
+    assign ld_dpool     = desc_dpool[look_d];
+    assign ld_words     = desc_words[look_d];
+    assign ld_oob       = desc_oob[look_d];
 
     // ------------------------------------------------------------------
     // Footprint unit: words = rows * ceil(cols / 4), one shared shift-and-add engine

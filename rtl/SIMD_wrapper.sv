@@ -206,14 +206,14 @@ module SIMD_wrapper #(
     localparam [WORD_IDX_W-1:0] CSR_PROC_INST_COUNT = 'd34; // 0x88
     localparam [WORD_IDX_W-1:0] CSR_PROC_PC         = 'd35; // 0x8C
     localparam [WORD_IDX_W-1:0] CSR_PROC_ERR_CODE   = 'd36; // 0x90
-    localparam RX_CAP_N = 8;
-    localparam CNT_W    = WORD_IDX_W + 1;   // inst_count / pc width (0..512)
-    localparam DESC_ID_W = 5;               // width of the descriptor id FIELD in the instructions (see architecture/simd_memory_isa.md)
-    localparam TAB_ID_W  = 4;               // descriptor TABLE index width: 16 descriptors (a bigger id raises ERR_DESC in the decoder)
-    localparam WORDS_W   = MEM_ADDR_WIDTH + 1;   // word count of a transfer (a full-depth one needs one more bit)
-    localparam LANE_W    = 16;                   // element width
-    localparam LANES     = MEM_DATA_WIDTH / LANE_W;       // elements (PEs) per BRAM word
-    localparam BYTES_LOG2 = $clog2(MEM_DATA_WIDTH / 8);   // log2(bytes per BRAM word)
+    localparam RX_CAP_N     = 8;
+    localparam CNT_W        = WORD_IDX_W + 1;               // inst_count / pc width (0..512)
+    localparam DESC_ID_W    = 5;                            // width of the descriptor id FIELD in the instructions (see architecture/simd_memory_isa.md)
+    localparam TAB_ID_W     = 4;                            // descriptor TABLE index width: 16 descriptors (a bigger id raises ERR_DESC in the decoder)
+    localparam WORDS_W      = MEM_ADDR_WIDTH + 1;           // word count of a transfer (a full-depth one needs one more bit)
+    localparam LANE_W       = 16;                           // element width
+    localparam LANES        = MEM_DATA_WIDTH / LANE_W;      // elements (PEs) per BRAM word
+    localparam BYTES_LOG2   = $clog2(MEM_DATA_WIDTH / 8);   // log2(bytes per BRAM word)
 
     // read-only capture of the low 32 bits of the first RX_CAP_N S_AXIS beats
     reg [C_S_AXI_DATA_WIDTH-1:0] rx_capture_reg [0:RX_CAP_N-1];
@@ -234,8 +234,8 @@ module SIMD_wrapper #(
     reg axi_awready, axi_wready, axi_bvalid;
     reg [1:0] axi_bresp;
 
-    wire                    wr_en       = axi_wready && s_axi_wvalid && axi_awready && s_axi_awvalid;
-    wire [WORD_IDX_W-1:0]   waddr_idx   = s_axi_awaddr[BLOCK_SEL_LSB-1:2];
+    wire                                        wr_en       = axi_wready && s_axi_wvalid && axi_awready && s_axi_awvalid;
+    wire [WORD_IDX_W-1:0]                       waddr_idx   = s_axi_awaddr[BLOCK_SEL_LSB-1:2];
     wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] waddr_block = s_axi_awaddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
 
     wire csr_wr_en   = wr_en && (waddr_block == BLOCK_CSR);
@@ -611,23 +611,23 @@ module SIMD_wrapper #(
     assign s_axi_rdata   = axi_rdata;
     assign s_axi_rresp   = 2'b00;
 
-    wire [WORD_IDX_W-1:0] raddr_idx = s_axi_araddr[BLOCK_SEL_LSB-1:2];
-    wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] raddr_block = s_axi_araddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
-    wire [WORD_IDX_W-1:0] rx_capture_idx = raddr_idx - CSR_RX_CAPTURE;
+    wire [WORD_IDX_W-1:0]                       raddr_idx       = s_axi_araddr[BLOCK_SEL_LSB-1:2];
+    wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] raddr_block     = s_axi_araddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
+    wire [WORD_IDX_W-1:0]                       rx_capture_idx  = raddr_idx - CSR_RX_CAPTURE;
 
     reg [C_S_AXI_DATA_WIDTH-1:0] rdata_mux;
     always @(*) begin
         rdata_mux = '0;   // reserved words and unmapped blocks read as 0
         if (raddr_block == BLOCK_CSR) begin
             case (raddr_idx)
-                CSR_RD_DMA_SR:      rdata_mux = rd_dma_sr;
-                CSR_WR_DMA_SR:      rdata_mux = wr_dma_sr;
-                CSR_RDB_DMA_SR:     rdata_mux = rdb_dma_sr;
-                CSR_DEBUG_STATUS:   rdata_mux = debug_status;
-                CSR_PROC_STATUS:    rdata_mux = {{(C_S_AXI_DATA_WIDTH-4){1'b0}}, proc_error, proc_done, proc_busy, !proc_busy};
-                CSR_PROC_INST_COUNT: rdata_mux = inst_count_reg;
-                CSR_PROC_PC:        rdata_mux = proc_pc;
-                CSR_PROC_ERR_CODE:  rdata_mux = proc_err_code;
+                CSR_RD_DMA_SR       : rdata_mux = rd_dma_sr;
+                CSR_WR_DMA_SR       : rdata_mux = wr_dma_sr;
+                CSR_RDB_DMA_SR      : rdata_mux = rdb_dma_sr;
+                CSR_DEBUG_STATUS    : rdata_mux = debug_status;
+                CSR_PROC_STATUS     : rdata_mux = {{(C_S_AXI_DATA_WIDTH-4){1'b0}}, proc_error, proc_done, proc_busy, !proc_busy};
+                CSR_PROC_INST_COUNT : rdata_mux = inst_count_reg;
+                CSR_PROC_PC         : rdata_mux = proc_pc;
+                CSR_PROC_ERR_CODE   : rdata_mux = proc_err_code;
                 default: begin
                     if (raddr_idx >= CSR_RX_CAPTURE && rx_capture_idx < RX_CAP_N)
                         rdata_mux = rx_capture_reg[rx_capture_idx[2:0]];

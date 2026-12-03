@@ -658,14 +658,18 @@ static void mmul_case(const char *name, int m, int k, int n)
     int pb = (n + 3) & ~3;
 
     for (int i = 0; i < m; i++)
-        for (int j = 0; j < pa; j++) a[i * pa + j] = (j < k) ? rnd16() : 0x5555;
+        for (int j = 0; j < pa; j++) a[i * pa + j] = (j < k) ? (u16)(rnd16() & 0x1FFF) : 0x5555;   /* 0..8191 (0.25): positive, results below 32767 */
     for (int i = 0; i < k; i++)
-        for (int j = 0; j < pb; j++) b[i * pb + j] = (j < n) ? rnd16() : 0xAAAA;
+        for (int j = 0; j < pb; j++) b[i * pb + j] = (j < n) ? (u16)(rnd16() & 0x1FFF) : 0xAAAA;
     for (int i = 0; i < m * pb + 4; i++) r[i] = 0xBEEF;
     Xil_DCacheFlushRange(X_A, m * pa * 2);
     Xil_DCacheFlushRange(X_B, k * pb * 2);
     Xil_DCacheFlushRange(X_R1, (m * pb + 4) * 2);
     ref_mmul(a, pa, b, pb, m, k, n, e);
+
+    xil_printf("\r\n  ---- %s ----\r\n", name);
+    print_matrix("Input A", a, m, k, pa, 0);
+    print_matrix("Input B", b, k, n, pb, 0);
 
     glen = 0;
     p_mat(0, X_A, m, k, 0);
@@ -678,6 +682,8 @@ static void mmul_case(const char *name, int m, int k, int n)
     if (run_case(name)) return;
 
     Xil_DCacheInvalidateRange(X_R1, (m * pb + 4) * 2);
+    int shown_bad = print_matrix("Output C = A x B  (hardware)", r, m, n, pb, e);
+    if (shown_bad) print_matrix("Expected C = A x B", e, m, n, pb, 0);
     int bad = compare16(r, e, m * pb) + guard_bad(r, m * pb);
     case_result(name, bad, m * pb);
 }

@@ -41,7 +41,7 @@ Status: **board** = ran on the Zybo (2026-11-22), **passed** = simulation passed
 ## What it cannot do
 
 - No saturation (wraps).
-- No tiling over K in `MMUL` (tile over M and N is done by the program).
+- No exact accumulation over K chunks: `MMUL` rounds each chunk to 16 bits. The program can still tile over K in software (`MMUL` per chunk, results kept in pool A / B, `MADD` to add them, strided `VSTORE`; `sw/test.c` test 15), but the sum of rounded chunks differs from one full-width sum by a few LSB.
 - No transpose.
 - No scalar immediates (a scalar is loaded from DRAM as a 1 x 1 descriptor).
 - No conditional branch, no counted loop. A `JUMP`-wait loop stops only by reset.
@@ -63,6 +63,10 @@ Status: **board** = ran on the Zybo (2026-11-22), **passed** = simulation passed
 | `sim/simd_program_tb.sv` (everything else) | not run since the 48-bit / rounding change and the signal renames |
 
 On the board: only `VADD`, `MADD` / `MSUB` and the strided tile have run. Everything newer is not on the board yet.
+
+Firmware and viewer (written 2026-12-03, firmware syntax-checked only, not run on the board):
+- `sw/test.c` prints every test in full (inputs, program words, hardware result, expected) as `@BLOCK` / `@ROW` / `@PROGRAM` / `@RESULT` lines. Test 15 = 64 x 64 `MMUL` in 16 x 16 tiles (3 setup programs, then 16 tile programs of 22 instructions; the processor holds only 32 instructions per program; K split in 4 chunks).
+- `sw/simd_viewer.py` + `sw/simd_viewer.html`: local web page that reads the UART (or a saved log) and draws it, with a tile explorer for test 15. Start: `python sw/simd_viewer.py --port COM11`.
 
 ## To do
 

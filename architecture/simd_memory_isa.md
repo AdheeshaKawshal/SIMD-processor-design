@@ -9,7 +9,8 @@
 | `00000`–`01101` | Compute (`00000` VADD, `00001` VSUB, `00010` MADD, `00011` MSUB, `00100` MMUL, `00101` VMUL (`VMUL.S` with bit 11), `00110` VDOT implemented) |
 | `10000`–`10110` | Descriptor config (`10000` `10001` `10010` `10011` `10100` implemented) |
 | `11000`–`11101` | Load / store |
-| `01110`–`01111`, `10111`, `11110`–`11111` | Free |
+| `11110` | Control: `JUMP` |
+| `01110`–`01111`, `10111`, `11111` | Free |
 
 ## Data model
 
@@ -91,6 +92,25 @@ SET_SHAPE     d0, tile_rows, tile_cols
 
 A load or store request is rejected with `ERR_BOUNDS` (4) if the footprint is 0, does not fit the buffer, `lbase + words > 1024`, or the stride is smaller than one row. A load channel is busy until its buffer is filled **and** its DMA is idle again, so back-to-back loads on one channel are safe.
 
+## Control: JUMP and the PS handshake
+
+| Instr | opcode | Fields | Meaning |
+|---|---|---|---|
+| JUMP | `11110` | wait `[26]`, rsvd `[25:10]`, target `[9:0]` | `pc = target` (an instruction index). `wait = 0`: jump at once. `wait = 1`: sync with the PS first (below), then jump. A target at or beyond `INST_COUNT` raises `ERR_OVERRUN` (5). |
+
+`JUMP target, 1` makes a program that loops and hands over to the PS each round, without a new START (so descriptors keep their state, the instruction memory stays frozen):
+
+1. **Drain.** The decoder waits until all loads, stores and computes of the program are finished (the last `VSTORE` is in DRAM).
+2. **DONE.** It raises `PROC_STATUS.DONE`. `BUSY` stays 1: the program is waiting, not finished.
+3. **PS.** It sees DONE, reads the results, writes the next input, then writes `PROC_CTRL.GO` (bit 1, self-clearing). The GO write clears DONE on the same clock edge, so the PS never reads a stale DONE after the write.
+4. **Release.** The decoder consumes the trigger and jumps to `target`.
+
+`GO` is **sticky**: a GO written before the decoder reaches the wait is remembered and the wait passes at once (and DONE is not raised for that round), until a wait consumes it. Two writes before it is consumed count as one. A GO while the decoder is idle (no program running) is ignored. An error or a new START clears a pending GO.
+
+Typical program: setup (`SET_*`) once, then `loop: VLOAD_PAIR; compute; VSTORE; JUMP loop,1`. The input must be at the same DRAM addresses each round (the descriptors are not rewritten). With `target = 0` the whole program, setup included, runs again.
+
+A program with no `JUMP` ends as before (after the last instruction and the DMA drain, `DONE` with `BUSY = 0`). A loop never ends by itself: stop it with a reset.
+
 ## Compute instructions
 
 Three operands, RISC-V style. All three are descriptor ids (vector / matrix registers); the addresses come from the descriptors, never from the instruction.
@@ -105,15 +125,15 @@ Three operands, RISC-V style. All three are descriptor ids (vector / matrix regi
 | VMUL | `00101` | R | A | B | `[11]` = srcA is a scalar (`VMUL.S`), `[10:0]` = 0 |
 | VDOT | `00110` | R | A | B | 0 |
 
-All elements are **signed 16-bit**. For the multiplying instructions (`VMUL`, `VDOT`) the product of two elements is 32 bits wide, and the result is narrowed by **truncating its low bits only**: `(value >>> FRAC_BITS)[15:0]`. `FRAC_BITS` is a DPU parameter (default 15 = Q1.15 data; use 0 for plain integers). There is no rounding and no saturation: a result outside the 16-bit range wraps, like `VADD` / `VSUB`.
+All elements are **signed 16-bit**. For the multiplying instructions (`VMUL`, `VDOT`) the product of two elements is 32 bits wide, and the result is narrowed once, at the end, by **adding 0.5 and dropping the low bits** (round half up): `((value + RND) >>> FRAC_BITS)[15:0]`, with `RND = 1 << (FRAC_BITS-1)` when `ROUND_EN = 1` (default) and 0 otherwise. `FRAC_BITS` is the number of fraction bits n of the Qm.n format (m = 16 - n) and is a DPU / wrapper parameter (default 15 = Q1.15; 8 = Q8.8; 0 = plain integers, no rounding). The accumulators are 48 bits (`ACC_W = 3 * LANE_W`), so sums of products keep every bit until this final narrowing. There is no saturation: a result outside the 16-bit range wraps, like `VADD` / `VSUB`.
 
-`VMUL d2, d0, d1` is the element-wise product `d2[i] = d0[i] * d1[i]`: a flat walk like `VADD`, same shape and result rules. Every PE forms the 32-bit product of its lane, drops the low `FRAC_BITS` bits and keeps the next 16. It writes one result word per cycle, with the same timing as `VADD`.
+`VMUL d2, d0, d1` is the element-wise product `d2[i] = d0[i] * d1[i]`: a flat walk like `VADD`, same shape and result rules. Every PE forms the 32-bit product of its lane, adds `RND`, drops the low `FRAC_BITS` bits and keeps the next 16. It writes one result word per cycle, with the same timing as `VADD`.
 
 `VMUL.S d2, d0, d1` (`VMUL` with bit 11 set, the bit under srcB) multiplies a **scalar** with a vector or matrix, written `s * M`: `d2[i] = s * d1[i]`, where `d0` (srcA, pool A) is the 1 x 1 scalar and `s` is lane 0 of its word (the other lanes are padding and are ignored). `d1` (srcB, pool B) is the vector or matrix, may have any shape, and `d2` takes its shape. The scalar is always srcA: the side is fixed, like `a * b` with `a` the scalar, and there is no scalar-in-B form. The DFU keeps the A read address on the scalar's word for the whole run and the DPU gives lane 0 of that word to every PE. The scalar is loaded like any other descriptor (`SET_DDR_*`, `SET_LBASE`, `SET_SHAPE d0, 1, 1`, then a load into pool A), and a `VDOT` result (1 x 1) can be used as one after a `VSTORE` and a load back into pool A. The shape check is `d0` = 1 x 1 instead of "same shape as `d1`". The scalar form exists only for `VMUL`.
 
-`VDOT d2, d0, d1` is the dot product `d2 = sum(d0[i] * d1[i])`. Each PE keeps a 32-bit accumulator and adds `a * b` of its lane every cycle (padding lanes of the last word of a row add 0, as in the `M` forms). After the last word the PE accumulators are summed with the PEs' own adders as a binary tree: the registers are fed back to the adder inputs, PE `i` adds the pair `acc[2i]`, `acc[2i+1]` and loads the sum into `acc[i]`, so every level halves the number of values (4 PEs: `acc0 = acc0+acc1` and `acc1 = acc2+acc3`, then `acc0 = acc0+acc1`; `log2(PEs)` cycles). The sum is narrowed to 16 bits as above and written to the output buffer at `dst`'s `lbase`: lane 0 of one word, the other lanes 0. `dst` gets shape 1 x 1 (1 word), so `VSTORE d2` writes one 64-bit word whose low 16 bits are the result. Operands may be vectors (1 row) or matrices (the sum runs over every element). It takes `LEVELS + 2` cycles after the last word.
+`VDOT d2, d0, d1` is the dot product `d2 = sum(d0[i] * d1[i])`. Each PE keeps a 48-bit accumulator and adds `a * b` of its lane every cycle (padding lanes of the last word of a row add 0, as in the `M` forms). After the last word the PE accumulators are summed with the PEs' own adders as a binary tree: the registers are fed back to the adder inputs, PE `i` adds the pair `acc[2i]`, `acc[2i+1]` and loads the sum into `acc[i]`, so every level halves the number of values (4 PEs: `acc0 = acc0+acc1` and `acc1 = acc2+acc3`, then `acc0 = acc0+acc1`; `log2(PEs)` cycles). The sum is narrowed to 16 bits as above and written to the output buffer at `dst`'s `lbase`: lane 0 of one word, the other lanes 0. `dst` gets shape 1 x 1 (1 word), so `VSTORE d2` writes one 64-bit word whose low 16 bits are the result. Operands may be vectors (1 row) or matrices (the sum runs over every element). It takes `LEVELS + 2` cycles after the last word.
 
-`MMUL d2, d0, d1` is the matrix product `d2 = d0 x d1`: `d0` (pool A) is M x K, `d1` (pool B) is K x N and `d2` becomes M x N (`cols(d0)` must equal `rows(d1)`, else `ERR_BOUNDS`). Both matrices are row-major with rows padded to whole words, as for every descriptor. Processing element `p` computes output column `LANES*j + p` of word `j` of an output row: in every step all PEs multiply the **same** element `A[i][k]` with their own lane of the B word `(k, j)`, which holds `B[k][LANES*j .. LANES*j+LANES-1]` (no transpose is needed), and add it to their accumulator. The A element comes from a shift register in the DPU: an A word is loaded every `LANES` steps and shifts one lane per step, so the element in lane 0 is always the one needed. After `K` steps the accumulators of all PEs are one result word, each lane narrowed like the dot product (`(acc >>> FRAC_BITS)[15:0]`); the padding columns of the last word of a C row are 0. The result is written packed row-major at `dst`'s `lbase` (`M * ceil(N/LANES)` words) and one MAC per PE and cycle gives `M * ceil(N/LANES) * K` cycles. Before the run the AGU's shift-and-add footprint unit computes `dst`'s footprint (the descriptor is `shape_busy` for about `log2(M)` cycles), then the DFU checks that it fits at `dst`'s `lbase` (`ERR_BOUNDS` otherwise). A and B must each fit their buffer entirely (tiling over K is not supported: the compute cannot read a partial result back); tiling over M and N is done by the program with `SET_STRIDE`.
+`MMUL d2, d0, d1` is the matrix product `d2 = d0 x d1`: `d0` (pool A) is M x K, `d1` (pool B) is K x N and `d2` becomes M x N (`cols(d0)` must equal `rows(d1)`, else `ERR_BOUNDS`). Both matrices are row-major with rows padded to whole words, as for every descriptor. Processing element `p` computes output column `LANES*j + p` of word `j` of an output row: in every step all PEs multiply the **same** element `A[i][k]` with their own lane of the B word `(k, j)`, which holds `B[k][LANES*j .. LANES*j+LANES-1]` (no transpose is needed), and add it to their accumulator. The A element comes from a shift register in the DPU: an A word is loaded every `LANES` steps and shifts one lane per step, so the element in lane 0 is always the one needed. After `K` steps the accumulators of all PEs are one result word, each lane narrowed like the dot product (`((acc + RND) >>> FRAC_BITS)[15:0]`); the padding columns of the last word of a C row are 0. The result is written packed row-major at `dst`'s `lbase` (`M * ceil(N/LANES)` words) and one MAC per PE and cycle gives `M * ceil(N/LANES) * K` cycles. Before the run the AGU's shift-and-add footprint unit computes `dst`'s footprint (the descriptor is `shape_busy` for about `log2(M)` cycles), then the DFU checks that it fits at `dst`'s `lbase` (`ERR_BOUNDS` otherwise). A and B must each fit their buffer entirely (tiling over K is not supported: the compute cannot read a partial result back); tiling over M and N is done by the program with `SET_STRIDE`.
 
 **Scalars** are 1 x 1 descriptors: one element in lane 0 of a 64-bit word, the other lanes are padding (their value is ignored). Scalar `+`, `-`, `*` are `VADD`, `VSUB`, `VMUL` with two 1 x 1 operands.
 

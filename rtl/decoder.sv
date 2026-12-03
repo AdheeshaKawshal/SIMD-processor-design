@@ -23,6 +23,12 @@
 //                         with bit 14 set, srcA is a 1 x 1 scalar multiplied with every element of srcB (VMUL.S)
 //   VDOT dst,srcA,srcB -> same request, dst = sum(srcA[i] * srcB[i]) as one signed 16-bit scalar (1 word)
 //   WAIT   d,m       -> stalls until descriptor d is ready (m=0) or idle (m=1)
+//   JUMP   target,w  -> pc = target (an instruction index below inst_count, else ERR_OVERRUN).
+//                       w = 0: jump at once.
+//                       w = 1: sync with the PS first. Wait until all loads, stores and computes are finished,
+//                       raise `done` (busy stays 1), wait for the PS trigger `go`, then jump. `go` is sticky:
+//                       a trigger that arrives early is remembered until the wait consumes (clears) it; a `go`
+//                       while the decoder is idle is ignored. The `go` write clears `done` on the same clock edge.
 // Anything else (other compute opcodes, SLOAD/SSTORE, SET_SCALAR_*) raises ERR_ILLEGAL_OP.
 //
 // Load/store issue is non-blocking: the decoder holds the request until the AGU
@@ -41,6 +47,7 @@ module decoder #(
 
     // ---------------- control / status (CSR side) ----------------
     input  logic                    start,         // pulse: run the program
+    input  logic                    go,            // pulse: PS trigger for a JUMP with the wait bit (sticky until consumed)
     input  logic                    clr_err,       // pulse: clear error + err_code
     input  logic [CNT_W-1:0]         inst_count,    // program length in instructions
     output logic                    busy,
@@ -112,6 +119,7 @@ module decoder #(
     localparam [4:0] OP_VLOAD_PAIR  = 5'b11001;
     localparam [4:0] OP_VSTORE      = 5'b11010;
     localparam [4:0] OP_WAIT        = 5'b11101;
+    localparam [4:0] OP_JUMP        = 5'b11110;   // pc = target; bit 26 = wait for the PS trigger first
 
     // issue_kind encoding (keep in sync with AGU.sv)
     localparam [1:0] K_VLOAD  = 2'd0;
@@ -132,11 +140,13 @@ module decoder #(
                      S_ISSUE = 3'd3,
                      S_WAIT  = 3'd4,
                      S_DRAIN = 3'd5,
-                     S_COMP  = 3'd6;
+                     S_COMP  = 3'd6,
+                     S_SYNC  = 3'd7;     // JUMP with the wait bit: drained, waiting for the PS trigger
 
     logic [2:0]       state;
     logic [CNT_W-1:0] pc;
     logic [31:0]      ir;
+    logic             go_pend;           // PS trigger received, not yet consumed by a JUMP
 
     assign pc_out     = pc;
     assign instr_addr = pc[PC_W-1:0];
@@ -147,6 +157,8 @@ module decoder #(
     // every field below the first id starts right under it: for DESC_ID_W = 5 the id is [26:22], the next field [21:...]
     localparam F2 = 26 - DESC_ID_W;               // top bit of the field under the first id
     wire                  f_mode  = ir[F2];       // WAIT mode
+    wire                  f_jwait = ir[26];                 // JUMP: wait for the PS trigger first
+    wire [CNT_W-1:0]      f_jtgt  = ir[CNT_W-1:0];          // JUMP: target instruction index
 
     wire is_set = (opcode == OP_SET_DDR_HI) || (opcode == OP_SET_DDR_LO) || (opcode == OP_SET_LBASE)
               || (opcode == OP_SET_STRIDE)
@@ -205,8 +217,15 @@ module decoder #(
 
     wire last_instr = (pc + 1'b1 == inst_count);
 
+    // JUMP: a target outside the program is an error; with the wait bit the jump happens in S_SYNC
+    wire jump_bad   = (f_jtgt >= inst_count);
+    wire drained    = !any_pending && !any_busy;       // loads, stores and computes all finished
+    wire sync_take  = (state == S_SYNC) && drained && go_pend;
+    wire go_ok      = go && (state != S_IDLE);         // a trigger while idle is ignored
+
     // ---------------- combinational control ----------------
     logic       adv;          // instruction finished: move to the next one
+    logic       jmp;          // JUMP taken: pc = target
     logic       fail;
     logic [2:0] fail_code;
     logic [2:0] next_state;
@@ -216,6 +235,7 @@ module decoder #(
         issue_req  = 1'b0;
         comp_req   = 1'b0;
         adv        = 1'b0;
+        jmp        = 1'b0;
         fail       = 1'b0;
         fail_code  = ERR_NONE;
         next_state = state;
@@ -253,6 +273,16 @@ module decoder #(
                             OP_VMUL,
                             OP_VDOT:   next_state = S_COMP;
                             OP_WAIT:   next_state = S_WAIT;
+                            OP_JUMP: begin
+                                if (jump_bad) begin                              // target outside the program
+                                    fail      = 1'b1;
+                                    fail_code = ERR_OVERRUN;
+                                end else if (f_jwait) begin
+                                    next_state = S_SYNC;                         // sync with the PS first
+                                end else begin
+                                    jmp = 1'b1;
+                                end
+                            end
                             default: begin
                                 fail      = 1'b1;
                                 fail_code = ERR_ILLEGAL_OP;
@@ -286,6 +316,11 @@ module decoder #(
                 S_WAIT: begin
                     if (f_mode ? (!wait_pending && !wait_busy) : wait_ready)
                         adv = 1'b1;
+                end
+
+                // JUMP with the wait bit: everything finished, `done` is up, the PS trigger releases the jump
+                S_SYNC: begin
+                    if (sync_take) jmp = 1'b1;
                 end
 
                 default: ;
@@ -355,10 +390,27 @@ module decoder #(
                             pc    <= pc + 1'b1;
                             state <= last_instr ? S_DRAIN : S_FETCH;
                         end
+                        if (jmp) begin                           // JUMP taken (immediately, or released by the PS trigger)
+                            pc    <= f_jtgt;
+                            state <= S_FETCH;
+                        end
+                        if (state == S_SYNC && drained && !go_pend)
+                            done <= 1'b1;                        // all finished: tell the PS, then wait for its trigger
                     end
                 end
             endcase
+
+            // the PS trigger write clears `done` on the very same clock edge (no window with a stale `done`)
+            if (go_ok) done <= 1'b0;
         end
+    end
+
+    // sticky PS trigger: set by a `go` while a program runs, cleared when a JUMP consumes it. It is also
+    // cleared while idle (start, error, program end), so a stale trigger never skips a later wait.
+    always_ff @(posedge clk) begin
+        if (!rst_n)                          go_pend <= 1'b0;
+        else if (go_ok)                      go_pend <= 1'b1;
+        else if (sync_take || state == S_IDLE) go_pend <= 1'b0;
     end
 
 endmodule

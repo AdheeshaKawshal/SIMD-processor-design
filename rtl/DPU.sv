@@ -11,9 +11,9 @@
 //
 //   OP_ADD / OP_SUB   out = a (op) b, lane by lane, carries never cross a lane. Padding lanes give 0.
 //                     in_valid with a / b in cycle t -> out_valid with out_data in cycle t+1.
-//   OP_MUL            out = a * b, lane by lane, signed. The product is ACC_W bits wide; its low FRAC_BITS
-//                     bits are dropped and the next LANE_W bits are the result lane (like the dot product,
-//                     no rounding, no saturation). Same timing as ADD / SUB.
+//   OP_MUL            out = a * b, lane by lane, signed. The product is ACC_W bits wide; 0.5 (RND) is added,
+//                     its low FRAC_BITS bits are dropped and the next LANE_W bits are the result lane (like
+//                     the dot product, no saturation). Same timing as ADD / SUB.
 //
 //   OP_MAC            dot product of signed LANE_W-bit elements.
 //     1. Accumulate   every PE: acc[pe] <= acc[pe] + a[pe] * b[pe], one word per cycle.
@@ -28,11 +28,12 @@
 //                     LANES must be a power of two.
 //     The result has the size of one input element (signed LANE_W bits): one out_valid pulse, scalar in
 //     lane 0 of out_data (other lanes 0), LEVELS + 2 cycles after the cycle of the last word.
-//     The wide sum is narrowed by truncating its LOW bits only (fixed-point scaling):
-//         result = (sum >>> FRAC_BITS)[LANE_W-1:0]
-//     e.g. FRAC_BITS = 15: two Q1.15 vectors give a Q1.15 result. FRAC_BITS = 0: plain integers.
-//     No rounding and no saturation: a result outside the LANE_W range wraps (only the low LANE_W bits of
-//     the shifted value are kept), like ADD / SUB.
+//     The wide sum is narrowed once, after the tree (fixed-point scaling, round half up):
+//         result = ((sum + RND) >>> FRAC_BITS)[LANE_W-1:0],   RND = 1 << (FRAC_BITS-1) if ROUND_EN, else 0
+//     e.g. FRAC_BITS = 15: two Q1.15 vectors give a Q1.15 result; FRAC_BITS = 8: Q8.8. FRAC_BITS = 0: plain integers.
+//     No saturation: a result outside the LANE_W range wraps (only the low LANE_W bits of the shifted value
+//     are kept), like ADD / SUB. The accumulators are ACC_W = 3 * LANE_W (48) bits wide, so the sum of the
+//     products itself does not overflow for any realistic length.
 //
 //   OP_MATMUL         one step of C = A x B. In every step all PEs multiply the SAME element of A with
 //                     their own lane of the B word, and add it to their accumulator:
@@ -42,7 +43,7 @@
 //                     a_sh is used and shifts by one lane. So the element A[i][k] is always in lane 0 and
 //                     reaches the PEs through a 2-to-1 mux per PE (own lane, or this broadcast).
 //                     After the last step (in_last) the accumulators of all PEs are one result word, each
-//                     lane narrowed like the dot product ((acc >>> FRAC_BITS)[LANE_W-1:0]), written to
+//                     lane narrowed like the dot product (((acc + RND) >>> FRAC_BITS)[LANE_W-1:0]), written to
 //                     out_data; the next output word restarts the accumulators in the very next cycle.
 //                     in_mask marks the columns of the output word (padding columns add 0).
 //                     out_valid comes 2 cycles after the cycle of the last step.
@@ -51,8 +52,9 @@ module DPU #(
     parameter DATA_WIDTH = 16,           // buffer word width
     parameter LANE_W     = DATA_WIDTH,   // element width, DATA_WIDTH must be a multiple
     parameter LANES      = DATA_WIDTH / LANE_W,   // processing elements (PEs) per word, a power of two
-    parameter ACC_W      = 2 * LANE_W,   // accumulator width
-    parameter FRAC_BITS  = 15            // dot product / matmul / multiply: low bits dropped (fraction bits of the format)
+    parameter ACC_W      = 3 * LANE_W,   // accumulator width (48 for 16-bit lanes: guard bits for long sums)
+    parameter FRAC_BITS  = 15,           // fraction bits n of the Qm.n format (m = LANE_W - n), e.g. 15 = Q1.15, 8 = Q8.8
+    parameter ROUND_EN   = 1             // 1: add 0.5 (1 << (FRAC_BITS-1)) before the shift (round half up), 0: truncate
 )(
     input  logic                  clk,
     input  logic                  rst_n,
@@ -72,6 +74,11 @@ module DPU #(
 );
 
     localparam [2:0] OP_MATMUL = 3'd4;
+
+    // rounding constant: 0.5 of the dropped bits (0 when rounding is off or nothing is dropped)
+    localparam integer RND_SH = (FRAC_BITS > 0) ? FRAC_BITS - 1 : 0;
+    localparam logic signed [ACC_W-1:0] RND = ((ROUND_EN != 0) && (FRAC_BITS > 0)) ? ({{(ACC_W-1){1'b0}}, 1'b1} << RND_SH)
+                                                                                    : {ACC_W{1'b0}};
 
     localparam LEVELS = $clog2(LANES);       // reduction levels (0 for a single PE)
     localparam HALF   = LANES / 2;           // PEs that keep a value in a reduction level
@@ -138,14 +145,15 @@ module DPU #(
                 assign red_b = {ACC_W{1'b0}};
             end
 
-            // matmul result lane: this PE's accumulator with the low bits dropped
-            wire signed [ACC_W-1:0] acc_shr = acc_bus[pe] >>> FRAC_BITS;
+            // matmul result lane: this PE's accumulator, add 0.5, low bits dropped
+            wire signed [ACC_W-1:0] acc_shr = (acc_bus[pe] + RND) >>> FRAC_BITS;
             assign mm_word[pe*LANE_W +: LANE_W] = acc_shr[LANE_W-1:0];
 
             dpu_pe #(
                 .LANE_W    (LANE_W),
                 .ACC_W     (ACC_W),
-                .FRAC_BITS (FRAC_BITS)
+                .FRAC_BITS (FRAC_BITS),
+                .ROUND_EN  (ROUND_EN)
             ) u_pe (
                 .clk       (clk),
                 .rst_n     (rst_n),
@@ -172,7 +180,7 @@ module DPU #(
     // Dot product scalar (PE 0 after the reduction), narrowed to one element
     // ------------------------------------------------------------------
     wire signed [ACC_W-1:0] dot_sum = acc_bus[0];               // the sum, in PE 0
-    wire signed [ACC_W-1:0] dot_shr = dot_sum >>> FRAC_BITS;    // drop the low bits
+    wire signed [ACC_W-1:0] dot_shr = (dot_sum + RND) >>> FRAC_BITS;   // add 0.5 once (after the tree), drop the low bits
     wire [LANE_W-1:0]       dot_out = dot_shr[LANE_W-1:0];      // keep the next LANE_W bits
 
     // ------------------------------------------------------------------

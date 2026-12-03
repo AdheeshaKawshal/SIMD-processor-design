@@ -1,0 +1,640 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SIMD processor viewer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{
+  --bg:#0b1020; --panel:#121a30; --panel2:#18223d; --line:#26335a; --text:#e6ebff; --dim:#8b97c4;
+  --in:#38bdf8; --hw:#22c55e; --exp:#f59e0b; --exact:#c084fc; --mid:#94a3b8; --diff:#f43f5e;
+  --pass:#22c55e; --fail:#ef4444; --run:#eab308; --accent:#6366f1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+button,select,input{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px 10px}
+button{cursor:pointer} button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;background:linear-gradient(90deg,#141b3a,#1b1446);border-bottom:1px solid var(--line)}
+.bar h1{font-size:16px;margin:0 10px 0 0;letter-spacing:.3px}
+.bar .sp{flex:1}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-radius:0;background:var(--panel2)} .seg button.on{background:var(--accent)}
+.pill{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;color:#06101f}
+.pill.PASS{background:var(--pass)} .pill.FAIL{background:var(--fail)} .pill.run{background:var(--run)} .pill.none{background:var(--mid)}
+.stat{padding:2px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--line)}
+.main{display:flex;height:calc(100% - 56px)}
+aside{width:330px;min-width:260px;overflow:auto;border-right:1px solid var(--line);background:var(--panel);padding:8px}
+section#view{flex:1;overflow:auto;padding:14px 18px}
+.t{border-radius:10px;margin-bottom:6px;border:1px solid transparent}
+.t>.th{display:flex;gap:8px;align-items:center;padding:6px 8px;border-radius:10px;cursor:pointer}
+.t>.th:hover{background:var(--panel2)}
+.t.sel>.th{background:var(--panel2);border-color:var(--line)}
+.t .cs{margin:2px 0 6px 14px;border-left:2px solid var(--line);padding-left:8px}
+.c{display:flex;gap:8px;align-items:center;padding:2px 6px;border-radius:6px;cursor:pointer;font-size:13px;color:var(--dim)}
+.c:hover{background:var(--panel2);color:var(--text)} .c.sel{background:var(--accent);color:#fff}
+.c .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+h2{margin:6px 0 10px;font-size:18px} h3{margin:18px 0 8px;font-size:14px;color:var(--dim);text-transform:uppercase;letter-spacing:.8px}
+.note{color:var(--dim);font-size:13px;white-space:pre-wrap;margin:2px 0}
+.tabs{display:flex;gap:6px;margin:10px 0}
+.tabs button.on{background:var(--accent);border-color:var(--accent)}
+.cards{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px;max-width:100%}
+.card .hd{display:flex;gap:8px;align-items:center;margin-bottom:6px;font-size:13px}
+.card .hd .ttl{font-weight:600} .card .hd .dim{color:var(--dim)}
+.badge{padding:0 8px;border-radius:6px;font-size:11px;font-weight:700;color:#06101f;text-transform:uppercase}
+.badge.in{background:var(--in)} .badge.hw{background:var(--hw)} .badge.exp{background:var(--exp)}
+.badge.exact{background:var(--exact)} .badge.mid{background:var(--mid)} .badge.diff{background:var(--diff);color:#fff}
+.card canvas{display:block;border-radius:6px;max-width:100%}
+.ok{color:var(--pass)} .bad{color:var(--fail)}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+.empty{color:var(--dim);margin:60px auto;text-align:center;max-width:520px}
+table.prog{border-collapse:collapse;width:100%;font:13px Consolas,monospace}
+table.prog td{padding:2px 10px;border-bottom:1px solid #1d2748}
+table.prog tr.set td.m{color:#94a3b8} table.prog tr.load td.m{color:var(--in)} table.prog tr.comp td.m{color:var(--hw)}
+table.prog tr.store td.m{color:var(--exp)} table.prog tr.ctl td.m{color:var(--exact)} table.prog tr.bad td.m{color:var(--fail)}
+table.prog td.i{color:var(--dim);text-align:right} table.prog td.h{color:#7c88b8}
+.grid{display:grid;gap:6px}
+.tile{padding:10px 6px;text-align:center;border-radius:10px;cursor:pointer;font-weight:600;border:2px solid transparent;color:#06101f;min-width:86px}
+.tile.PASS{background:var(--pass)} .tile.FAIL{background:var(--fail);color:#fff} .tile.none{background:var(--panel2);color:var(--dim)}
+.tile.sel{border-color:#fff}
+.step{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:12px 0}
+.step h4{margin:0 0 8px;font-size:15px} .step .why{color:var(--dim);font-size:13px;margin:0 0 8px}
+.op{align-self:center;font-size:26px;color:var(--dim);padding:0 2px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--dim);font-size:12px;align-items:center}
+.sw{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:4px}
+#tip{position:fixed;pointer-events:none;display:none;background:#05080f;border:1px solid var(--line);border-radius:8px;
+  padding:6px 10px;font:12px Consolas,monospace;z-index:9;white-space:pre}
+details{margin:8px 0} summary{cursor:pointer;color:var(--dim)}
+pre.log{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;overflow:auto;max-height:70vh;font:12px Consolas,monospace}
+.card{min-width:0}
+.scroll{max-width:100%;overflow:auto;border-radius:6px}
+table.nt{border-collapse:collapse;font:12px Consolas,monospace}
+table.nt th{color:var(--dim);font-weight:400;padding:1px 5px;background:var(--panel2);position:sticky;top:0}
+table.nt th:first-child{position:sticky;left:0;z-index:1}
+table.nt td{padding:1px 6px;text-align:right;border:1px solid #1d2748;white-space:nowrap}
+table.nt td.neg{color:#fdba74} table.nt td.pos{color:#bae6fd}
+table.nt td.pad{background:#2a3044;color:#94a3b8}
+table.nt td.bad{background:#7f1d2d;color:#fff;font-weight:700;outline:1px solid #ff2d55}
+table.nt td .e{display:block;font-weight:400;font-size:10px;color:#fecaca}
+table.nt td.hi{background:#1f2a55} table.nt td.bad.hi{background:#7f1d2d}
+table.nt td.gl{border-left:2px solid #5b6aa8} table.nt td.gt{border-top:2px solid #5b6aa8}
+.diag{background:#2a1520;border:1px solid #7f1d2d;border-radius:10px;padding:8px 12px;margin:0 0 14px;font-size:13px;max-width:900px}
+.diag ul{margin:4px 0 4px 18px;padding:0} .diag pre{margin:4px 0 0;font:12px Consolas,monospace;white-space:pre-wrap;color:#fecaca}
+</style>
+</head>
+<body>
+<div class="bar">
+  <h1>SIMD processor viewer</h1>
+  <span id="conn">
+    <select id="port"></select>
+    <input id="baud" value="115200" size="7" title="baud rate">
+    <button id="bConnect" class="primary">Connect</button>
+  </span>
+  <button id="bOpen">Open log…</button><input id="file" type="file" accept=".txt,.log" hidden>
+  <button id="bSave">Save log</button>
+  <button id="bClear">Clear</button>
+  <span class="sp"></span>
+  <span class="seg" id="views" title="numbers or colours"><button data-v="n" class="on">numbers</button><button data-v="h">heatmap</button></span>
+  <span class="seg" id="modes" title="how values are shown">
+    <button data-m="s" class="on">signed</button><button data-m="u">unsigned</button>
+    <button data-m="h">hex</button><button data-m="q">Q1.15</button>
+  </span>
+  <label class="stat"><input type="checkbox" id="follow" checked> follow live</label>
+  <span class="stat" id="sum"></span>
+  <span class="stat" id="status">not connected</span>
+</div>
+<div class="main">
+  <aside id="side"></aside>
+  <section id="view"></section>
+</div>
+<div id="tip"></div>
+
+<script>
+"use strict";
+/* ============================================================================== parser */
+function newCase(){ return {name:null, status:'run', bad:0, checked:0, blocks:[], prog:null, notes:[]}; }
+function newTest(title){
+  const m = /TEST\s+(\d+)/.exec(title);
+  return {num:m ? +m[1] : 0, title, cases:[], pending:newCase(), notes:[], tiling:null};
+}
+class Parser{
+  constructor(){ this.tests=[]; this.t=null; this.blk=null; this.final=''; }
+  ensure(){ if(!this.t){ this.t=newTest('TEST 0: before the first test'); this.tests.push(this.t); } return this.t; }
+  feed(raw){
+    const line = raw.replace(/\r$/,'');
+    if(!line.startsWith('@')){
+      const s = line.trim();
+      if(/ALL TESTS PASSED|FAILED:/.test(s)){ this.final = s; return; }
+      if(!s || /^=+$/.test(s)) return;
+      const t = this.ensure(), p = t.pending;
+      if(s === t.title) return;                       // the human banner line repeats the @TEST title
+      (p.blocks.length || p.prog ? p.notes : t.notes).push(s);
+      return;
+    }
+    const sp = line.indexOf(' ');
+    const tag = sp<0 ? line : line.slice(0,sp), rest = sp<0 ? '' : line.slice(sp+1);
+    if(tag === '@TEST'){ this.t = newTest(rest); this.tests.push(this.t); this.blk=null; return; }
+    const t = this.ensure(), p = t.pending;
+    switch(tag){
+      case '@TILING': { const [rows,cols,k,tile] = rest.split(' ').map(Number); t.tiling={rows,cols,k,tile}; break; }
+      case '@BLOCK': {
+        const m = /^(\S+) (\d+) (\d+) (\d+) (.*)$/.exec(rest); if(!m) return;
+        this.blk = {role:m[1], rows:+m[2], cols:+m[3], pad:+m[4], title:m[5], vals:[]};
+        p.blocks.push(this.blk); break; }
+      case '@ROW': if(this.blk) for(const h of rest.split(' ')) if(h) this.blk.vals.push(parseInt(h,16)); break;
+      case '@PROGRAM': p.prog=[]; this.blk=null; break;
+      case '@I': if(p.prog) p.prog.push(parseInt(rest,16)>>>0); break;
+      case '@RESULT': {
+        const m = /^(PASS|FAIL) (\d+) (\d+) (.*)$/.exec(rest); if(!m) return;
+        p.status=m[1]; p.bad=+m[2]; p.checked=+m[3]; p.name=m[4];
+        t.cases.push(p); t.pending=newCase(); this.blk=null; break; }
+    }
+  }
+}
+
+/* ============================================================================== values */
+let MODE = 's';
+const sgn = v => v>=32768 ? v-65536 : v;
+function fmt(v, mode){
+  mode = mode || MODE;
+  if(v===undefined) return '';
+  switch(mode){
+    case 'u': return String(v);
+    case 's': return String(sgn(v));
+    case 'h': return v.toString(16).padStart(4,'0');
+    default:  return (sgn(v)/32768).toFixed(3);
+  }
+}
+const dimsOf = b => b.rows+' × '+b.cols+(b.pad?' (+'+b.pad+' pad)':'');
+const strideOf = b => b.cols+b.pad;
+const complete = b => b && b.vals.length === b.rows*strideOf(b);
+const h = (tag, attrs, ...kids) => {
+  const e = document.createElement(tag);
+  for(const k in (attrs||{})){ if(k==='class') e.className=attrs[k]; else if(k.startsWith('on')) e[k]=attrs[k]; else e.setAttribute(k,attrs[k]); }
+  for(const kid of kids.flat()) if(kid!==null && kid!==undefined) e.append(kid.nodeType ? kid : document.createTextNode(kid));
+  return e;
+};
+
+/* ============================================================================== drawing */
+const BASE=[30,41,59], POS=[56,189,248], NEG=[251,146,60];
+function ramp(t){
+  const a = Math.pow(Math.min(1,Math.abs(t)), 0.6), T = t>=0 ? POS : NEG;
+  const c = BASE.map((b,i)=>Math.round(b+(T[i]-b)*a));
+  return {css:'rgb('+c.join(',')+')', lum:(0.3*c[0]+0.59*c[1]+0.11*c[2])};
+}
+function pickCell(stride, maxW){ return Math.max(7, Math.min(46, Math.floor(maxW/stride))); }
+
+/* opt: cell, maxW, scale, marks(Set of idx), pair (other block, for the tooltip), grid, hi [r0,c0,h,w], mode */
+function drawBlock(cv, b, opt){
+  opt = opt||{};
+  const stride = strideOf(b), rows = b.rows;
+  const cell = opt.cell || pickCell(stride, opt.maxW || 520);
+  cv.width = stride*cell; cv.height = rows*cell;
+  const ctx = cv.getContext('2d');
+  let mx = opt.scale || 1;
+  if(!opt.scale) for(let r=0;r<rows;r++) for(let c=0;c<b.cols;c++){ const v=b.vals[r*stride+c]; if(v!==undefined) mx=Math.max(mx,Math.abs(sgn(v))); }
+  const mode = opt.mode || MODE;
+  const text = cell >= (mode==='q' ? 34 : 28);
+  ctx.font = Math.max(9,Math.min(14,cell/3.2))+'px Consolas,monospace';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  for(let r=0;r<rows;r++) for(let c=0;c<stride;c++){
+    const v = b.vals[r*stride+c], x=c*cell, y=r*cell;
+    let col = '#0e1428', fg='#cbd5e1';
+    if(v!==undefined){
+      if(c>=b.cols){ col='#3b4258'; }
+      else { const k=ramp(sgn(v)/mx); col=k.css; fg = k.lum>120 ? '#06101f' : '#e6ebff'; }
+    }
+    ctx.fillStyle=col; ctx.fillRect(x,y,cell-(cell>10?1:0),cell-(cell>10?1:0));
+    if(text && v!==undefined){ ctx.fillStyle=fg; ctx.fillText(c>=b.cols ? v.toString(16).padStart(4,'0') : fmt(v,mode), x+cell/2, y+cell/2); }
+  }
+  if(opt.grid){ ctx.strokeStyle='rgba(255,255,255,.55)'; ctx.lineWidth=1;
+    for(let g=opt.grid; g<b.cols; g+=opt.grid){ ctx.beginPath(); ctx.moveTo(g*cell+.5,0); ctx.lineTo(g*cell+.5,cv.height); ctx.stroke(); }
+    for(let g=opt.grid; g<rows; g+=opt.grid){ ctx.beginPath(); ctx.moveTo(0,g*cell+.5); ctx.lineTo(cv.width,g*cell+.5); ctx.stroke(); } }
+  if(opt.marks){ ctx.strokeStyle='#ff2d55'; ctx.lineWidth=Math.max(1.5,Math.min(3,cell/8));
+    for(const i of opt.marks){ const r=Math.floor(i/stride), c=i%stride; ctx.strokeRect(c*cell+1,r*cell+1,cell-2,cell-2); } }
+  if(opt.hi){ const [r0,c0,hh,ww]=opt.hi; ctx.strokeStyle='#fff'; ctx.lineWidth=3; ctx.strokeRect(c0*cell+1.5,r0*cell+1.5,ww*cell-3,hh*cell-3); }
+  cv.onmousemove = ev => {
+    const rc = cv.getBoundingClientRect(), sx = cv.width/rc.width;
+    const c = Math.floor((ev.clientX-rc.left)*sx/cell), r = Math.floor((ev.clientY-rc.top)*sx/cell);
+    if(r<0||c<0||r>=rows||c>=stride){ tip(null); return; }
+    const v = b.vals[r*stride+c]; if(v===undefined){ tip(null); return; }
+    let s = b.title+'\n['+r+','+(c>=b.cols?'pad '+(c-b.cols):c)+']  hex 0x'+v.toString(16).padStart(4,'0')+'\nunsigned '+v+'\nsigned   '+sgn(v)+'\nQ1.15    '+(sgn(v)/32768).toFixed(5);
+    if(opt.pair && opt.pair.vals[r*stride+c]!==undefined){ const w=opt.pair.vals[r*stride+c]; s+='\n— expected: '+sgn(w)+'  (0x'+w.toString(16).padStart(4,'0')+')'+(w===v?'  ✔':'  ✘  diff '+sgn((v-w)&0xFFFF)); }
+    tip(ev, s);
+  };
+  cv.onmouseleave = () => tip(null);
+}
+function tip(ev, s){
+  const t = document.getElementById('tip');
+  if(!ev){ t.style.display='none'; return; }
+  t.textContent=s; t.style.display='block';
+  t.style.left=Math.min(innerWidth-260, ev.clientX+14)+'px'; t.style.top=Math.min(innerHeight-140, ev.clientY+14)+'px';
+}
+
+let VIEW = 'n';                                  // 'n' = numbers, 'h' = heatmap
+
+/* the values as a table; a wrong value shows the expected one under it */
+function numTable(b, opt){
+  opt = opt||{};
+  const stride = strideOf(b), mode = opt.mode || MODE;
+  const tbl = h('table',{class:'nt'});
+  const head = h('tr',{}, h('th',{},''));
+  for(let c=0;c<stride;c++) head.append(h('th',{}, c>=b.cols ? 'pad' : c));
+  tbl.append(head);
+  for(let r=0;r<b.rows;r++){
+    const tr = h('tr',{}, h('th',{}, r));
+    for(let c=0;c<stride;c++){
+      const i = r*stride+c, v = b.vals[i], bad = opt.marks && opt.marks.has(i);
+      let cls = c>=b.cols ? 'pad' : (v!==undefined && sgn(v)<0 ? 'neg' : 'pos');
+      if(bad) cls += ' bad';
+      if(opt.hi && r>=opt.hi[0] && r<opt.hi[0]+opt.hi[2] && c>=opt.hi[1] && c<opt.hi[1]+opt.hi[3]) cls += ' hi';
+      if(opt.grid && c>0 && c%opt.grid===0) cls += ' gl';
+      if(opt.grid && r>0 && r%opt.grid===0) cls += ' gt';
+      const td = h('td',{class:cls}, v===undefined ? '' : (c>=b.cols ? v.toString(16).padStart(4,'0') : fmt(v,mode)));
+      if(v!==undefined){
+        td.title = '['+r+','+(c>=b.cols?'pad':c)+']  0x'+v.toString(16).padStart(4,'0')+'  unsigned '+v+'  signed '+sgn(v)+'  Q1.15 '+(sgn(v)/32768).toFixed(5);
+        if(bad && opt.pair && opt.pair.vals[i]!==undefined){
+          const w = opt.pair.vals[i];
+          td.append(h('span',{class:'e'}, 'exp '+(c>=b.cols ? w.toString(16).padStart(4,'0') : fmt(w,mode))));
+          td.title += '\nexpected '+sgn(w)+' (0x'+w.toString(16).padStart(4,'0')+'), difference '+sgn((v-w)&0xFFFF);
+        }
+      }
+      tr.append(td);
+    }
+    tbl.append(tr);
+  }
+  return h('div',{class:'scroll',style:'max-height:'+(opt.maxH||460)+'px'}, tbl);
+}
+
+function card(b, opt, extra){
+  const hd = h('div',{class:'hd'}, h('span',{class:'badge '+(opt&&opt.badge||b.role)}, opt&&opt.badge||b.role),
+               h('span',{class:'ttl'}, b.title), h('span',{class:'dim'}, dimsOf(b)), extra||null);
+  let body;
+  if(VIEW==='n') body = numTable(b, opt);
+  else { body = h('canvas'); requestAnimationFrame(()=>drawBlock(body,b,opt)); }
+  const c = h('div',{class:'card'}, hd, body);
+  if(!complete(b)) hd.append(h('span',{class:'bad'}, ' (receiving '+b.vals.length+'/'+b.rows*strideOf(b)+')'));
+  return c;
+}
+
+/* what the wrong values look like: a few hints for the reason */
+function diagnose(hw, ex){
+  const n = Math.min(hw.vals.length, ex.vals.length), st = strideOf(hw);
+  let bad=0, beef=0, zero=0, small=0, maxd=0; const first=[], rows=new Set(), cols=new Set();
+  for(let i=0;i<n;i++){
+    const a=hw.vals[i], e=ex.vals[i]; if(a===e) continue;
+    bad++; if(a===0xBEEF) beef++; if(a===0) zero++;
+    const d = sgn((a-e)&0xFFFF); if(Math.abs(d)<=2) small++; maxd = Math.max(maxd, Math.abs(d));
+    rows.add(Math.floor(i/st)); cols.add(i%st);
+    if(first.length<10) first.push('['+Math.floor(i/st)+','+(i%st)+']  hardware '+sgn(a)+'   expected '+sgn(e)+'   difference '+d);
+  }
+  const hints=[];
+  if(bad && beef===bad) hints.push('every wrong value is still 0xBEEF, the marker the firmware wrote before the run: the hardware wrote nothing there (store did not happen, wrong DDR address, or the cache was not invalidated).');
+  else if(beef) hints.push(beef+' wrong values are still 0xBEEF (never written).');
+  if(bad && zero===bad) hints.push('every wrong value is 0.');
+  if(bad && small===bad) hints.push('all differences are within ±2 LSB: the narrowing / rounding differs from the reference, not the data path.');
+  else if(bad && beef!==bad && maxd>=1024) hints.push('differences are large (up to '+maxd+'): wrong operands or a wrong accumulation, not a rounding effect.');
+  const list = s => { const a=[...s].sort((x,y)=>x-y); return a.length>8 ? a.slice(0,8).join(', ')+' …' : a.join(', '); };
+  if(bad && rows.size<hw.rows) hints.push('wrong values only in row(s) '+list(rows)+' ('+rows.size+' of '+hw.rows+' rows).');
+  if(bad && cols.size<st)      hints.push('wrong values only in column(s) '+list(cols)+' ('+cols.size+' of '+st+').');
+  return {bad, n, maxd, hints, first};
+}
+function diagPanel(hw, ex){
+  const d = diagnose(hw, ex);
+  if(!d.bad) return null;
+  return h('div',{class:'diag'}, h('b',{}, 'Why different? '+d.bad+' of '+d.n+' values differ, largest difference '+d.maxd),
+    d.hints.length ? h('ul',{}, d.hints.map(t=>h('li',{},t))) : null,
+    h('pre',{}, d.first.join('\n')+(d.bad>d.first.length?'\n… '+(d.bad-d.first.length)+' more':'')));
+}
+
+/* marks of hw against exp (every element, padding lanes included) */
+function compareBlocks(hw, ex){
+  const marks = new Set(); const n = Math.min(hw.vals.length, ex.vals.length);
+  for(let i=0;i<n;i++) if(hw.vals[i]!==ex.vals[i]) marks.add(i);
+  return marks;
+}
+function diffBlock(hw, ex){
+  const n = Math.min(hw.vals.length, ex.vals.length);
+  return {role:'diff', rows:hw.rows, cols:hw.cols, pad:hw.pad, title:'hardware − expected', vals:Array.from({length:n},(_,i)=>(hw.vals[i]-ex.vals[i])&0xFFFF)};
+}
+/* pair every hw block with the first unused exp block of the same shape */
+function pairUp(blocks){
+  const used = new Set(), pairs = new Map();
+  blocks.forEach((b,i)=>{
+    if(b.role!=='hw') return;
+    const j = blocks.findIndex((e,k)=>e.role==='exp' && !used.has(k) && e.rows===b.rows && e.cols===b.cols && e.pad===b.pad);
+    if(j>=0){ used.add(j); pairs.set(i,j); }
+  });
+  return pairs;
+}
+
+/* ============================================================================== program view */
+const OPN = {0:'VADD',1:'VSUB',2:'MADD',3:'MSUB',4:'MMUL',5:'VMUL',6:'VDOT'};
+const POOLS = ['output buffer','pool A','pool B','illegal pool 3'];
+const hx = (v,n) => '0x'+v.toString(16).padStart(n,'0');
+function disasm(w){
+  const op = w>>>27, d=(w>>>22)&31, x = w&0x3FFFFF;
+  if(op in OPN){ const a=(w>>>17)&31, b=(w>>>12)&31, sc=(w>>>11)&1;
+    return ['comp', OPN[op]+(sc?'.S':''), 'd'+d+' = d'+a+(sc?' (scalar)':'')+' ∘ d'+b]; }
+  switch(op){
+    case 0x10: return ['set','SET_DDR_HI','d'+d+'.ddr[31:16] = '+hx(x&0xFFFF,4)];
+    case 0x11: return ['set','SET_DDR_LO','d'+d+'.ddr[15:0] = '+hx(x&0xFFFF,4)];
+    case 0x12: return ['set','SET_LBASE','d'+d+' at word '+(x&0xFFFF)+', result goes to '+POOLS[(x>>>16)&3]];
+    case 0x13: return ['set','SET_STRIDE','d'+d+'.stride = '+x+' words'+(x?'':' (contiguous)')];
+    case 0x14: return ['set','SET_SHAPE','d'+d+'.shape = '+((x>>>11)&0x7FF)+' × '+(x&0x7FF)];
+    case 0x18: return ['load','VLOAD','d'+d+' → pool '+(((x>>>20)&1)?'B':'A')];
+    case 0x19: return ['load','VLOAD_PAIR','d'+d+' → pool A,  d'+((w>>>17)&31)+' → pool B'];
+    case 0x1A: return ['store','VSTORE','d'+d+' → DRAM'];
+    case 0x1D: return ['ctl','WAIT','d'+d+((x>>>21)&1?' (until idle)':'')];
+    case 0x1E: return ['ctl','JUMP', 'to instruction '+(w&0x3FF)+(((w>>>26)&1)?', wait: finish, raise DONE, wait for GO':'')];
+    default:   return ['bad','??','unknown opcode '+op.toString(2).padStart(5,'0')];
+  }
+}
+function progTable(prog){
+  if(!prog) return h('div',{class:'note'},'This case did not print a program.');
+  const t = h('table',{class:'prog'});
+  prog.forEach((w,i)=>{ const [k,m,o]=disasm(w); t.append(h('tr',{class:k}, h('td',{class:'i'},i), h('td',{class:'h'},hx(w,8)), h('td',{class:'m'},m), h('td',{},o))); });
+  return t;
+}
+
+/* ============================================================================== state */
+let P = new Parser();
+const SEL = {test:null, case:null, tab:'data', tile:[0,0]};
+let FOLLOW = true, lines = [], next = 0, dirty = true;
+
+function stat(t){
+  let pass=0, fail=0;
+  for(const c of t.cases) c.status==='PASS' ? pass++ : fail++;
+  return {pass, fail, run:(t.pending.blocks.length||t.pending.prog)?1:0};
+}
+function pill(s){ return h('span',{class:'pill '+s.cls}, s.txt); }
+function testPill(t){
+  const s=stat(t);
+  if(s.fail) return pill({cls:'FAIL',txt:s.fail+' FAIL'});
+  if(s.pass) return pill({cls:'PASS',txt:s.pass+' PASS'});
+  return pill({cls:'none',txt:'…'});
+}
+
+/* ============================================================================== side bar */
+function renderSide(){
+  const side = document.getElementById('side'); side.innerHTML='';
+  if(!P.tests.length){ side.append(h('div',{class:'note'},'No test yet.')); return; }
+  for(const t of P.tests){
+    const sel = SEL.test===t;
+    const cs = h('div',{class:'cs'});
+    if(t.tiling) cs.append(h('div',{class:'c'+(sel&&SEL.case==='explorer'?' sel':''), onclick:()=>pick(t,'explorer')}, h('span',{class:'n'},'▦ Tile explorer')));
+    const list = t.cases.slice(); if(t.pending.blocks.length||t.pending.prog) list.push(t.pending);
+    for(const c of list){
+      const name = c.name || 'running …';
+      cs.append(h('div',{class:'c'+(sel&&SEL.case===c?' sel':''), onclick:()=>pick(t,c)},
+        h('span',{class:'pill '+(c.name?c.status:'run')}, c.name?c.status:'…'), h('span',{class:'n',title:name}, name)));
+    }
+    side.append(h('div',{class:'t'+(sel?' sel':'')},
+      h('div',{class:'th', onclick:()=>pick(t,null)}, testPill(t), h('span',{}, t.title)),
+      sel ? cs : null));
+  }
+  if(P.final) side.append(h('div',{class:'note',style:'margin-top:10px'}, P.final));
+}
+function pick(t, c){
+  FOLLOW=false; document.getElementById('follow').checked=false;
+  select(t, c);
+}
+function select(t, c){
+  SEL.test=t;
+  if(c===null) c = t.tiling ? 'explorer' : (t.cases[0] || t.pending);
+  SEL.case=c; dirty=true; render();
+}
+
+/* ============================================================================== main view */
+function renderView(){
+  const v = document.getElementById('view'); v.innerHTML='';
+  const t = SEL.test;
+  if(!t){ v.append(h('div',{class:'empty'}, h('h2',{},'Waiting for data'),
+    'Connect to the board (the program prints on the UART), or open a saved log. ',
+    'Every test shows its inputs, the program that ran, the hardware result and the expected result.')); return; }
+  v.append(h('h2',{}, t.title));
+  for(const n of t.notes) v.append(h('div',{class:'note'}, n));
+  if(SEL.case==='explorer'){ renderExplorer(v,t); return; }
+  const c = SEL.case; if(!c) return;
+  v.append(h('div',{style:'margin:8px 0'}, h('span',{class:'pill '+(c.name?c.status:'run')}, c.name?c.status:'running'), ' ',
+    h('b',{}, c.name || 'running …'), c.name&&c.checked ? h('span',{class:'dim'}, '  '+c.bad+' wrong of '+c.checked+' checked') : null));
+  const tabs = h('div',{class:'tabs'});
+  for(const [k,l] of [['data','Data'],['prog','Program ('+(c.prog?c.prog.length:0)+')'],['notes','Notes']])
+    tabs.append(h('button',{class:SEL.tab===k?'on':'', onclick:()=>{SEL.tab=k; renderView();}}, l));
+  v.append(tabs);
+  if(SEL.tab==='prog'){ v.append(progTable(c.prog)); return; }
+  if(SEL.tab==='notes'){ v.append(h('pre',{class:'log'}, c.notes.join('\n')||'(no extra text)')); return; }
+  renderCaseData(v, c);
+}
+
+function renderCaseData(v, c){
+  const bl = c.blocks, pairs = pairUp(bl), shown = new Set();
+  const legend = h('div',{class:'legend'},
+    h('span',{}, h('span',{class:'sw',style:'background:rgb(56,189,248)'}),'positive'),
+    h('span',{}, h('span',{class:'sw',style:'background:rgb(251,146,60)'}),'negative'),
+    h('span',{}, h('span',{class:'sw',style:'background:#3b4258'}),'padding lane (hex)'),
+    h('span',{}, h('span',{class:'sw',style:'outline:2px solid #ff2d55;background:transparent'}),'hardware ≠ expected'),
+    h('span',{},'hover a cell for the exact value'));
+  v.append(legend);
+  const ins = bl.filter(b=>b.role==='in');
+  if(ins.length){ v.append(h('h3',{},'Inputs')); v.append(h('div',{class:'cards'}, ins.map(b=>card(b,{maxW:460})))); }
+  const mids = bl.filter(b=>b.role==='mid');
+  if(mids.length){ v.append(h('h3',{},'Intermediate (not read back)')); v.append(h('div',{class:'cards'}, mids.map(b=>card(b,{maxW:460})))); }
+  let first = true;
+  bl.forEach((b,i)=>{
+    if(b.role!=='hw') return;
+    if(first){ v.append(h('h3',{},'Result: hardware vs expected')); first=false; }
+    const j = pairs.get(i), ex = j!==undefined ? bl[j] : null;
+    const row = h('div',{class:'cards',style:'margin-bottom:14px'});
+    if(ex){
+      const marks = compareBlocks(b, ex), scale = Math.max(1, ...b.vals.map(x=>Math.abs(sgn(x))), ...ex.vals.map(x=>Math.abs(sgn(x))));
+      const ok = marks.size===0 && b.vals.length===ex.vals.length;
+      row.append(card(b,{maxW:430, marks, pair:ex, scale}, h('span',{class:ok?'ok':'bad'}, ok?'✔ matches':'✘ '+marks.size+' differ')));
+      row.append(card(ex,{maxW:430, scale}));
+      if(marks.size) row.append(card(diffBlock(b,ex),{maxW:430, mode:'s', badge:'diff'}));
+      shown.add(j);
+      v.append(row);
+      const dp = diagPanel(b, ex); if(dp) v.append(dp);
+      return;
+    } else row.append(card(b,{maxW:460}));
+    v.append(row);
+  });
+  const rest = bl.filter((b,i)=>b.role==='exp' && !shown.has(i) || b.role==='exact');
+  if(rest.length){ v.append(h('h3',{},'Other references')); v.append(h('div',{class:'cards'}, rest.map(b=>card(b,{maxW:460})))); }
+  if(!bl.length) v.append(h('div',{class:'note'},'This case printed no data blocks (only a result line).'));
+  if(c.notes.length) v.append(h('details',{}, h('summary',{},'extra text of this case'), h('pre',{class:'log'}, c.notes.join('\n'))));
+}
+
+/* ============================================================================== tile explorer (test 15) */
+function sliceBlock(b, r0, c0, n, title, role){
+  const s = strideOf(b), vals=[];
+  for(let r=0;r<n;r++) for(let c=0;c<n;c++) vals.push(b.vals[(r0+r)*s+c0+c]);
+  return {role:role||b.role, rows:n, cols:n, pad:0, title, vals};
+}
+function mm16(a, b, n){
+  const out = new Array(n*n);
+  for(let i=0;i<n;i++) for(let j=0;j<n;j++){
+    let s=0; for(let k=0;k<n;k++) s += sgn(a.vals[i*n+k])*sgn(b.vals[k*n+j]);
+    out[i*n+j] = Math.floor((s+16384)/32768) & 0xFFFF;          // round half up, keep 16 bits (what the DPU does)
+  }
+  return {role:'mid', rows:n, cols:n, pad:0, vals:out};
+}
+const add16 = (x,y) => ({role:'mid', rows:x.rows, cols:x.cols, pad:0, vals:x.vals.map((v,i)=>(v+y.vals[i])&0xFFFF)});
+const named = (b,title,role) => Object.assign({}, b, {title, role:role||b.role});
+
+function renderExplorer(v, t){
+  const T = t.tiling, n = T.rows/T.tile, ts = T.tile;
+  const fin = t.cases.find(c=>c.name && c.name.startsWith('whole'));
+  const src = fin ? fin.blocks : t.pending.blocks;
+  const ins = src.filter(b=>b.role==='in');
+  const A = ins[0], B = ins[1], Chw = src.find(b=>b.role==='hw'), Cex = src.find(b=>b.role==='exp'), Cxa = src.find(b=>b.role==='exact');
+  const tileCase = (i,j) => t.cases.find(c=>c.name==='tile ('+i+','+j+')');
+
+  v.append(h('div',{class:'note'}, 'C = A × B is cut into '+n+' × '+n+' tiles of '+ts+' × '+ts+'. Click a tile to see how the hardware computed it.'));
+  v.append(h('h3',{},'Tiles of C (result of each tile program)'));
+  const g = h('div',{class:'grid',style:'grid-template-columns:repeat('+n+',minmax(86px,110px));width:max-content'});
+  for(let i=0;i<n;i++) for(let j=0;j<n;j++){
+    const c = tileCase(i,j), s = c ? c.status : 'none';
+    g.append(h('div',{class:'tile '+s+(SEL.tile[0]===i&&SEL.tile[1]===j?' sel':''), onclick:()=>{SEL.tile=[i,j]; renderView();}},
+      'C('+i+','+j+')', h('div',{style:'font-size:11px;font-weight:400'}, c ? (c.status==='PASS'?'PASS':c.bad+' wrong') : 'waiting')));
+  }
+  v.append(g);
+  const wh = fin;
+  if(wh) v.append(h('div',{style:'margin:10px 0'}, h('span',{class:'pill '+wh.status}, wh.status), ' whole 64 × 64 result: '+wh.bad+' wrong of '+wh.checked));
+
+  if(!(complete(A)&&complete(B))){
+    v.append(h('div',{class:'note',style:'margin-top:14px'}, 'The matrices are printed after the last tile; they will appear here when they have arrived (the UART is slow: about 10 s).'));
+    return;
+  }
+  const [ti,tj] = SEL.tile, show = {mode:MODE};
+
+  v.append(h('h3',{},'Whole matrices (white box = selected tile)'));
+  const whole = h('div',{class:'cards'});
+  const hi = (ti,tj) => [ti*ts, tj*ts, ts, ts];
+  whole.append(card(A,   {cell:6, grid:ts, hi:[ti*ts,0,ts,T.cols], badge:'in', maxH:380}, h('span',{class:'dim'},'row block i='+ti)));
+  whole.append(card(B,   {cell:6, grid:ts, hi:[0,tj*ts,T.rows,ts], badge:'in', maxH:380}, h('span',{class:'dim'},'column block j='+tj)));
+  if(complete(Chw)){
+    const marks = complete(Cex) ? compareBlocks(Chw,Cex) : null;
+    whole.append(card(Chw,{cell:6, grid:ts, hi:hi(ti,tj), marks, pair:Cex, maxH:380},
+      marks ? h('span',{class:marks.size?'bad':'ok'}, marks.size?'✘ '+marks.size+' differ':'✔ matches expected') : null));
+  }
+  v.append(whole);
+
+  const At=[], Bt=[], P=[];
+  for(let k=0;k<n;k++){
+    At.push(sliceBlock(A, ti*ts, k*ts, ts, 'A('+ti+','+k+')', 'in'));
+    Bt.push(sliceBlock(B, k*ts, tj*ts, ts, 'B('+k+','+tj+')', 'in'));
+    P.push(named(mm16(At[k],Bt[k],ts), 'P'+k+' = A('+ti+','+k+') × B('+k+','+tj+')', 'mid'));
+  }
+  const cell = 9, mini = (b,extra)=>card(b,Object.assign({cell, mode:MODE},extra||{}));
+  const op = s => h('div',{class:'op'}, s);
+
+  v.append(h('div',{class:'step'}, h('h4',{},'1 · Load: 4 tiles of A and 4 tiles of B (strided DMA, one transaction per tile row)'),
+    h('div',{class:'why'},'A(i,k) goes to pool A word 64·k and B(k,j) to pool B word 64·k. SET_STRIDE = 16 words cuts the tile out of the 64-element rows.'),
+    h('div',{class:'row'}, At.map(b=>mini(b))), h('div',{class:'row',style:'margin-top:10px'}, Bt.map(b=>mini(b)))));
+
+  v.append(h('div',{class:'step'}, h('h4',{},'2 · MMUL: four partial products, each rounded to 16 bits'),
+    h('div',{class:'why'},'The DPU keeps 48-bit accumulators inside one MMUL, but the result of a K chunk is narrowed (Q1.15, round half up) when it is written into pool A / B.'),
+    h('div',{class:'row'}, P.map(b=>mini(b,{badge:'mid'})))));
+
+  const S1 = named(add16(P[0],P[1]),'S1 = P0 + P1','mid'), S2 = named(add16(S1,P[2]),'S2 = S1 + P2','mid'), F = named(add16(S2,P[3]),'F = S2 + P3','mid');
+  v.append(h('div',{class:'step'}, h('h4',{},'3 · MADD chain: add the partial results (16-bit wrap), kept in pool A / B'),
+    h('div',{class:'row'}, mini(P[0]), op('+'), mini(P[1]), op('='), mini(S1), op('+'), mini(P[2]), op('='), mini(S2), op('+'), mini(P[3]), op('='), mini(F,{badge:'mid'}))));
+
+  const hwT = complete(Chw) ? sliceBlock(Chw, ti*ts, tj*ts, ts, 'hardware C('+ti+','+tj+')', 'hw') : null;
+  const exT = complete(Cex) ? sliceBlock(Cex, ti*ts, tj*ts, ts, 'expected C('+ti+','+tj+')', 'exp') : null;
+  const xaT = complete(Cxa) ? sliceBlock(Cxa, ti*ts, tj*ts, ts, 'one-rounding reference', 'exact') : null;
+  const res = h('div',{class:'row'});
+  const big = {cell:16};
+  if(hwT){ const marks = exT ? compareBlocks(hwT,exT) : null;
+    res.append(card(hwT, Object.assign({marks,pair:exT},big), marks?h('span',{class:marks.size?'bad':'ok'},marks.size?'✘ '+marks.size+' differ':'✔ matches expected'):null)); }
+  if(exT) res.append(card(exT, big));
+  const modelOk = exT && F.vals.every((x,i)=>x===exT.vals[i]);
+  if(xaT) res.append(card(xaT, big));
+  if(hwT && xaT) res.append(card(diffBlock(hwT,xaT), Object.assign({mode:'s',badge:'diff'},big, {})));
+  const tileDiag = (hwT && exT) ? diagPanel(hwT, exT) : null;
+  v.append(h('div',{class:'step'}, h('h4',{},'4 · Store: the output buffer goes back to DRAM, strided into C('+ti+','+tj+')'),
+    h('div',{class:'why'}, (exT? 'The model above (S chain) '+(modelOk?'equals':'does NOT equal')+' the firmware reference. ' : '')+
+      'The last card is hardware − one-rounding reference: the few LSB that come from rounding every K chunk separately.'), res, tileDiag));
+
+  const tc = tileCase(ti,tj);
+  if(tc && tc.prog) v.append(h('details',{}, h('summary',{},'program of this tile ('+tc.prog.length+' instructions)'), progTable(tc.prog)));
+}
+
+/* ============================================================================== glue */
+let renderQueued = false;
+function render(){
+  if(renderQueued) return; renderQueued = true;
+  requestAnimationFrame(()=>{ renderQueued=false; renderSide(); if(dirty){ renderView(); dirty=false; } updateSummary(); });
+}
+function updateSummary(){
+  let pass=0, fail=0;
+  for(const t of P.tests) for(const c of t.cases) c.status==='PASS' ? pass++ : fail++;
+  const s = document.getElementById('sum'); s.textContent = pass+' pass / '+fail+' fail';
+  s.style.color = fail ? 'var(--fail)' : (pass ? 'var(--pass)' : '');
+}
+function feedLines(arr){
+  let changed=false;
+  for(const l of arr){ lines.push(l); P.feed(l); changed=true; }
+  if(!changed) return;
+  if(FOLLOW && P.tests.length){
+    const t = P.tests[P.tests.length-1];
+    const c = t.tiling ? 'explorer' : ((t.pending.blocks.length||t.pending.prog) ? t.pending : (t.cases[t.cases.length-1] || t.pending));
+    const changedSel = SEL.test!==t || SEL.case!==c;
+    SEL.test=t; SEL.case=c; if(changedSel || SEL.case===t.pending || c==='explorer') dirty=true;
+  } else if(SEL.test && (SEL.case===SEL.test.pending || SEL.case==='explorer')) dirty=true;
+  if(!SEL.test && P.tests.length){ SEL.test=P.tests[0]; SEL.case=P.tests[0].tiling?'explorer':(P.tests[0].cases[0]||P.tests[0].pending); dirty=true; }
+  render();
+}
+function resetAll(){ P=new Parser(); lines=[]; next=0; SEL.test=null; SEL.case=null; dirty=true; render(); }
+
+async function api(path){ const r = await fetch(path); return r.json(); }
+async function poll(){
+  try{
+    const d = await api('/api/lines?from='+next);
+    next = d.next;
+    document.getElementById('status').textContent = d.status;
+    document.getElementById('bConnect').textContent = d.connected ? 'Disconnect' : 'Connect';
+    if(d.lines.length) feedLines(d.lines);
+  }catch(e){ /* page opened without the server (file://) */ }
+  setTimeout(poll, 400);
+}
+async function loadPorts(){
+  const sel = document.getElementById('port');
+  try{
+    const d = await api('/api/ports');
+    sel.innerHTML=''; for(const p of d.ports) sel.append(h('option',{value:p.device}, p.device+'  '+p.description));
+    if(!d.ports.length) sel.append(h('option',{value:''}, d.pyserial?'(no port found)':'pip install pyserial'));
+  }catch(e){ document.getElementById('conn').style.display='none'; document.getElementById('status').textContent='log viewer only (start sw/simd_viewer.py to read the board)'; }
+}
+document.getElementById('bConnect').onclick = async () => {
+  const b = document.getElementById('bConnect');
+  if(b.textContent==='Disconnect'){ await api('/api/disconnect'); return; }
+  resetAll(); await api('/api/clear');
+  FOLLOW=true; document.getElementById('follow').checked=true;
+  await api('/api/connect?port='+encodeURIComponent(document.getElementById('port').value)+'&baud='+document.getElementById('baud').value);
+};
+document.getElementById('bClear').onclick = async () => { resetAll(); try{ await api('/api/clear'); }catch(e){} };
+document.getElementById('bOpen').onclick = () => document.getElementById('file').click();
+document.getElementById('file').onchange = async ev => {
+  const f = ev.target.files[0]; if(!f) return;
+  const text = await f.text(); resetAll(); FOLLOW=false; document.getElementById('follow').checked=false;
+  feedLines(text.split('\n'));
+  if(P.tests.length) select(P.tests[0], null);
+  document.getElementById('status').textContent = 'log: '+f.name; ev.target.value='';
+};
+document.getElementById('bSave').onclick = () => {
+  const a = h('a',{href:URL.createObjectURL(new Blob([lines.join('\n')+'\n'],{type:'text/plain'})), download:'simd_run.log'}); a.click();
+};
+document.getElementById('follow').onchange = e => { FOLLOW = e.target.checked; };
+document.querySelectorAll('#modes button').forEach(b => b.onclick = () => {
+  MODE = b.dataset.m; document.querySelectorAll('#modes button').forEach(x=>x.classList.toggle('on',x===b)); dirty=true; render();
+});
+document.querySelectorAll('#views button').forEach(b => b.onclick = () => {
+  VIEW = b.dataset.v; document.querySelectorAll('#views button').forEach(x=>x.classList.toggle('on',x===b)); dirty=true; render();
+});
+loadPorts(); poll(); render();
+</script>
+</body>
+</html>

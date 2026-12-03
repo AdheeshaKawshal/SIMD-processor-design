@@ -14,8 +14,9 @@
 //              A padding lane (lane_ok = 0) gives 0, whatever the operation.
 //              alu_out is the lane of a result word:
 //                  ADD / SUB   the low LANE_W bits of alu_res
-//                  MUL         the product with its low FRAC_BITS bits dropped, then the low LANE_W bits
-//                              (the same truncation as the dot product; FRAC_BITS = 0: low bits of the product)
+//                  MUL         (product + RND) with its low FRAC_BITS bits dropped, then the low LANE_W bits
+//                              (the same narrowing as the dot product; FRAC_BITS = 0: low bits of the product)
+//              RND = 0.5 of the dropped bits = 1 << (FRAC_BITS - 1) when ROUND_EN = 1 (round half up), else 0.
 //
 //   accumulator   written only when the controller triggers it:
 //                  acc_load   acc <= alu_res            (first product of a dot product, a reduction level)
@@ -25,8 +26,9 @@
 //////////////////////////////////////////////////////////////////////////////////
 module dpu_pe #(
     parameter LANE_W = 16,
-    parameter ACC_W  = 2 * LANE_W,
-    parameter FRAC_BITS = 15             // element-wise multiply: low bits dropped from the product
+    parameter ACC_W  = 3 * LANE_W,       // accumulator width (48 for 16-bit lanes: guard bits for long sums)
+    parameter FRAC_BITS = 15,            // fraction bits n of the Qm.n format (m = LANE_W - n): dropped from the product
+    parameter ROUND_EN  = 1              // 1: add 0.5 (1 << (FRAC_BITS-1)) before the shift (round half up)
 )(
     input  logic                     clk,
     input  logic                     rst_n,
@@ -76,7 +78,12 @@ module dpu_pe #(
         if (!(lane_ok || red_en)) alu_res = '0;                 // padding lane
     end
 
-    wire signed [ACC_W-1:0] mul_shr = alu_res >>> FRAC_BITS;     // product with its low bits dropped
+    // rounding constant: 0.5 of the dropped bits (0 when rounding is off or nothing is dropped)
+    localparam integer RND_SH = (FRAC_BITS > 0) ? FRAC_BITS - 1 : 0;
+    localparam logic signed [ACC_W-1:0] RND = ((ROUND_EN != 0) && (FRAC_BITS > 0)) ? ({{(ACC_W-1){1'b0}}, 1'b1} << RND_SH)
+                                                                                    : {ACC_W{1'b0}};
+
+    wire signed [ACC_W-1:0] mul_shr = (alu_res + RND) >>> FRAC_BITS;   // add 0.5, then drop the low bits
 
     assign alu_out = (alu_op == ALU_MUL) ? mul_shr[LANE_W-1:0] : alu_res[LANE_W-1:0];
 

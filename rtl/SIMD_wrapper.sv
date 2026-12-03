@@ -1,45 +1,10 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Module Name: SIMD_wrapper
-//
-// AXI4-Lite SLAVE (software-facing) with an instruction memory and a few
-// processor CSRs. Software writes a program, sets PROC_INST_COUNT and
-// PROC_CTRL.START; from then on everything is driven by the instructions:
-//   - decoder : fetches and decodes the program
-//   - AGU     : descriptor table (DRAM address, shape, pool, BRAM slot) + DMA issue engine
-//   - three AXI4-Lite MASTER ports that program the "register mode" DMA
-//     controllers (e.g. Xilinx AXI DMA in Register Direct Mode)
-//   - memory_design: input_buffer A / input_buffer B / output_buffer and their
-//     AXI4-Stream ports (MM2S / S2MM data side of the same DMA controllers)
-//   - DFU     : compute address generator, runs VADD / VSUB dst,srcA,srcB on the
-//               descriptors independently of the load/store engine
-//   - DPU     : four processing elements (16-bit lanes), out = A (op) B
-//
-// There are no software-written DMA address / length / start registers: the
-// DRAM address and size of every transfer come from the descriptors that the
-// SET_* instructions fill in, and VLOAD / VLOAD_PAIR / VSTORE start the DMAs.
-//
-// Data flow of a typical program:
-//   1. VLOAD_PAIR dA,dB -> AGU latches both descriptors, starts input DMA A and B
-//   2. VADD dr,dA,dB    -> once both loads are done the DFU/DPU compute dA + dB into
-//                          the output buffer slot of dr
-//   3. VSTORE dr        -> after the compute is done, that slot drains to the
-//                          write DMA, which stores it at the descriptor's address
-//
-// Address map (16-bit byte address, 32-bit word accesses):
-//   0x0000-0x07FF  CSR block          (addr[15:11] == 0, word index = addr[10:2])
-//   0x0800-...     Instruction memory (addr[15:11] == 1, INSTRUCTION_COUNT words,
-//                                      instruction i at 0x800 + 4*i)
-//   0x1000-0xFFFF  reserved for future blocks (reads return 0, writes ignored)
-//
-// CSR block (byte offsets), debug registers, all read-only:
-//   0x24  RD_DMA_SR / 0x28 WR_DMA_SR / 0x30 RDB_DMA_SR  raw status of the DMA IPs
-//   0x2C  DEBUG_STATUS    handshake / FSM snapshot
-//   0x40..0x5C  RX_CAPTURE[0..7]  low 32 bits of the first 8 beats of input A
-//                                 (cleared when a load of channel A starts)
-//
 // Instruction processor CSRs (run the program stored in instruction memory):
-//   0x80  PROC_CTRL        bit0 = START, bit3 = CLR_ERR (both self-clearing, write 1)
+//   0x80  PROC_CTRL        bit0 = START, bit1 = GO, bit3 = CLR_ERR (all self-clearing, write 1)
+//                          GO releases a JUMP with the wait bit (sticky until consumed; ignored while idle);
+//                          the GO write clears DONE on the same clock edge
 //   0x84  PROC_STATUS      bit0=IDLE, bit1=BUSY, bit2=DONE, bit3=ERROR (read-only)
 //   0x88  PROC_INST_COUNT  number of valid instructions (R/W, 0..INSTRUCTION_COUNT)
 //   0x8C  PROC_PC          current program counter (read-only)
@@ -64,7 +29,9 @@ module SIMD_wrapper #(
     parameter INSTRUCTION_COUNT  = 32,  // instruction slots (max 512, window is 2 KB)
     parameter MEM_ADDR_WIDTH     = 10,  // input_buffer/output_buffer depth = 2**MEM_ADDR_WIDTH words
     parameter MEM_DATA_WIDTH     = 64,
-    parameter MEM_KEEP_WIDTH     = MEM_DATA_WIDTH/8
+    parameter MEM_KEEP_WIDTH     = MEM_DATA_WIDTH/8,
+    parameter FRAC_BITS          = 15,  // fixed-point format Qm.n of the 16-bit elements: n fraction bits (15 = Q1.15, 8 = Q8.8)
+    parameter ROUND_EN           = 1    // 1: round half up when a product / sum is narrowed to 16 bits, 0: truncate
 )(
     input  wire                              s_axi_aclk,
     input  wire                              s_axi_aresetn,
@@ -260,13 +227,14 @@ module SIMD_wrapper #(
     wire [2:0] rd_dbg_state, wr_dbg_state, rdb_dbg_state;
 
     // memory_design <-> compute engine handshake
-    wire                        in_xfer_done;      // input buffer A filled
+    wire                        in_a_xfer_done;      // input buffer A filled
     wire                        in_b_xfer_done;    // input buffer B filled
     wire                        out_xfer_done;
     wire                        compute_busy, compute_done, compute_start;   // from the DFU
 
     // processor control pulses from the PROC_CTRL write
     wire proc_start   = csr_wr_en && waddr_idx == CSR_PROC_CTRL && s_axi_wstrb[0] && s_axi_wdata[0];
+    wire proc_go      = csr_wr_en && waddr_idx == CSR_PROC_CTRL && s_axi_wstrb[0] && s_axi_wdata[1];
     wire proc_clr_err = csr_wr_en && waddr_idx == CSR_PROC_CTRL && s_axi_wstrb[0] && s_axi_wdata[3];
 
     // decoder <-> AGU
@@ -339,7 +307,7 @@ module SIMD_wrapper #(
     //   VSTORE             -> st_start (output buffer drains and write DMA starts)
     // All starts are the registered pulses, so the AGU's latched word counts
     // are already valid when the buffers and cfg masters sample them.
-    wire in_xfer_start   = cha_start;
+    wire in_a_xfer_start   = cha_start;
     wire in_b_xfer_start = chb_start;
     wire out_xfer_start  = st_start;
 
@@ -357,6 +325,7 @@ module SIMD_wrapper #(
         .rst_n        (s_axi_aresetn),
 
         .start        (proc_start),
+        .go           (proc_go),
         .clr_err      (proc_clr_err),
         .inst_count   (inst_count_reg),
         .busy         (proc_busy),
@@ -507,7 +476,7 @@ module SIMD_wrapper #(
         .st_go         (st_go),
         .st_start      (st_start),
 
-        .in_a_done     (in_xfer_done),
+        .in_a_done     (in_a_xfer_done),
         .in_b_done     (in_b_xfer_done),
         .dma_a_done    (rd_done),
         .dma_b_done    (rdb_done),
@@ -583,7 +552,7 @@ module SIMD_wrapper #(
     // Debug status snapshot (read-only, 0x2C): a software-visible stand-in
     // for an ILA, since every handshake point worth probing is bundled
     // into one register. bit layout:
-    //   0  s_axis_rd_tready   4  rd_busy   8  wr_busy   12 in_xfer_done
+    //   0  s_axis_rd_tready   4  rd_busy   8  wr_busy   12 in_a_xfer_done
     //   1  s_axis_rd_tvalid   5  rd_done   9  wr_done    13 out_xfer_done
     //   2  m_axis_wr_tvalid   6  rd_error 10  wr_error   14 compute_busy
     //   3  m_axis_wr_tready   7  (rsvd)   11  (rsvd)     15 compute_done
@@ -594,7 +563,7 @@ module SIMD_wrapper #(
         10'b0,
         wr_dbg_state,                 // [22:20]
         rd_dbg_state,                 // [18:16]
-        compute_done, compute_busy, out_xfer_done, in_xfer_done, // [15:12]
+        compute_done, compute_busy, out_xfer_done, in_a_xfer_done, // [15:12]
         1'b0, wr_error, wr_done, wr_busy,                        // [11:8]
         1'b0, rd_error, rd_done, rd_busy,                        // [7:4]
         m_axis_wr_tready, m_axis_wr_tvalid, s_axis_rd_tvalid, s_axis_rd_tready // [3:0]
@@ -660,8 +629,8 @@ module SIMD_wrapper #(
     // memory_design: input_buffer (filled from S_AXIS) / output_buffer
     // (drained to M_AXIS), plus the compute-core side ports used below.
     // ------------------------------------------------------------------
-    wire [MEM_ADDR_WIDTH-1:0] core_in_addr;
-    wire [MEM_DATA_WIDTH-1:0] core_in_data;
+    wire [MEM_ADDR_WIDTH-1:0] core_in_a_addr;
+    wire [MEM_DATA_WIDTH-1:0] core_in_a_data;
     wire [MEM_ADDR_WIDTH-1:0] core_in_b_addr;
     wire [MEM_DATA_WIDTH-1:0] core_in_b_data;
     wire                      core_out_we;
@@ -677,11 +646,11 @@ module SIMD_wrapper #(
         .clk            (s_axi_aclk),
         .rst_n          (s_axi_aresetn),
 
-        .s_axis_tdata   (s_axis_rd_tdata),
-        .s_axis_tkeep   (s_axis_rd_tkeep),
-        .s_axis_tvalid  (s_axis_rd_tvalid),
-        .s_axis_tready  (s_axis_rd_tready),
-        .s_axis_tlast   (s_axis_rd_tlast),
+        .s_axis_a_tdata   (s_axis_rd_tdata),
+        .s_axis_a_tkeep   (s_axis_rd_tkeep),
+        .s_axis_a_tvalid  (s_axis_rd_tvalid),
+        .s_axis_a_tready  (s_axis_rd_tready),
+        .s_axis_a_tlast   (s_axis_rd_tlast),
 
         .s_axis_b_tdata  (s_axis_rdb_tdata),
         .s_axis_b_tkeep  (s_axis_rdb_tkeep),
@@ -695,10 +664,10 @@ module SIMD_wrapper #(
         .m_axis_tready  (m_axis_wr_tready),
         .m_axis_tlast   (m_axis_wr_tlast),
 
-        .in_xfer_len    (cha_words),
-        .in_xfer_base   (cha_base),
-        .in_xfer_start  (in_xfer_start),
-        .in_xfer_done   (in_xfer_done),
+        .in_a_xfer_len    (cha_words),
+        .in_a_xfer_base   (cha_base),
+        .in_a_xfer_start  (in_a_xfer_start),
+        .in_a_xfer_done   (in_a_xfer_done),
 
         .in_b_xfer_len   (chb_words),
         .in_b_xfer_base  (chb_base),
@@ -710,8 +679,8 @@ module SIMD_wrapper #(
         .out_xfer_start (out_xfer_start),
         .out_xfer_done  (out_xfer_done),
 
-        .core_in_addr   (core_in_addr),
-        .core_in_data   (core_in_data),
+        .core_in_a_addr   (core_in_a_addr),
+        .core_in_a_data   (core_in_a_data),
 
         .core_in_b_addr (core_in_b_addr),
         .core_in_b_data (core_in_b_data),
@@ -801,7 +770,7 @@ module SIMD_wrapper #(
         .d_base         (dfu_d_base),
         .d_words        (dfu_d_words),
 
-        .rd_a_addr      (core_in_addr),
+        .rd_a_addr      (core_in_a_addr),
         .rd_b_addr      (core_in_b_addr),
         .wr_addr        (core_out_addr),
 
@@ -822,7 +791,9 @@ module SIMD_wrapper #(
     // ------------------------------------------------------------------
     DPU #(
         .DATA_WIDTH (MEM_DATA_WIDTH),
-        .LANE_W     (LANE_W)
+        .LANE_W     (LANE_W),
+        .FRAC_BITS  (FRAC_BITS),
+        .ROUND_EN   (ROUND_EN)
     ) u_dpu (
         .clk       (s_axi_aclk),
         .rst_n     (s_axi_aresetn),
@@ -834,7 +805,7 @@ module SIMD_wrapper #(
         .in_a_load (dpu_a_load),
         .in_bcast_a (dpu_bcast_a),
         .in_mask   (dpu_mask),
-        .a         (core_in_data),
+        .a         (core_in_a_data),
         .b         (core_in_b_data),
 
         .out_valid (core_out_we),

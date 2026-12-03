@@ -292,9 +292,11 @@ module simd_program_tb;
                      OP_WAIT        = 5'b11101;
     localparam [1:0] POOL_A = 2'b00, POOL_B = 2'b01, POOL_R = 2'b10;
 
-    // low bits dropped from a product / dot product sum: must equal the FRAC_BITS parameter of the DPU
-    // (default 15, Q1.15 data)
+    // fixed-point format of the data and the narrowing of a product / sum: must equal the FRAC_BITS and
+    // ROUND_EN parameters of the DUT (default 15 = Q1.15, rounding on: add 0.5, then drop the low bits)
     localparam int FRAC_BITS = 15;
+    localparam int ROUND_EN  = 1;
+    localparam logic signed [47:0] RND = ((ROUND_EN != 0) && (FRAC_BITS > 0)) ? (48'sd1 <<< (FRAC_BITS > 0 ? FRAC_BITS - 1 : 0)) : 48'sd0;
 
     // ---- clock / reset ----
     logic clk = 0, rstn = 0;
@@ -403,6 +405,76 @@ module simd_program_tb;
     // =========================================================================
     // helpers
     // =========================================================================
+    // =========================================================================
+    // operand data: bounded Q1.15 values, so a sum or product stays inside the 16-bit range (no overflow, no wrap)
+    //   and the truncation of the low 15 bits only changes a result by less than 1 LSB per product.
+    //   qmag = largest magnitude of a random element (32768 = 1.0): 8191 = +-0.25 for plain ops, smaller for
+    //   accumulating ops (a dot product / matmul over N terms uses about 1/sqrt(N)). qmag = 0 gives the full
+    //   16-bit range (wrap-around checks).
+    // =========================================================================
+    localparam int QMAG_DEF = 8191;
+    int qmag = QMAG_DEF;
+    int show_max = 8;                       // words of an operand / result printed in the log
+
+    function automatic int isqrt(input int n);
+        int r;
+        begin
+            r = 0;
+            while ((r + 1) * (r + 1) <= n) r = r + 1;
+            return r;
+        end
+    endfunction
+
+    // magnitude that keeps the sum of `terms` products below full scale: about 1/(sqrt(terms)+1)
+    function automatic int qmag_for(input int terms);
+        int m;
+        begin
+            m = 32768 / (isqrt(terms) + 1);
+            return (m > QMAG_DEF) ? QMAG_DEF : m;
+        end
+    endfunction
+
+    function automatic logic [15:0] rq();
+        int v;
+        begin
+            if (qmag == 0) return $urandom;
+            v = $urandom_range(2 * qmag, 0) - qmag;
+            return v[15:0];
+        end
+    endfunction
+
+    function automatic logic [63:0] rword();
+        return {rq(), rq(), rq(), rq()};
+    endfunction
+
+    // a 16-bit element as a Q1.15 number, e.g. "+0.5000"
+    function automatic string q15str(input logic [15:0] v);
+        int a, m, fr;
+        bit neg;
+        begin
+            a   = $signed(v);
+            neg = (a < 0);
+            m   = neg ? -a : a;
+            fr  = (m % 32768) * 10000 / 32768;
+            return $sformatf("%s%0d.%04d", neg ? "-" : "+", m / 32768, fr);
+        end
+    endfunction
+
+    function automatic string word_str(input logic [63:0] w);
+        return $sformatf("%04h %04h %04h %04h   %s %s %s %s", w[15:0], w[31:16], w[47:32], w[63:48],
+                         q15str(w[15:0]), q15str(w[31:16]), q15str(w[47:32]), q15str(w[63:48]));
+    endfunction
+
+    // the input operands of a test, as the DUT reads them from DRAM: lanes 0..3 of every word, hex then Q1.15
+    task automatic show_in(input string what, input int dram_word, input int n);
+        begin
+            $display("     input %0s: %0d words, lane 0..3 in hex, then as Q1.15 (rows padded to whole words)", what, n);
+            for (int i = 0; i < n && i < show_max; i++)
+                $display("       [%3d] %0s", i, word_str(dram[dram_word + i]));
+            if (n > show_max) $display("       ... %0d more words", n - show_max);
+        end
+    endtask
+
     int errors = 0;
     int test_id = 0;
 
@@ -643,7 +715,7 @@ module simd_program_tb;
         if (dut.cha_start)   $display("[%0t] CFG MASTER read A  start (programs DMA A)", $time);
         if (dut.chb_start)  $display("[%0t] CFG MASTER read B  start (programs DMA B)", $time);
         if (dut.st_start)   $display("[%0t] CFG MASTER write   start (programs write DMA)", $time);
-        if (dut.in_xfer_done)   $display("[%0t] MEMORY    input buffer A filled", $time);
+        if (dut.in_a_xfer_done)   $display("[%0t] MEMORY    input buffer A filled", $time);
         if (dut.in_b_xfer_done) $display("[%0t] MEMORY    input buffer B filled", $time);
         if (dut.rd_done)        $display("[%0t] CFG MASTER read A  done (DMA A idle)", $time);
         if (dut.rdb_done)       $display("[%0t] CFG MASTER read B  done (DMA B idle)", $time);
@@ -671,7 +743,7 @@ module simd_program_tb;
             fail("a compute writing pool A started while a load into pool A was in flight");
         if (dut.compute_start && dut.ld_dpool == 2'b10 && dut.chb_busy)
             fail("a compute writing pool B started while a load into pool B was in flight");
-        if (dut.wr_pool == 2'b01 && dut.u_memory_design.in_busy)
+        if (dut.wr_pool == 2'b01 && dut.u_memory_design.in_a_busy)
             fail("the stream of pool A is active while a compute writes pool A");
         if (dut.wr_pool == 2'b10 && dut.u_memory_design.in_b_busy)
             fail("the stream of pool B is active while a compute writes pool B");
@@ -757,13 +829,14 @@ module simd_program_tb;
 
     // =========================================================================
     // multiply / dot product references
-    //   a product of two signed 16-bit elements is 32 bits; the low FRAC_BITS bits are dropped
-    //   (arithmetic shift) and the next 16 bits are the result lane: no rounding, no saturation
+    //   a product of two signed 16-bit elements is 32 bits, sums of products are 48 bits (the accumulator width);
+    //   0.5 (RND) is added, the low FRAC_BITS bits are dropped (arithmetic shift) and the next 16 bits are the
+    //   result lane: round half up, no saturation
     // =========================================================================
-    function automatic [15:0] narrow_p(input logic signed [31:0] p);
-        logic signed [31:0] s;
+    function automatic [15:0] narrow_p(input logic signed [47:0] p);
+        logic signed [47:0] s;
         begin
-            s = p >>> FRAC_BITS;
+            s = (p + RND) >>> FRAC_BITS;
             return s[15:0];
         end
     endfunction
@@ -785,9 +858,10 @@ module simd_program_tb;
     endfunction
 
     // dot product of the rows x cols matrices at A_BASE / B_BASE in the DRAM model: only the lanes that
-    // belong to a column count; the 32-bit sum wraps like the hardware accumulators
+    // belong to a column count; the 48-bit sum wraps like the hardware accumulators
     function automatic [63:0] ref_dot(input int rows, input int cols);
-        logic signed [31:0] sum, p;
+        logic signed [47:0] sum;
+        logic signed [31:0] p;
         logic signed [15:0] ea, eb;
         logic [63:0]        wa, wb;
         int                 cw, nv;
@@ -813,8 +887,8 @@ module simd_program_tb;
 
     // matrix multiply reference: C = A x B for the m x k matrix at A_BASE and the k x n matrix at B_BASE of the
     // DRAM model (rows padded to whole words). The result words are packed row-major into exp_r, the padding
-    // lanes of the last word of a C row are 0. Every element is a 32-bit wrapping sum of 16 x 16 products, then
-    // narrowed like the hardware (drop FRAC_BITS low bits, keep 16).
+    // lanes of the last word of a C row are 0. Every element is a 48-bit wrapping sum of 16 x 16 products, then
+    // narrowed like the hardware (add 0.5, drop FRAC_BITS low bits, keep 16).
     task automatic fill_exp_matmul(input int m, input int k, input int n);
         exp_matmul_gen(A_BASE/8, B_BASE/8, m, k, n, 0);
     endtask
@@ -823,7 +897,8 @@ module simd_program_tb;
     // are written to exp_r starting at index off
     task automatic exp_matmul_gen(input int aw, input int bw, input int m, input int k, input int n, input int off);
         int                 cwa, cwb;
-        logic signed [31:0] sum, p;
+        logic signed [47:0] sum;
+        logic signed [31:0] p;
         logic signed [15:0] ea, eb;
         logic [63:0]        wa, wb, w;
         begin
@@ -888,6 +963,13 @@ module simd_program_tb;
     task automatic check_result(input string what, input int dram_word, input int exp_off, input int n);
         int bad;
         begin
+            // the result as the hardware wrote it, next to the expected value ('*' marks a differing word)
+            $display("     output %0s: %0d words, hardware | expected (lane 0..3 in hex, then Q1.15 of the hardware word)", what, n);
+            for (int i = 0; i < n && i < show_max; i++)
+                $display("       [%3d] %0s | %04h %04h %04h %04h %0s", i, word_str(dram[dram_word + i]),
+                         exp_r[exp_off + i][15:0], exp_r[exp_off + i][31:16], exp_r[exp_off + i][47:32], exp_r[exp_off + i][63:48],
+                         (dram[dram_word + i] !== exp_r[exp_off + i]) ? "  <-- MISMATCH" : "");
+            if (n > show_max) $display("       ... %0d more words", n - show_max);
             bad = 0;
             for (int i = 0; i < n; i++)
                 if (dram[dram_word + i] !== exp_r[exp_off + i]) begin
@@ -945,14 +1027,16 @@ module simd_program_tb;
 
             // matrices in DRAM; the result region is pre-filled so a missing write is visible
             for (int i = 0; i < n; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i] = rword();
+                dram[B_BASE/8 + i] = rword();
                 dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
                 // matrix op: the unused lanes at the end of every row are written as 0
                 exp_r[i]           = use_mat ? lane_op_m(dram[A_BASE/8 + i], dram[B_BASE/8 + i], sub, nvalid_of(i % cw, cols))
                                              : lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], sub);
             end
             dram[R_BASE/8 + n] = 64'hDEAD_BEEF_DEAD_BEEF;      // guard word: must stay untouched
+            show_in("A", A_BASE/8, n);
+            show_in("B", B_BASE/8, n);
 
             plen = 0;
             if (tight) begin
@@ -1039,8 +1123,8 @@ module simd_program_tb;
             n_start_a = 0; n_start_b = 0; n_start_w = 0;
 
             for (int i = 0; i < bign; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i] = rword();
+                dram[B_BASE/8 + i] = rword();
                 dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
                 exp_big[i]         = 64'hDEAD_BEEF_DEAD_BEEF;
             end
@@ -1101,10 +1185,10 @@ module simd_program_tb;
             $display("\n==== test %0d: two operations packed in the same buffers (bases 0 and 8) ====", test_id);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i]       = {$urandom, $urandom};
-                dram[B_BASE/8 + i]       = {$urandom, $urandom};
-                dram[A_BASE/8 + 128 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + 128 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i]       = rword();
+                dram[B_BASE/8 + i]       = rword();
+                dram[A_BASE/8 + 128 + i] = rword();
+                dram[B_BASE/8 + 128 + i] = rword();
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
                 dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
                 exp_r[i]     = lane_op(dram[A_BASE/8 + i],       dram[B_BASE/8 + i],       1'b0);
@@ -1157,9 +1241,9 @@ module simd_program_tb;
             $display("\n==== test %0d: overwrite an input region right after the compute that reads it ====", test_id);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i]       = {$urandom, $urandom};
-                dram[A_BASE/8 + 512 + i] = {$urandom, $urandom};      // OFS / 8 = 512
-                dram[B_BASE/8 + i]       = {$urandom, $urandom};
+                dram[A_BASE/8 + i]       = rword();
+                dram[A_BASE/8 + 512 + i] = rword();      // OFS / 8 = 512
+                dram[B_BASE/8 + i]       = rword();
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
                 dram[R_BASE/8 + 512 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
                 exp_r[i]     = lane_op(dram[A_BASE/8 + i],       dram[B_BASE/8 + i], 1'b0);
@@ -1201,10 +1285,10 @@ module simd_program_tb;
             $display("\n==== test %0d: second result written over the region a store is still draining ====", test_id);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i]       = {$urandom, $urandom};
-                dram[B_BASE/8 + i]       = {$urandom, $urandom};
-                dram[A_BASE/8 + 512 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + 512 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i]       = rword();
+                dram[B_BASE/8 + i]       = rword();
+                dram[A_BASE/8 + 512 + i] = rword();
+                dram[B_BASE/8 + 512 + i] = rword();
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
                 dram[R_BASE/8 + 512 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
                 exp_r[i]     = lane_op(dram[A_BASE/8 + i],       dram[B_BASE/8 + i],       1'b0);
@@ -1249,7 +1333,7 @@ module simd_program_tb;
                               input bit scalar_a, input int src_gap, input int sink_lo, input int lite,
                               input int br = 0, input bit preset = 1'b0,
                               input [15:0] pa = 16'h0, input [15:0] pb = 16'h0);
-        int          cw, n, na, nres, arows, acols;
+        int          cw, n, na, nres, arows, acols, qsave;
         bit          ok, is_dot;
         logic [63:0] wa, wb;
         begin
@@ -1257,6 +1341,8 @@ module simd_program_tb;
             cw     = (cols + 3) / 4;
             n      = rows * cw;
             is_dot = (op == OP_VDOT);
+            qsave  = qmag;
+            if (is_dot && qmag != 0) qmag = qmag_for(rows * cols);   // keep the sum of all the products inside +-1.0
             arows  = scalar_a ? 1 : rows;
             acols  = scalar_a ? 1 : cols;
             na     = scalar_a ? 1 : n;
@@ -1268,11 +1354,13 @@ module simd_program_tb;
             stall_in_a = 0; stall_in_b = 0; stall_out = 0;
 
             for (int i = 0; i < na; i++)
-                dram[A_BASE/8 + i] = preset ? {4{pa}} : {$urandom, $urandom};
+                dram[A_BASE/8 + i] = preset ? {4{pa}} : rword();
             for (int i = 0; i < n; i++)
-                dram[B_BASE/8 + i] = preset ? {4{pb}} : {$urandom, $urandom};
+                dram[B_BASE/8 + i] = preset ? {4{pb}} : rword();
             for (int i = 0; i <= nres; i++)
                 dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;          // the word after the result is the guard
+            show_in(scalar_a ? "A (the scalar, lane 0)" : "A", A_BASE/8, na);
+            show_in("B", B_BASE/8, n);
 
             for (int i = 0; i < nres; i++) begin
                 wa = dram[A_BASE/8 + (scalar_a ? 0 : i)];
@@ -1305,6 +1393,7 @@ module simd_program_tb;
                 // the result shape comes from the compute: the operands' shape (srcB's for VMUL.S), or 1 x 1 for a dot product
                 check_desc(4'd2, POOL_R, br, is_dot ? 1 : rows, is_dot ? 1 : cols, nres);
             end
+            qmag = qsave;
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1380,12 +1469,16 @@ module simd_program_tb;
             test_id = test_id + 1;
             $display("\n==== test %0d: chain VADD, VMUL, VDOT, VMUL.S, VDOT on the same operands ====", test_id);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            qmag = qmag_for(4 * N);                 // the VDOT sums 64 products: keep the sum inside +-1.0
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i] = rword();
+                dram[B_BASE/8 + i] = rword();
             end
-            dram[A_BASE/8 + 128] = {$urandom, $urandom};         // the scalar: one word in pool A's region, lane 0 is the value
+            dram[A_BASE/8 + 128] = rword();         // the scalar: one word in pool A's region, lane 0 is the value
             for (int i = 0; i <= 512 + 1; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            show_in("A", A_BASE/8, N);
+            show_in("B", B_BASE/8, N);
+            show_in("scalar (pool A, lane 0 is the value)", A_BASE/8 + 128, 1);
 
             for (int i = 0; i < N; i++) begin
                 exp_r[i]             = lane_op (dram[A_BASE/8 + i], dram[B_BASE/8 + i],   1'b0);
@@ -1424,6 +1517,7 @@ module simd_program_tb;
             check_result("R3 VDOT   ", R_BASE/8 + 256, 2*N,       1);
             check_result("R4 VMUL.S ", R_BASE/8 + 384, 2*N + 1,   N);
             check_result("R5 VDOT #2", R_BASE/8 + 512, 3*N + 1,   1);
+            qmag = QMAG_DEF;
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1451,10 +1545,13 @@ module simd_program_tb;
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             stall_in_a = 0; stall_in_b = 0; stall_out = 0;
 
-            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
-            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
+            qmag = qmag_for(k);                 // every C element sums K products: keep it inside +-1.0
+            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = rword();
+            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = rword();
             for (int i = 0; i <= nc; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;   // + guard word
             fill_exp_matmul(m, k, n);
+            show_in("A (matrix, row-major, rows padded to whole words)", A_BASE/8, na);
+            show_in("B (matrix, row-major, rows padded to whole words)", B_BASE/8, nb);
 
             plen = 0;
             emit_mat(4'd0, A_BASE, m, k, 0);
@@ -1473,6 +1570,7 @@ module simd_program_tb;
                 check_desc(4'd1, POOL_B, 0,  k, n, nb);
                 check_desc(4'd2, POOL_R, br, m, n, nc);        // the result shape and footprint come from the compute
             end
+            qmag = QMAG_DEF;
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1491,6 +1589,8 @@ module simd_program_tb;
             for (int i = 0; i <= 2; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
             exp_r[0] = {16'h0000, 16'h0000, 16'h2000, 16'h2800};               // 0.3125, 0.25
             exp_r[1] = {16'h0000, 16'h0000, 16'h2800, 16'h2000};               // 0.25, 0.3125
+            show_in("A", A_BASE/8, 2);
+            show_in("B", B_BASE/8, 2);
 
             plen = 0;
             emit_mat(4'd0, A_BASE, 2, 2, 0);
@@ -1522,13 +1622,16 @@ module simd_program_tb;
             nc  = m * cwb;
             $display("\n==== test %0d: two MMULs in one program (%0dx%0d x %0dx%0d) ====", test_id, m, k, k, n);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
-            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
-            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
+            qmag = qmag_for(k);
+            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = rword();
+            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = rword();
             for (int i = 0; i <= nc; i++) begin
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
                 dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
             end
             fill_exp_matmul(m, k, n);
+            show_in("A", A_BASE/8, na);
+            show_in("B", B_BASE/8, nb);
 
             plen = 0;
             emit_mat(4'd0, A_BASE, m, k, 0);
@@ -1545,6 +1648,7 @@ module simd_program_tb;
 
             check_result("C1", R_BASE/8,       0, nc);
             check_result("C2", R_BASE/8 + 128, 0, nc);
+            qmag = QMAG_DEF;
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1568,9 +1672,9 @@ module simd_program_tb;
             $display("\n==== test %0d: %0s ====", test_id, name);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
-                dram[E_BASE/8 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i] = rword();
+                dram[B_BASE/8 + i] = rword();
+                dram[E_BASE/8 + i] = rword();
             end
             for (int i = 0; i <= N; i++) begin
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
@@ -1581,6 +1685,9 @@ module simd_program_tb;
                 exp_r[i]     = to_b ? lane_mul(dram[E_BASE/8 + i], c1, 1'b0) : lane_mul(c1, dram[E_BASE/8 + i], 1'b0);
                 exp_r[N + i] = to_b ? lane_op (dram[E_BASE/8 + i], c1, 1'b1) : lane_op (c1, dram[E_BASE/8 + i], 1'b1);
             end
+            show_in("A", A_BASE/8, N);
+            show_in("B", B_BASE/8, N);
+            show_in("E", E_BASE/8, N);
 
             plen = 0;
             emit_mat(4'd0, A_BASE, 1, 4 * N, 0);                // d0: pool A word 0
@@ -1623,10 +1730,15 @@ module simd_program_tb;
             $display("     C1 = A(%0dx%0d) x B(%0dx%0d) into pool %0s, then C2 = %0s  (%0d, %0d words)  src_gap=%0d%% sink_lo=%0d%% lite=%0d%%",
                      m, k, k, n, to_b ? "B" : "A", to_b ? "F x C1" : "C1 x E", nc1, nc2, src_gap, sink_lo, lite);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
-            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
-            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
-            for (int i = 0; i < ne; i++) dram[E_BASE/8 + i] = {$urandom, $urandom};
+            qmag = qmag_for((m + n + p) * k);                   // C1 is summed over K, C2 over N (or M): keep every sum inside +-1.0
+            if (qmag > 4095) qmag = 4095;
+            for (int i = 0; i < na; i++) dram[A_BASE/8 + i] = rword();
+            for (int i = 0; i < nb; i++) dram[B_BASE/8 + i] = rword();
+            for (int i = 0; i < ne; i++) dram[E_BASE/8 + i] = rword();
             for (int i = 0; i <= nc2; i++) dram[R_BASE/8 + 512 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            show_in("A", A_BASE/8, na);
+            show_in("B", B_BASE/8, nb);
+            show_in(to_b ? "F" : "E", E_BASE/8, ne);
 
             // expected: C1, then C2 from C1 (kept in a scratch area of the DRAM model)
             exp_matmul_gen(A_BASE/8, B_BASE/8, m, k, n, 0);
@@ -1651,6 +1763,7 @@ module simd_program_tb;
             run_prog(name, 3000 + (nc1 + nc2) * 10, ok);
             check_result("C2 computed from the written-back C1", R_BASE/8 + 512, nc1, nc2);
             if (ok) check_desc(4'd2, to_b ? POOL_B : POOL_A, 700, m, n, nc1);
+            qmag = QMAG_DEF;
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1665,9 +1778,9 @@ module simd_program_tb;
             $display("\n==== test %0d: a load into the pool a compute writes waits for the compute ====", test_id);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
-                dram[E_BASE/8 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i] = rword();
+                dram[B_BASE/8 + i] = rword();
+                dram[E_BASE/8 + i] = rword();
             end
             for (int i = 0; i <= N; i++) begin
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
@@ -1677,6 +1790,9 @@ module simd_program_tb;
                 exp_r[i]     = lane_op(dram[E_BASE/8 + i], dram[B_BASE/8 + i], 1'b0);                                      // d6 = X + B
                 exp_r[N + i] = lane_op(lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0), dram[B_BASE/8 + i], 1'b1);   // d7 = (A + B) - B
             end
+            show_in("A", A_BASE/8, N);
+            show_in("B", B_BASE/8, N);
+            show_in("X (loaded behind the compute)", E_BASE/8, N);
 
             plen = 0;
             emit_mat(4'd0, A_BASE, 1, 4 * N, 0);                // d0: pool A word 0
@@ -1711,14 +1827,17 @@ module simd_program_tb;
             $display("\n==== test %0d: %0s ====", test_id, name);
             p_src_gap = 0; p_sink_lo = 0; p_lite = 0;
             for (int i = 0; i < N; i++) begin
-                dram[A_BASE/8 + i] = {$urandom, $urandom};
-                dram[B_BASE/8 + i] = {$urandom, $urandom};
-                dram[E_BASE/8 + i] = {$urandom, $urandom};
+                dram[A_BASE/8 + i] = rword();
+                dram[B_BASE/8 + i] = rword();
+                dram[E_BASE/8 + i] = rword();
                 // d3 = d2 - d4 (d2 in pool A) or d4 - d2 (d2 in pool B), d2 = A + B is only in the input buffer
                 exp_r[i] = to_b ? lane_op(dram[E_BASE/8 + i], lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0), 1'b1)
                                 : lane_op(lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0), dram[E_BASE/8 + i], 1'b1);
             end
             for (int i = 0; i <= N; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            show_in("A", A_BASE/8, N);
+            show_in("B", B_BASE/8, N);
+            show_in("E", E_BASE/8, N);
 
             plen = 0;
             emit_mat(4'd0, A_BASE, 1, 4 * N, abase);
@@ -1752,10 +1871,15 @@ module simd_program_tb;
             test_id = test_id + 1;
             $display("\n==== test %0d: compute and load/store with descriptor ids d8..d15 ====", test_id);
             p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
-            for (int i = 0; i < 8;  i++) dram[A_BASE/8 + i] = {$urandom, $urandom};
-            for (int i = 0; i < 8;  i++) dram[B_BASE/8 + i] = {$urandom, $urandom};
-            for (int i = 0; i < 16; i++) dram[E_BASE/8 + i] = {$urandom, $urandom};
-            dram[E_BASE/8 + 512] = {$urandom, $urandom};                      // the scalar, in its own word
+            qmag = qmag_for(32);                                 // the VDOT sums 32 products, the MMUL 8
+            for (int i = 0; i < 8;  i++) dram[A_BASE/8 + i] = rword();
+            for (int i = 0; i < 8;  i++) dram[B_BASE/8 + i] = rword();
+            for (int i = 0; i < 16; i++) dram[E_BASE/8 + i] = rword();
+            dram[E_BASE/8 + 512] = rword();                      // the scalar, in its own word
+            show_in("A (4x8)", A_BASE/8, 8);
+            show_in("B (4x8)", B_BASE/8, 8);
+            show_in("E (8x5)", E_BASE/8, 16);
+            show_in("scalar (lane 0 is the value)", E_BASE/8 + 512, 1);
             for (int i = 0; i <= 8; i++) begin
                 dram[R_BASE/8 + i]       = 64'hDEAD_BEEF_DEAD_BEEF;
                 dram[R_BASE/8 + 128 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
@@ -1804,6 +1928,7 @@ module simd_program_tb;
                 check_desc(5'd15, POOL_R, 0,   4, 8, 8);
                 check_desc(5'd8,  POOL_R, 50,  4, 5, 8);
             end
+            qmag = QMAG_DEF;
             repeat (20) @(posedge clk);
         end
     endtask
@@ -1975,9 +2100,18 @@ module simd_program_tb;
             end
         end
 
+        // ---- full 16-bit range (qmag = 0): the add / subtract / multiply wrap-around corners ----
+        //   every other test uses bounded Q1.15 operands (qmag), where nothing overflows
+        qmag = 0;
+        test_arith("VADD full range: 16-bit wrap-around",              OP_VADD, 1, 64, 1'b0,  0,  0,  0);
+        test_arith("VSUB full range: 16-bit wrap-around",              OP_VSUB, 1, 64, 1'b0,  0,  0,  0);
+        test_arith("MADD full range on a 6x10 matrix, padding 0",      OP_MADD, 6, 10, 1'b0,  0,  0,  0);
+        test_arith("VMUL full range: truncated product, -1 x -1 wraps", OP_VMUL, 1, 64, 1'b0,  0,  0,  0);
+        qmag = QMAG_DEF;
+
         // ---- bigger operands and placement of the result ----
         test_arith("VMUL 64x64: whole buffer",                           OP_VMUL, 64, 64, 1'b0,  0,  0,  0);
-        test_arith("VDOT 64x64: 4096 products, the 32-bit sum wraps",    OP_VDOT, 64, 64, 1'b0, 20, 30, 20);
+        test_arith("VDOT 64x64: 4096 products summed in the accumulators", OP_VDOT, 64, 64, 1'b0, 20, 30, 20);
         test_arith("VMUL.S scalar x 63x63, stalls",                      OP_VMUL, 63, 63, 1'b1, 15, 15, 15);
         test_arith("VDOT 4x64, result at output word 1023 (one word)",   OP_VDOT,  4, 64, 1'b0,  0,  0,  0, 1023);
         test_arith("VDOT 8x25, result placed at output word 500",        OP_VDOT,  8, 25, 1'b0, 30, 40, 30,  500);

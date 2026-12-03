@@ -4,6 +4,21 @@
 
 > The CSR contents below are a proposal. Adjust the fields to match what your RTL actually uses.
 
+## 0. What the RTL implements today (rtl/SIMD_wrapper.sv)
+
+The processor CSRs are at `0x80`.. (not `0x00`..), the instruction memory at `0x800 + 4*i`. The sections below are the older proposal; where they differ, this table is the real one.
+
+| Offset | Name | Access | Bits |
+|---|---|---|---|
+| `0x80` | PROC_CTRL | W (self-clearing) | 0 START, **1 GO**, 3 CLR_ERR |
+| `0x84` | PROC_STATUS | R | 0 IDLE, 1 BUSY, 2 DONE, 3 ERROR |
+| `0x88` | PROC_INST_COUNT | R/W | number of valid instructions |
+| `0x8C` | PROC_PC | R | current program counter |
+| `0x90` | PROC_ERR_CODE | R | 1 illegal opcode, 2 bad descriptor, 3 DMA error, 4 bad size / shape, 5 program length or JUMP target out of range |
+
+- **GO** releases a `JUMP target, 1` (wait bit set). While such a jump waits, `BUSY = 1` and `DONE = 1`; the PS reads its results, writes new input and writes GO. GO is sticky until a waiting jump consumes it, is ignored while the processor is idle, and clears DONE on the same clock edge as the write. Details: [simd_memory_isa.md](simd_memory_isa.md), section "Control: JUMP and the PS handshake".
+- `START` while `BUSY` is ignored; the instruction memory is write-protected while `BUSY`. A program that ends normally gives `DONE = 1`, `BUSY = 0`.
+
 ## 1. Current layout
 
 | Word index | Byte offset | Size | Contents |

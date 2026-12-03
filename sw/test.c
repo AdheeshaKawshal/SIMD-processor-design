@@ -19,16 +19,27 @@
  *   8. MMUL           matrix multiply: square, K = 1, odd K and N, vector x matrix, matrix x column
  *   9. write-back     results written into pool A / B (SET_LBASE pool field) and used by the next MMUL
  *  10. high descriptor ids (d10..d15) and the accumulators restarting between two VDOTs
- *  11. error codes    bad programs must stop with the expected code
- * Tests 4..11 print one line per case (PASS / FAIL, the first wrong elements in hex).
+ *  11. error codes    bad programs must stop with the expected code (also a JUMP target beyond the program)
+ *  12. JUMP + GO      the PS handshake: JUMP <next>,wait ends a round with DONE (BUSY stays 1); the PS reads
+ *                     the result, writes new input and sets PROC_CTRL.GO; the program goes on (3 rounds)
+ *  13. GO rules       a GO written right after START is remembered (the first wait passes by itself); a GO
+ *                     written while the processor is idle is ignored (the next wait does stop and raise DONE)
+ *  14. JUMP loop      backward jump + wait: the same round runs again and again, once per GO. Needs a reset
+ *                     to stop (there is no CSR for it), so it runs last
+ *  15. tiled 64x64    C = A x B for 64 x 64 matrices in 16 x 16 tiles: per C tile 4 MMULs over the K chunks, the
+ *                     partial results stay in pool A / B and are summed with MADD, then one strided VSTORE.
+ *                     The descriptors are set once (3 short programs), every tile program is 22 instructions
+ *                     (the processor holds 32). Runs after test 11 (before the JUMP tests, test 14 never ends).
  *
- * Reading the printout
- *   - vectors are printed 16 elements per line, with the index range of the line
- *   - matrices are printed as rows (r0, r1, ...) x columns (0, 1, ...); a matrix whose
- *     columns are not a multiple of 4 has padding lanes at the end of every row, printed
- *     after a '|' as 4-digit hex (inputs: garbage on purpose, matrix results: must be 0000)
- *   - a hardware result that differs from the expected value is followed by '*' (and the
- *     expected table is printed as well)
+ * Output format: every test prints ALL of its inputs, the program it runs, the hardware result and the
+ * expected result in full (not only when something is wrong). Lines that start with '@' are for the
+ * viewer (sw/simd_viewer.py), see "output format" below; other lines are comments for people.
+ *
+ * Reading the printout without the viewer
+ *   - a block is "@BLOCK role rows cols pad title" followed by "@ROW" lines with the values as 4-digit hex
+ *     (rows x (cols + pad) values); pad = padding lanes at the end of every row (inputs: garbage on
+ *     purpose, matrix results: must be 0000)
+ *   - "@RESULT PASS|FAIL wrong checked name" closes a case
  *
  * Data model: an element is 16 bits (unsigned, wrap-around), a 64-bit word holds 4 of them
  * (four processing elements, one per lane). A matrix is stored row-major, every row padded
@@ -53,8 +64,13 @@
 #include "xil_types.h"
 
 #define REG             0x40000000u     /* base address of S_AXI of SIMD_top */
-#define PROC_CTRL       0x80            /* bit0 START, bit3 CLR_ERR */
+#define PROC_CTRL       0x80            /* bit0 START, bit1 GO, bit3 CLR_ERR (all self-clearing) */
 #define PROC_STATUS     0x84            /* bit0 idle, bit1 busy, bit2 done, bit3 error */
+#define CTRL_START      0x1u
+#define CTRL_GO         0x2u            /* releases a JUMP with the wait bit; sticky until consumed, ignored while idle */
+#define ST_BUSY         0x2u
+#define ST_DONE         0x4u
+#define ST_ERR          0x8u
 #define PROC_INST_COUNT 0x88
 #define PROC_ERR_CODE   0x90
 #define INSTR_BASE      0x800
@@ -76,6 +92,7 @@
 #define VLOAD_PAIR      0x19u
 #define VSTORE          0x1Au
 #define WAIT            0x1Du
+#define JUMP_OP         0x1Eu           /* pc = target [9:0]; bit 26 = wait: finish, raise DONE, wait for GO, then jump */
 
 #define W(o, v)  Xil_Out32(REG + (o), (v))
 #define R(o)     Xil_In32(REG + (o))
@@ -91,6 +108,7 @@
 #define COMP(op, dst, a, b) (((u32)(op) << 27) | ((u32)(dst) << 22) | ((u32)(a) << 17) | ((u32)(b) << 12))
 #define STORE(d)          INSTR(VSTORE, d, 0)
 #define WAIT_IDLE(d)      (((u32)WAIT << 27) | ((u32)(d) << 22) | (1u << 21))
+#define JUMP(target, wait) (((u32)JUMP_OP << 27) | ((u32)(wait) << 26) | (u32)(target))   /* target: instruction index */
 #define COMP_S(op, dst, a, b) (COMP(op, dst, a, b) | (1u << 11))          /* VMUL.S: srcA is a 1 x 1 scalar */
 #define LBASE_P(d, base, pool) INSTR(SET_LBASE, d, ((u32)(pool) << 16) | (u32)(base))   /* pool: 0 output buffer, 1 A, 2 B */
 #define VLOAD_D(d, pool)  INSTR(VLOAD, d, (u32)(pool) << 20)              /* pool: 0 = A, 1 = B */
@@ -139,85 +157,83 @@ static void rule(char c)
 
 static void banner(const char *title)
 {
+    xil_printf("@TEST %s\r\n", title);                           /* first: the lines below belong to this test */
     rule('=');
     xil_printf(" %s", title);
     rule('=');
 }
 
-/* a vector of n elements, 16 per line; with `exp`, a wrong element is followed by '*'.
- * returns the number of wrong elements */
-static int print_vector(const char *title, const volatile u16 *v, int n, const u16 *exp)
+/* ---- output format (read by sw/simd_viewer.py) -------------------------------------------------
+ * A line that starts with '@' is data for the viewer; every other line is only for people.
+ *   @TEST <title>                               a new test
+ *   @BLOCK <role> <rows> <cols> <pad> <title>   a vector (rows = 1) or a matrix
+ *   @ROW <hex> <hex> ...                        its values, 4 hex digits each, rows * (cols + pad) in all
+ *                                               (a block may be split over several @ROW lines)
+ *   @PROGRAM <n>, then n lines @I <hex8>        the instruction words of the program that is run
+ *   @RESULT <PASS|FAIL> <wrong> <checked> <name>  closes a case: everything printed since the last @RESULT
+ *                                               (inputs, program, hardware result, expected) belongs to it
+ *   @TILING <rows> <cols> <k> <tile>            test 15: the blocks of the next case are tiled matrices
+ * role: in (input), hw (hardware output), exp (software reference), mid (an intermediate result that is
+ *       never read back), exact (reference with one rounding at the end, test 15)
+ */
+static void put_hex8(u32 v)
 {
-    int bad = 0;
-
-    xil_printf("\r\n %s   (%d elements = %d words)\r\n", title, n, n / 4);
-    for (int base = 0; base < n; base += 16) {
-        int last = (base + 15 < n) ? base + 15 : n - 1;
-        xil_printf("   [");
-        put_num(base, 2);
-        xil_printf("..");
-        put_num(last, 2);
-        xil_printf("]");
-        for (int e = base; e <= last; e++) {
-            int wrong = exp && (v[e] != exp[e]);
-            put_num(v[e], 6);
-            xil_printf("%c", wrong ? '*' : ' ');
-            bad += wrong;
-        }
-        xil_printf("\r\n");
-    }
-    return bad;
+    put_hex4(v >> 16);
+    put_hex4(v & 0xFFFFu);
 }
 
-/* a rows x cols matrix stored with a row pitch of `pcols` elements. The columns are printed in
- * decimal; the pcols - cols padding lanes at the end of every row are printed in hex after a '|'.
- * With `exp` (same layout as the matrix), a wrong element is followed by '*'.
- * returns the number of wrong elements (padding lanes included) */
-static int print_matrix(const char *title, const volatile u16 *m, int rows, int cols, int pcols, const u16 *exp)
+static void put_values(const volatile u16 *p, int n)             /* one @ROW line */
 {
-    int bad = 0;
-
-    xil_printf("\r\n %s   (%d rows x %d columns", title, rows, cols);
-    if (pcols > cols) xil_printf(", %d padding lane(s) per row", pcols - cols);
-    xil_printf(")\r\n       ");
-    for (int c = 0; c < cols; c++) { put_num(c, 6); xil_printf(" "); }
-    if (pcols > cols) xil_printf("  | pad");
+    xil_printf("@ROW");
+    for (int i = 0; i < n; i++) {
+        xil_printf(" ");
+        put_hex4(p[i]);
+    }
     xil_printf("\r\n");
+}
 
-    for (int r = 0; r < rows; r++) {
-        xil_printf("  r");
-        put_num(r, 2);
-        xil_printf(" |");
-        for (int c = 0; c < cols; c++) {
-            int i = r * pcols + c;
-            int wrong = exp && (m[i] != exp[i]);
-            put_num(m[i], 6);
-            xil_printf("%c", wrong ? '*' : ' ');
-            bad += wrong;
-        }
-        if (pcols > cols) {
-            xil_printf(" |");
-            for (int c = cols; c < pcols; c++) {
-                int i = r * pcols + c;
-                int wrong = exp && (m[i] != exp[i]);
-                xil_printf(" ");
-                put_hex4(m[i]);
-                xil_printf("%c", wrong ? '*' : ' ');
-                bad += wrong;
-            }
-        }
-        xil_printf("\r\n");
-    }
+/* a vector of n elements, 16 per @ROW line */
+static void print_vector(const char *role, const char *title, const volatile u16 *v, int n)
+{
+    xil_printf("@BLOCK %s 1 %d 0 %s\r\n", role, n, title);
+    for (int base = 0; base < n; base += 16)
+        put_values(v + base, (n - base < 16) ? n - base : 16);
+}
+
+/* a rows x cols matrix stored with a row pitch of `pcols` elements; the pcols - cols padding lanes at the end of
+ * every row are printed too (inputs: garbage on purpose, matrix results: must be 0) */
+static void print_matrix(const char *role, const char *title, const volatile u16 *m, int rows, int cols, int pcols)
+{
+    xil_printf("@BLOCK %s %d %d %d %s\r\n", role, rows, cols, pcols - cols, title);
+    for (int r = 0; r < rows; r++)
+        put_values(m + r * pcols, pcols);
+}
+
+/* number of elements of hw that differ from exp */
+static int diff16(const volatile u16 *hw, const u16 *exp, int n)
+{
+    int bad = 0;
+
+    for (int i = 0; i < n; i++)
+        bad += (hw[i] != exp[i]);
     return bad;
 }
 
+/* closes a case: PASS when bad == 0 */
 static void verdict(const char *name, int bad, int checked)
 {
-    if (bad == 0) {
-        xil_printf("\r\n -> %s: PASS (%d values checked)\r\n", name, checked);
-    } else {
-        xil_printf("\r\n -> %s: FAIL, %d of %d values differ (marked *)\r\n", name, bad, checked);
-        failures += bad;
+    xil_printf("@RESULT %s %d %d %s\r\n", bad ? "FAIL" : "PASS", bad, checked, name);
+    failures += bad;
+}
+
+/* the program that is about to run */
+static void print_prog(const u32 *prog, int count)
+{
+    xil_printf("@PROGRAM %d\r\n", count);
+    for (int i = 0; i < count; i++) {
+        xil_printf("@I ");
+        put_hex8(prog[i]);
+        xil_printf("\r\n");
     }
 }
 
@@ -225,6 +241,7 @@ static void verdict(const char *name, int bad, int checked)
  * processor's error code (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count), or 99 on a timeout */
 static int run_raw(const u32 *prog, int count)
 {
+    print_prog(prog, count);
     for (int i = 0; i < count; i++)
         W(INSTR_BASE + 4 * i, prog[i]);
     W(PROC_INST_COUNT, count);
@@ -251,7 +268,7 @@ static int run_program(const u32 *prog, int count)
     int err = run_raw(prog, count);
 
     if (err) {
-        xil_printf("\r\n ERROR from the processor, code %d (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count, 99 timeout)\r\n", err);
+        xil_printf("@RESULT FAIL 0 0 processor error code %d (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count, 99 timeout)\r\n", err);
         return -1;
     }
     xil_printf(" program of %d instructions finished\r\n", count);
@@ -294,15 +311,15 @@ static void test_vector(void)
     Xil_DCacheFlushRange(B_ADDR, NE * 2);
     Xil_DCacheFlushRange(R_ADDR, NE * 2);
 
-    print_vector("Input A", a, NE, 0);
-    print_vector("Input B", b, NE, 0);
+    print_vector("in", "Input A", a, NE);
+    print_vector("in", "Input B", b, NE);
 
     if (run_program(prog, sizeof(prog) / sizeof(prog[0]))) { failures++; return; }
 
     Xil_DCacheInvalidateRange(R_ADDR, NE * 2);
-    int bad = print_vector("Output R = A + B  (hardware)", r, NE, exp);
-    if (bad) print_vector("Expected R = A + B", exp, NE, 0);
-    verdict("test 1", bad, NE);
+    print_vector("hw", "Output R = A + B (hardware)", r, NE);
+    print_vector("exp", "Expected R = A + B", exp, NE);
+    verdict("test 1", diff16(r, exp, NE), NE);
 }
 
 /* ================================================================== 2. matrix add / sub */
@@ -357,20 +374,20 @@ static void test_matrix(void)
     Xil_DCacheFlushRange(MR_ADDR, MR_BYTES);
     Xil_DCacheFlushRange(MS_ADDR, MR_BYTES);
 
-    print_matrix("Input A", a, MR_ROWS, MR_COLS, MR_PCOLS, 0);
-    print_matrix("Input B", b, MR_ROWS, MR_COLS, MR_PCOLS, 0);
+    print_matrix("in", "Input A", a, MR_ROWS, MR_COLS, MR_PCOLS);
+    print_matrix("in", "Input B", b, MR_ROWS, MR_COLS, MR_PCOLS);
 
     if (run_program(prog, sizeof(prog) / sizeof(prog[0]))) { failures++; return; }
 
     Xil_DCacheInvalidateRange(MR_ADDR, MR_BYTES);
     Xil_DCacheInvalidateRange(MS_ADDR, MR_BYTES);
 
-    int bad_a = print_matrix("Output MADD: R = A + B  (hardware)", ra, MR_ROWS, MR_COLS, MR_PCOLS, ea);
-    if (bad_a) print_matrix("Expected A + B", ea, MR_ROWS, MR_COLS, MR_PCOLS, 0);
-    int bad_s = print_matrix("Output MSUB: R = A - B  (hardware, 16-bit wrap-around)", rs, MR_ROWS, MR_COLS, MR_PCOLS, es);
-    if (bad_s) print_matrix("Expected A - B", es, MR_ROWS, MR_COLS, MR_PCOLS, 0);
-    verdict("test 2 (MADD)", bad_a, MR_ROWS * MR_PCOLS);
-    verdict("test 2 (MSUB)", bad_s, MR_ROWS * MR_PCOLS);
+    print_matrix("hw", "Output MADD: R = A + B (hardware)", ra, MR_ROWS, MR_COLS, MR_PCOLS);
+    print_matrix("exp", "Expected A + B", ea, MR_ROWS, MR_COLS, MR_PCOLS);
+    verdict("test 2 (MADD)", diff16(ra, ea, MR_ROWS * MR_PCOLS), MR_ROWS * MR_PCOLS);
+    print_matrix("hw", "Output MSUB: R = A - B (hardware, 16-bit wrap-around)", rs, MR_ROWS, MR_COLS, MR_PCOLS);
+    print_matrix("exp", "Expected A - B", es, MR_ROWS, MR_COLS, MR_PCOLS);
+    verdict("test 2 (MSUB)", diff16(rs, es, MR_ROWS * MR_PCOLS), MR_ROWS * MR_PCOLS);
 }
 
 /* ================================================================== 3. strided tile */
@@ -426,8 +443,8 @@ static void test_tile(void)
             tb[row * T_COLS + c] = b[i];
             te[row * T_COLS + c] = (u16)(a[i] + b[i]);
         }
-    print_matrix("Input A tile (read from the big matrix with stride)", ta, T_ROWS, T_COLS, T_COLS, 0);
-    print_matrix("Input B tile (read from the big matrix with stride)", tb, T_ROWS, T_COLS, T_COLS, 0);
+    print_matrix("in", "Input A tile (read from the big matrix with stride)", ta, T_ROWS, T_COLS, T_COLS);
+    print_matrix("in", "Input B tile (read from the big matrix with stride)", tb, T_ROWS, T_COLS, T_COLS);
 
     if (run_program(prog, sizeof(prog) / sizeof(prog[0]))) { failures++; return; }
 
@@ -437,8 +454,9 @@ static void test_tile(void)
         for (int c = 0; c < T_COLS; c++)
             tr[row * T_COLS + c] = r[(T_R0 + row) * BIG_PE + T_C0W * 4 + c];
 
-    int bad_tile = print_matrix("Output tile (written into the big result matrix)", tr, T_ROWS, T_COLS, T_COLS, te);
-    if (bad_tile) print_matrix("Expected tile  A + B", te, T_ROWS, T_COLS, T_COLS, 0);
+    print_matrix("hw", "Output tile (written into the big result matrix)", tr, T_ROWS, T_COLS, T_COLS);
+    print_matrix("exp", "Expected tile A + B", te, T_ROWS, T_COLS, T_COLS);
+    print_matrix("hw", "Whole big result matrix (hardware): only the tile may be non-zero", r, BIG_ROWS, BIG_PE, BIG_PE);
 
     /* the whole result matrix, one character per 64-bit word:
      *   T tile word, correct    . untouched word, correct    X wrong value in the word */
@@ -476,28 +494,39 @@ static void test_tile(void)
 
 #define F_SCALAR_A      1               /* srcA is a 1 x 1 scalar (VMUL.S) */
 
-static u32 gprog[40];                   /* the program under construction (every program is at most 32 instructions) */
+static u32 gprog[40];                   /* the program under construction: the processor holds only 32 instructions
+                                         * (INSTRUCTION_COUNT in SIMD_top.v); a longer program stops with error 5 */
 static int glen;
 
 static void emit(u32 w) { gprog[glen++] = w; }
 
 /* a source descriptor: DRAM address, BRAM placement, shape; its result pool field is 0 */
-static void p_mat(int d, u32 ddr, int rows, int cols, int base)
+static void p_mat_s(int d, u32 ddr, int rows, int cols, int base, int stride)    /* stride: DDR row pitch in words */
 {
     emit(DDR_HI(d, ddr));
     emit(DDR_LO(d, ddr));
     emit(LBASE_P(d, base, 0));
-    emit(STRIDE(d, 0));
+    emit(STRIDE(d, stride));
     emit(SHAPE(d, rows, cols));
 }
 
+static void p_mat(int d, u32 ddr, int rows, int cols, int base)
+{
+    p_mat_s(d, ddr, rows, cols, base, 0);
+}
+
 /* a result descriptor: its shape comes from the compute. pool: 0 output buffer, 1 pool A, 2 pool B */
-static void p_dst(int d, u32 ddr, int base, int pool)
+static void p_dst_s(int d, u32 ddr, int base, int pool, int stride)
 {
     emit(DDR_HI(d, ddr));
     emit(DDR_LO(d, ddr));
     emit(LBASE_P(d, base, pool));
-    emit(STRIDE(d, 0));
+    emit(STRIDE(d, stride));
+}
+
+static void p_dst(int d, u32 ddr, int base, int pool)
+{
+    p_dst_s(d, ddr, base, pool, 0);
 }
 
 static u32 rng_state = 0x2545F491u;
@@ -510,21 +539,26 @@ static u16 rnd16(void)                  /* xorshift32 */
     return (u16)(rng_state >> 8);
 }
 
-/* Q1.15 product: signed 16 x 16 -> 32 bits, the low 15 bits dropped, 16 bits kept (no rounding, no saturation) */
-static u16 mulq(u16 a, u16 b)
+/* Q1.15 product: signed 16 x 16 -> 32 bits, add 0.5 (0x4000), the low 15 bits dropped, 16 bits kept
+ * (round half up, no saturation); matches DPU FRAC_BITS = 15, ROUND_EN = 1 */
+static u16 narrow_q15(long long sum)
 {
-    s32 p = (s32)(s16)a * (s32)(s16)b;
-    return (u16)(p >> 15);
+    return (u16)((sum + 0x4000LL) >> 15);   /* arithmetic shift of a signed value */
 }
 
-/* dot product: 32-bit wrapping sum of the products, then the same narrowing */
+static u16 mulq(u16 a, u16 b)
+{
+    return narrow_q15((long long)(s16)a * (long long)(s16)b);
+}
+
+/* dot product: 48-bit accumulator in the hardware (a 64-bit sum here never overflows), then the same narrowing */
 static u16 dot_ref(const u16 *a, const u16 *b, int n)
 {
-    u32 sum = 0;
+    long long sum = 0;
 
     for (int i = 0; i < n; i++)
-        sum += (u32)((s32)(s16)a[i] * (s32)(s16)b[i]);
-    return (u16)((s32)sum >> 15);
+        sum += (long long)(s16)a[i] * (long long)(s16)b[i];
+    return narrow_q15(sum);
 }
 
 /* C = A x B for an m x k matrix (row pitch pa) and a k x n matrix (row pitch pb); the result has the pitch pb,
@@ -533,22 +567,17 @@ static void ref_mmul(const volatile u16 *a, int pa, const volatile u16 *b, int p
 {
     for (int i = 0; i < m; i++)
         for (int c = 0; c < pb; c++) {
-            u32 sum = 0;
+            long long sum = 0;
             if (c < n)
                 for (int kk = 0; kk < k; kk++)
-                    sum += (u32)((s32)(s16)a[i * pa + kk] * (s32)(s16)b[kk * pb + c]);
-            e[i * pb + c] = (c < n) ? (u16)((s32)sum >> 15) : 0;
+                    sum += (long long)(s16)a[i * pa + kk] * (long long)(s16)b[kk * pb + c];
+            e[i * pb + c] = (c < n) ? narrow_q15(sum) : 0;
         }
 }
 
 static void case_result(const char *name, int bad, int n)
 {
-    if (bad == 0) {
-        xil_printf("  [PASS] %s (%d values)\r\n", name, n);
-    } else {
-        xil_printf("  [FAIL] %s: %d of %d values differ\r\n", name, bad, n);
-        failures += bad;
-    }
+    verdict(name, bad, n);
 }
 
 /* compare n elements, print the first few differences in hex, return the number of differences */
@@ -592,7 +621,7 @@ static int run_case(const char *name)
     int err = run_raw(gprog, glen);
 
     if (err) {
-        xil_printf("  [FAIL] %s: processor error code %d\r\n", name, err);
+        xil_printf("@RESULT FAIL 0 0 %s: processor error code %d\r\n", name, err);
         failures++;
         return -1;
     }
@@ -630,9 +659,13 @@ static void vec_case(const char *name, u32 op, int flags, const u16 *a, const u1
     emit(scalar ? COMP_S(op, 2, 0, 1) : COMP(op, 2, 0, 1));
     emit(STORE(2));
     emit(WAIT_IDLE(2));
+    print_vector("in", scalar ? "Input A (scalar)" : "Input A", a, scalar ? 1 : n_in);
+    print_vector("in", "Input B", b, n_in);
     if (run_case(name)) return;
 
     Xil_DCacheInvalidateRange(X_R1, (n_out + 4) * 2);
+    print_vector("hw", "Output (hardware)", pr, n_out);
+    print_vector("exp", "Expected", exp, n_out);
     int bad = compare16(pr, exp, n_out) + guard_bad(pr, n_out);
     case_result(name, bad, n_out);
 }
@@ -679,11 +712,13 @@ static void mmul_case(const char *name, int m, int k, int n)
     emit(COMP(MMUL, 2, 0, 1));
     emit(STORE(2));
     emit(WAIT_IDLE(2));
+    print_matrix("in", "Input A", a, m, k, pa);
+    print_matrix("in", "Input B", b, k, n, pb);
     if (run_case(name)) return;
 
     Xil_DCacheInvalidateRange(X_R1, (m * pb + 4) * 2);
-    int shown_bad = print_matrix("Output C = A x B  (hardware)", r, m, n, pb, e);
-    if (shown_bad) print_matrix("Expected C = A x B", e, m, n, pb, 0);
+    print_matrix("hw", "Output C = A x B (hardware)", r, m, n, pb);
+    print_matrix("exp", "Expected C = A x B", e, m, n, pb);
     int bad = compare16(r, e, m * pb) + guard_bad(r, m * pb);
     case_result(name, bad, m * pb);
 }
@@ -719,7 +754,7 @@ static void test_vmul(void)
         e[i] = mulq(a[i], b[i]);
     }
     if (e[0] != 0x1000 || e[1] != 0xF000 || e[2] != 0x8000 || e[3] != 0x7FFE) {
-        xil_printf("  [FAIL] the software reference itself is wrong on the known values\r\n");
+        xil_printf("@RESULT FAIL 0 0 the software reference itself is wrong on the known values\r\n");
         failures++;
     }
     vec_case("VMUL: 8 corner pairs + 24 random elements", VMUL, 0, a, b, 32, e, 32);
@@ -821,9 +856,20 @@ static void wb_case(const char *name, int to_b, int m, int k, int n, int p)
     emit(to_b ? COMP(MMUL, 3, 4, 2) : COMP(MMUL, 3, 2, 4));      /* C2 reads C1 from the pool */
     emit(STORE(3));
     emit(WAIT_IDLE(3));
+    print_matrix("in", "Input A", a, m, k, pk);
+    print_matrix("in", "Input B", b, k, n, pn);
+    print_matrix("in", to_b ? "Input F (loaded into pool A)" : "Input E (loaded into pool B)", x, xr, to_b ? m : p, xp);
+    print_matrix("mid", "C1 = A x B expected (kept in the pool, never read back)", c1, m, n, pn);
     if (run_case(name)) return;
 
     Xil_DCacheInvalidateRange(X_R1, (nout + 4) * 2);
+    {
+        int rrows = to_b ? p : m;                                /* C2: p x n (pitch pn) or m x p (pitch pp) */
+        int rcols = to_b ? n : p;
+        int rpit  = to_b ? pn : pp;
+        print_matrix("hw", "Output C2 (hardware)", r, rrows, rcols, rpit);
+        print_matrix("exp", "Expected C2", e2, rrows, rcols, rpit);
+    }
     int bad = compare16(r, e2, nout) + guard_bad(r, nout);
     case_result(name, bad, nout);
 }
@@ -877,13 +923,21 @@ static void test_high_ids(void)
     emit(STORE(13));
     emit(STORE(12));
     emit(WAIT_IDLE(12));
+    print_vector("in", "Input d10 (A)", a, 16);
+    print_vector("in", "Input d11 (B)", b, 16);
     if (run_case("descriptors d10..d15")) return;
 
     Xil_DCacheInvalidateRange(X_R1, 64);
     Xil_DCacheInvalidateRange(X_R2, 32);
     Xil_DCacheInvalidateRange(X_R3, 32);
+    print_vector("hw", "d15 = d10 + d11 (hardware)", r1, 16);
+    print_vector("exp", "Expected d10 + d11", eadd, 16);
     case_result("d15 = d10 + d11 (VADD)", compare16(r1, eadd, 16) + guard_bad(r1, 16), 16);
+    print_vector("hw", "d13 = d10 . d11 (hardware)", r2, 4);
+    print_vector("exp", "Expected dot product", edot, 4);
     case_result("d13 = d10 . d11 (VDOT)", compare16(r2, edot, 4) + guard_bad(r2, 4), 4);
+    print_vector("hw", "d12 = d10 . d11, second VDOT (hardware)", r3, 4);
+    print_vector("exp", "Expected dot product", edot, 4);
     case_result("d12 = d10 . d11 (second VDOT)", compare16(r3, edot, 4) + guard_bad(r3, 4), 4);
 }
 
@@ -893,9 +947,9 @@ static void err_case(const char *name, int expected)
     int err = run_raw(gprog, glen);
 
     if (err == expected) {
-        xil_printf("  [PASS] %s: error code %d as expected\r\n", name, err);
+        xil_printf("@RESULT PASS 0 0 %s: error code %d as expected\r\n", name, err);
     } else {
-        xil_printf("  [FAIL] %s: error code %d, expected %d\r\n", name, err, expected);
+        xil_printf("@RESULT FAIL 0 0 %s: error code %d, expected %d\r\n", name, err, expected);
         failures++;
     }
     settle();
@@ -941,12 +995,426 @@ static void test_errors(void)
     glen = 0;
     emit(0x08u << 27);                                           /* reserved opcode 01000 */
     err_case("reserved opcode 01000", 1);
+
+    glen = 0;
+    emit(JUMP(5, 0));                                            /* a 1-instruction program: target 5 is outside it */
+    err_case("JUMP target beyond the program", 5);
+
+    glen = 0;
+    emit(JUMP(1, 1));                                            /* the wait bit does not change the check */
+    err_case("JUMP (wait) target beyond the program", 5);
+}
+
+/* ================================================================== 12..14. JUMP and the GO handshake */
+/* One round = VLOAD_PAIR, VADD, VSTORE on 16 elements (4 words), the same descriptors every round. The PS puts new
+ * random input into DDR before every round and clears the result region to a marker, so a stale DONE or a stale
+ * result shows up as a wrong value. */
+#define J_NE            16
+
+static u16 j_exp[J_NE];
+
+static void j_new_round(void)                   /* PS side: new input in DDR, result region cleared */
+{
+    volatile u16 *a = (u16 *)X_A;
+    volatile u16 *b = (u16 *)X_B;
+    volatile u16 *r = (u16 *)X_R1;
+
+    for (int i = 0; i < J_NE; i++) {
+        a[i] = rnd16();
+        b[i] = rnd16();
+        j_exp[i] = (u16)(a[i] + b[i]);
+    }
+    for (int i = 0; i < J_NE + 4; i++) r[i] = 0xBEEF;
+    Xil_DCacheFlushRange(X_A, J_NE * 2);
+    Xil_DCacheFlushRange(X_B, J_NE * 2);
+    Xil_DCacheFlushRange(X_R1, (J_NE + 4) * 2);
+    print_vector("in", "Input A", a, J_NE);
+    print_vector("in", "Input B", b, J_NE);
+}
+
+static void j_setup(void)                       /* descriptors, set once: d0 = A, d1 = B, d2 = result */
+{
+    glen = 0;
+    p_mat(0, X_A, 1, J_NE, 0);
+    p_mat(1, X_B, 1, J_NE, 0);
+    p_dst(2, X_R1, 0, 0);
+}
+
+static void j_body(void)                        /* one round */
+{
+    emit(LOAD_PAIR(0, 1));
+    emit(COMP(VADD, 2, 0, 1));
+    emit(STORE(2));
+}
+
+static void j_load(void)                        /* write gprog into the instruction memory (START is separate) */
+{
+    print_prog(gprog, glen);
+    for (int i = 0; i < glen; i++)
+        W(INSTR_BASE + 4 * i, gprog[i]);
+    W(PROC_INST_COUNT, glen);
+}
+
+/* poll PROC_STATUS until one of the bits in `mask` is set; 0 on a timeout */
+static u32 j_poll(u32 mask)
+{
+    for (u32 t = 0; t < 4000000u; t++) {
+        u32 st = R(PROC_STATUS);
+        if (st & mask) return st;
+    }
+    return 0;
+}
+
+/* the round's result in DDR against the reference */
+static void j_check(const char *name)
+{
+    volatile u16 *r = (u16 *)X_R1;
+
+    Xil_DCacheInvalidateRange(X_R1, (J_NE + 4) * 2);
+    print_vector("hw", "Output (hardware)", r, J_NE);
+    print_vector("exp", "Expected A + B", j_exp, J_NE);
+    case_result(name, compare16(r, j_exp, J_NE) + guard_bad(r, J_NE), J_NE);
+}
+
+/* the program is waiting for the PS: DONE and BUSY both set. returns 0 when so */
+static int j_expect_waiting(const char *name)
+{
+    u32 st = j_poll(ST_DONE | ST_ERR);
+
+    if (st == 0 || (st & ST_ERR)) {
+        xil_printf("@RESULT FAIL 0 0 %s: no DONE (status %d)\r\n", name, (int)st);
+        failures++;
+        return -1;
+    }
+    if (!(st & ST_BUSY)) {
+        xil_printf("@RESULT FAIL 0 0 %s: DONE but BUSY is 0, the program ended instead of waiting for GO\r\n", name);
+        failures++;
+        return -1;
+    }
+    return 0;
+}
+
+/* the program has ended (DONE, BUSY = 0). returns 0 when so */
+static int j_expect_finished(const char *name)
+{
+    u32 st = j_poll(ST_DONE | ST_ERR);
+
+    if (st == 0 || (st & ST_ERR)) {
+        xil_printf("@RESULT FAIL 0 0 %s: no DONE (status %d)\r\n", name, (int)st);
+        failures++;
+        return -1;
+    }
+    if (st & ST_BUSY) {
+        xil_printf("@RESULT FAIL 0 0 %s: DONE and BUSY, the program is still waiting for a GO\r\n", name);
+        failures++;
+        return -1;
+    }
+    return 0;
+}
+
+/* 3 rounds: round, JUMP <next>,1, round, JUMP <next>,1, round. The target is the next instruction: the wait is a
+ * sync point with the PS, the program does not loop and ends after the last round. */
+static void test_jump_sync(void)
+{
+    banner("TEST 12: JUMP <next>,wait  and  PROC_CTRL.GO  (3 rounds, new input every round)");
+    xil_printf(" program: setup | round | JUMP next,wait | round | JUMP next,wait | round | WAIT\r\n");
+    xil_printf(" PS: START, then per round: wait for DONE with BUSY (program is waiting), check the result,\r\n");
+    xil_printf("     new input, GO. After the last round the program ends (DONE, BUSY = 0).\r\n");
+
+    j_setup();
+    for (int k = 0; k < 3; k++) {
+        j_body();
+        if (k < 2) emit(JUMP(glen + 1, 1));                      /* sync point, then on to the next instruction */
+    }
+    emit(WAIT_IDLE(2));
+
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+
+    for (int k = 0; k < 3; k++) {
+        char name[24] = "round 0";
+        name[6] = (char)('0' + k);
+
+        if (k < 2) { if (j_expect_waiting(name)) return; }
+        else       { if (j_expect_finished(name)) return; }
+        j_check(name);
+
+        if (k < 2) {
+            j_new_round();                                       /* result region cleared, new input */
+            W(PROC_CTRL, CTRL_GO);
+        }
+    }
+}
+
+/* a program with one sync point between two rounds */
+static void j_two_rounds(void)
+{
+    j_setup();
+    j_body();
+    emit(JUMP(glen + 1, 1));
+    j_body();
+    emit(WAIT_IDLE(2));
+}
+
+/* early GO is remembered, GO while idle is ignored */
+static void test_jump_go_rules(void)
+{
+    banner("TEST 13: GO is sticky until used, and ignored while the processor is idle");
+
+    /* (a) a GO right after START: it arrives before the program reaches the wait and has to be remembered, so
+     *     the wait passes by itself and the program finishes without another GO */
+    j_two_rounds();
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+    W(PROC_CTRL, CTRL_GO);
+    if (j_expect_finished("early GO: the program ends without a second GO") == 0)
+        j_check("early GO: result");
+
+    /* (b) a GO while idle must not be remembered: the next program has to stop at its wait */
+    W(PROC_CTRL, CTRL_GO);                                       /* idle: ignored */
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+    if (j_expect_waiting("GO while idle: the program waits at the sync point") == 0) {
+        j_check("GO while idle: round 0");
+        j_new_round();
+        W(PROC_CTRL, CTRL_GO);
+        if (j_expect_finished("GO while idle: after the GO") == 0)
+            j_check("GO while idle: round 1");
+    }
+}
+
+/* backward JUMP with the wait bit: the same round runs once per GO. Nothing stops it (no CSR for that), so
+ * this test is the last one; a reset of the PL is needed afterwards. */
+static void test_jump_loop(void)
+{
+    banner("TEST 14: JUMP back to the round + wait  (loop, one round per GO, 4 rounds)");
+    xil_printf(" program: setup | loop: round | JUMP loop,wait   (descriptors are set once, only the round repeats)\r\n");
+    xil_printf(" the program keeps waiting for a GO at the end: reset the PL before running anything else\r\n");
+
+    j_setup();
+    int loop_pc = glen;
+    j_body();
+    emit(JUMP(loop_pc, 1));
+
+    j_new_round();
+    j_load();
+    W(PROC_CTRL, CTRL_START);
+
+    for (int k = 0; k < 4; k++) {
+        char name[24] = "loop round 0";
+        name[11] = (char)('0' + k);
+
+        if (j_expect_waiting(name)) return;
+        j_check(name);
+        if (k < 3) {
+            j_new_round();
+            W(PROC_CTRL, CTRL_GO);
+        }
+    }
+}
+
+/* ================================================================== 15. 64 x 64 matrix multiply, 16 x 16 tiles */
+/* C = A x B for 64 x 64 matrices (Q1.15 elements, row-major, 16 words = 64 elements per row in DDR).
+ * The hardware multiplies at most what fits a buffer, so the PS cuts the problem into 16 x 16 tiles:
+ *
+ *     C(i,j) = A(i,0) x B(0,j) + A(i,1) x B(1,j) + A(i,2) x B(2,j) + A(i,3) x B(3,j)        (i, j = 0..3)
+ *
+ * The processor holds only 32 instructions per program, and the descriptor fields (DDR address, BRAM place,
+ * stride, shape, result pool) survive from one program to the next. So the fields that never change are set
+ * once by 3 setup programs (A tile descriptors, B tile descriptors, result descriptors), and each of the 16 tile
+ * programs only moves the DDR addresses (SET_DDR_LO: the high half of every address is the same) and runs the
+ * compute: 9 SET_DDR_LO + 4 VLOAD_PAIR + 7 compute + VSTORE + WAIT = 22 instructions. Per tile program, with the
+ * pool layout below:
+ *   - 4 x VLOAD_PAIR      A(i,k) -> pool A word 64*k, B(k,j) -> pool B word 64*k      (SET_STRIDE 16: one DMA
+ *                         transaction per tile row, the tile is cut out of the big matrix while it is loaded)
+ *   - P0 = A(i,0) x B(0,j)  MMUL, result written into pool A word 256   (SET_LBASE pool field = 1)
+ *   - P1 = A(i,1) x B(1,j)  MMUL, result into pool B word 256
+ *   - S1 = P0 + P1          MADD (srcA from pool A, srcB from pool B), result into pool A word 320
+ *   - P2 = A(i,2) x B(2,j)  MMUL, result into pool B word 320
+ *   - S2 = S1 + P2          MADD, result into pool A word 384
+ *   - P3 = A(i,3) x B(3,j)  MMUL, result into pool B word 384
+ *   - F  = S2 + P3          MADD, result into the output buffer
+ *   - VSTORE F              strided: one DMA transaction per tile row into the big C matrix
+ * Every region has its own place, so no load, compute result or store overlaps another one.
+ *
+ * Every MMUL narrows its partial result to 16 bits (Q1.15, rounded) before the MADD adds it (16-bit wrap), so
+ * the hardware gives the sum of 4 rounded partial results. g_etile is that reference and has to match exactly.
+ * g_eexact rounds only once at the end (full-width accumulation); it is printed for comparison, the
+ * difference is the rounding of the 4 partial results (a few LSB). */
+#define G_N             64              /* matrix size in elements */
+#define G_T             16              /* tile size */
+#define G_NT            (G_N / G_T)     /* tiles per side = K chunks per C tile */
+#define G_PW            (G_N / 4)       /* DDR row pitch in 64-bit words */
+#define G_TW            (G_T * G_T / 4) /* words of one tile in a buffer */
+#define G_A_ADDR        0x18000000u
+#define G_B_ADDR        0x18100000u
+#define G_C_ADDR        0x19000000u
+#define G_BYTES         (G_N * G_N * 2)
+
+static u16 g_etile[G_N * G_N];          /* reference: sum of the 4 rounded K-chunk results */
+static u16 g_eexact[G_N * G_N];         /* reference: one rounding at the end */
+
+static u16 g_value(void)                /* random element in -0.244 .. +0.244, so the sums of 64 products do not wrap */
+{
+    return (u16)(s16)((int)(rnd16() % 16001u) - 8000);
+}
+
+/* byte address of tile (ti, tj) of a 64 x 64 matrix of 16-bit elements */
+static u32 g_tile_addr(u32 base, int ti, int tj)
+{
+    return base + 2u * (u32)(ti * G_T * G_N + tj * G_T);
+}
+
+static void g_reference(const volatile u16 *a, const volatile u16 *b)
+{
+    for (int i = 0; i < G_N; i++)
+        for (int j = 0; j < G_N; j++) {
+            long long all = 0;
+            u16 tiled = 0;
+
+            for (int kc = 0; kc < G_NT; kc++) {
+                long long part = 0;
+                for (int kk = 0; kk < G_T; kk++) {
+                    int k = kc * G_T + kk;
+                    part += (long long)(s16)a[i * G_N + k] * (long long)(s16)b[k * G_N + j];
+                }
+                tiled = (u16)(tiled + narrow_q15(part));
+                all += part;
+            }
+            g_etile[i * G_N + j]  = tiled;
+            g_eexact[i * G_N + j] = narrow_q15(all);
+        }
+}
+
+/* descriptors: d0..d3 = A(ti,k), d4..d7 = B(k,tj), d8..d11 = P0..P3, d12 = S1, d13 = S2, d14 = F
+ * (15 of the 16 descriptors) */
+#define G_DF            14
+
+/* run the program in gprog once and report it as a case (so the viewer lists the setup programs too) */
+static int g_run(const char *name)
+{
+    if (run_case(name)) return -1;
+    verdict(name, 0, 0);
+    return 0;
+}
+
+/* the fixed fields of all descriptors: three programs of 20, 20 and 28 instructions */
+static int g_setup(void)
+{
+    glen = 0;
+    for (int k = 0; k < G_NT; k++)
+        p_mat_s(k, g_tile_addr(G_A_ADDR, 0, k), G_T, G_T, G_TW * k, G_PW);       /* A(.,k) -> pool A word 64*k */
+    if (g_run("setup: descriptors d0..d3 (A tiles)")) return -1;
+
+    glen = 0;
+    for (int k = 0; k < G_NT; k++)
+        p_mat_s(G_NT + k, g_tile_addr(G_B_ADDR, k, 0), G_T, G_T, G_TW * k, G_PW); /* B(k,.) -> pool B word 64*k */
+    if (g_run("setup: descriptors d4..d7 (B tiles)")) return -1;
+
+    glen = 0;
+    p_dst(8,  G_C_ADDR, 4 * G_TW,     1);                        /* P0 -> pool A word 256 */
+    p_dst(9,  G_C_ADDR, 4 * G_TW,     2);                        /* P1 -> pool B word 256 */
+    p_dst(10, G_C_ADDR, 5 * G_TW,     2);                        /* P2 -> pool B word 320 */
+    p_dst(11, G_C_ADDR, 6 * G_TW,     2);                        /* P3 -> pool B word 384 */
+    p_dst(12, G_C_ADDR, 5 * G_TW,     1);                        /* S1 -> pool A word 320 */
+    p_dst(13, G_C_ADDR, 6 * G_TW,     1);                        /* S2 -> pool A word 384 */
+    p_dst_s(G_DF, g_tile_addr(G_C_ADDR, 0, 0), 0, 0, G_PW);      /* F  -> output word 0, stored with stride */
+    return g_run("setup: result descriptors d8..d14");
+}
+
+/* the program for C tile (ti, tj): new DDR addresses, then the compute */
+static void g_tile_program(int ti, int tj)
+{
+    glen = 0;
+    for (int k = 0; k < G_NT; k++) {
+        emit(DDR_LO(k,        g_tile_addr(G_A_ADDR, ti, k)));    /* d0..d3 = A(ti,k) */
+        emit(DDR_LO(G_NT + k, g_tile_addr(G_B_ADDR, k, tj)));    /* d4..d7 = B(k,tj) */
+    }
+    emit(DDR_LO(G_DF, g_tile_addr(G_C_ADDR, ti, tj)));           /* d14 = where C(ti,tj) is stored */
+
+    for (int k = 0; k < G_NT; k++)
+        emit(LOAD_PAIR(k, G_NT + k));
+    emit(COMP(MMUL, 8, 0, 4));                                   /* P0 = A(i,0) x B(0,j) */
+    emit(COMP(MMUL, 9, 1, 5));                                   /* P1 = A(i,1) x B(1,j) */
+    emit(COMP(MADD, 12, 8, 9));                                  /* S1 = P0 + P1 */
+    emit(COMP(MMUL, 10, 2, 6));                                  /* P2 */
+    emit(COMP(MADD, 13, 12, 10));                                /* S2 = S1 + P2 */
+    emit(COMP(MMUL, 11, 3, 7));                                  /* P3 */
+    emit(COMP(MADD, G_DF, 13, 11));                              /* F = S2 + P3 */
+    emit(STORE(G_DF));
+    emit(WAIT_IDLE(G_DF));
+}
+
+static void test_tiled(void)
+{
+    volatile u16 *a = (u16 *)G_A_ADDR;
+    volatile u16 *b = (u16 *)G_B_ADDR;
+    volatile u16 *c = (u16 *)G_C_ADDR;
+
+    banner("TEST 15: 64 x 64 matrix multiply in 16 x 16 tiles  (K split into 4 chunks)");
+    xil_printf(" C = A x B, %d x %d elements, %d x %d tiles: %d C tiles, 4 MMUL + 3 MADD + 1 strided store each (22 instructions)\r\n",
+               G_N, G_N, G_T, G_T, G_NT * G_NT);
+    xil_printf(" pool A: A tiles at words 0, 64, 128, 192; P0 at 256, S1 at 320, S2 at 384\r\n");
+    xil_printf(" pool B: B tiles at words 0, 64, 128, 192; P1 at 256, P2 at 320, P3 at 384\r\n");
+    xil_printf(" the partial results never leave the chip; every MMUL rounds to 16 bits, so the reference is the sum of 4 rounded K chunks\r\n");
+
+    for (int i = 0; i < G_N * G_N; i++) {
+        a[i] = g_value();
+        b[i] = g_value();
+        c[i] = 0xBEEF;                                           /* untouched marker */
+    }
+    Xil_DCacheFlushRange(G_A_ADDR, G_BYTES);
+    Xil_DCacheFlushRange(G_B_ADDR, G_BYTES);
+    Xil_DCacheFlushRange(G_C_ADDR, G_BYTES);
+    g_reference(a, b);
+
+    xil_printf("@TILING %d %d %d %d\r\n", G_N, G_N, G_N, G_T);
+
+    if (g_setup()) { failures++; return; }                       /* descriptors, once */
+
+    for (int ti = 0; ti < G_NT; ti++)
+        for (int tj = 0; tj < G_NT; tj++) {
+            char name[] = "tile (0,0)";
+            name[6] = (char)('0' + ti);
+            name[8] = (char)('0' + tj);
+
+            g_tile_program(ti, tj);
+            if (run_case(name)) continue;
+
+            Xil_DCacheInvalidateRange(G_C_ADDR, G_BYTES);
+            int bad = 0;
+            for (int r = 0; r < G_T; r++)
+                for (int cc = 0; cc < G_T; cc++) {
+                    int i = (ti * G_T + r) * G_N + tj * G_T + cc;
+                    bad += (c[i] != g_etile[i]);
+                }
+            verdict(name, bad, G_T * G_T);
+        }
+
+    Xil_DCacheInvalidateRange(G_C_ADDR, G_BYTES);
+    print_matrix("in",    "Input A (64 x 64)", a, G_N, G_N, G_N);
+    print_matrix("in",    "Input B (64 x 64)", b, G_N, G_N, G_N);
+    print_matrix("hw",    "Output C = A x B (hardware, assembled from 16 tiles)", c, G_N, G_N, G_N);
+    print_matrix("exp",   "Expected C (sum of 4 rounded K chunks)", g_etile, G_N, G_N, G_N);
+    print_matrix("exact", "Reference C (full-width sum, one rounding at the end)", g_eexact, G_N, G_N, G_N);
+
+    int worst = 0;
+    for (int i = 0; i < G_N * G_N; i++) {
+        int d = (int)(s16)(u16)(c[i] - g_eexact[i]);
+        if (d < 0) d = -d;
+        if (d > worst) worst = d;
+    }
+    xil_printf(" largest difference between the hardware and the one-rounding reference: %d LSB\r\n", worst);
+    verdict("whole 64 x 64 result", diff16(c, g_etile, G_N * G_N), G_N * G_N);
 }
 
 int main(void)
 {
     xil_printf("\r\n SIMD processor test: every compute instruction, corner cases and error codes\r\n");
-    xil_printf(" (16-bit elements, 4 per 64-bit word; '*' marks a wrong value, padding lanes are shown in hex after '|')\r\n");
+    xil_printf(" (16-bit elements, 4 per 64-bit word; lines starting with '@' are read by sw/simd_viewer.py)\r\n");
 
     test_vector();
     test_matrix();
@@ -959,6 +1427,10 @@ int main(void)
     test_writeback();
     test_high_ids();
     test_errors();
+    test_tiled();                       /* test 15 */
+    test_jump_sync();
+    test_jump_go_rules();
+    test_jump_loop();                   /* last: the loop keeps waiting for a GO, only a reset stops it */
 
     rule('=');
     if (failures == 0)

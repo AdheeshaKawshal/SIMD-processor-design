@@ -15,6 +15,8 @@
  *   [31:27] opcode | [26:22] descriptor | [21:0] operands
  *   compute: dst [26:22], srcA [21:17], srcB [16:12], bit 11 = srcA is a scalar (VMUL.S)
  *   SET_LBASE: [17:16] = where a compute writes this descriptor's result (0 output buffer, 1 pool A, 2 pool B)
+ *   JUMP: bit 26 = wait for the PS (finish everything, raise DONE with BUSY = 1, jump after GO), [9:0] target
+ * Products and sums are narrowed from Q2.30 to Q1.15 with round half up (no saturation).
  * Matches sw/test.c.
  */
 #ifndef SIMD_H
@@ -49,6 +51,7 @@
 #define SIMD_OP_VLOAD_PAIR   0x19u
 #define SIMD_OP_VSTORE       0x1Au
 #define SIMD_OP_WAIT         0x1Du
+#define SIMD_OP_JUMP         0x1Eu
 
 /* ---------------------------------------------------------------- instruction builders */
 #define SIMD_INSTR(op, d, x)        (((u32)(op) << 27) | ((u32)(d) << 22) | (u32)(x))
@@ -66,6 +69,10 @@
 #define SIMD_I_LBASE_POOL(d, b, pool) SIMD_INSTR(SIMD_OP_SET_LBASE, d, ((u32)(pool) << 16) | (u32)(b))  /* pool: 0 output buffer, 1 A, 2 B */
 #define SIMD_I_LOAD(d, pool)        SIMD_INSTR(SIMD_OP_VLOAD, d, (u32)(pool) << 20)   /* single load; pool: 0 = A, 1 = B */
 
+/* pc = target (an instruction index inside the program). wait = 1: first finish everything, raise DONE
+ * (BUSY stays 1) and wait for simd_go(). A loop never ends by itself: only a reset of the PL stops it. */
+#define SIMD_I_JUMP(target, wait)   (((u32)SIMD_OP_JUMP << 27) | ((u32)(wait) << 26) | (u32)(target))
+
 /* ---------------------------------------------------------------- return codes */
 enum {
     SIMD_OK = 0,
@@ -74,7 +81,8 @@ enum {
     SIMD_ERR_ALIGN      = -3,   /* a DDR address is not 32-byte aligned */
     SIMD_ERR_PROG_FULL  = -4,   /* more than SIMD_MAX_INSTR instructions */
     SIMD_ERR_HW         = -5,   /* the processor reported an error, see simd_get_error() */
-    SIMD_ERR_TIMEOUT    = -6    /* the processor did not finish in time */
+    SIMD_ERR_TIMEOUT    = -6,   /* the processor did not finish in time */
+    SIMD_ERR_BUSY       = -7    /* a program is still running (or waiting in a JUMP loop): reset the PL */
 };
 
 /* ---------------------------------------------------------------- program */
@@ -86,7 +94,9 @@ typedef struct {
 /* ---------------------------------------------------------------- layer 1: driver */
 int  simd_load_program(const simd_prog_t *p);   /* write the words and the count */
 void simd_start(void);
-int  simd_wait(u32 max_polls);                  /* SIMD_OK, SIMD_ERR_HW or SIMD_ERR_TIMEOUT */
+int  simd_wait(u32 max_polls);                  /* until DONE (program end, or a JUMP waiting for GO) */
+void simd_go(void);                             /* release a waiting JUMP; clears DONE */
+int  simd_busy(void);                           /* 1 while a program runs or waits */
 u32  simd_get_error(void);                      /* hardware error code (1 opcode, 2 descriptor, 3 DMA, 4 size, 5 count) */
 void simd_clear_error(void);
 int  simd_run(const simd_prog_t *p);            /* load + start + wait; clears a hardware error */

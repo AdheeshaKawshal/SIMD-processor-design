@@ -7,12 +7,13 @@
 #include "xil_printf.h"
 
 #define SIMD_REG         0x40000000u     /* base address of S_AXI of SIMD_top */
-#define SIMD_CTRL        0x80            /* bit0 START, bit3 CLR_ERR */
+#define SIMD_CTRL        0x80            /* bit0 START, bit1 GO, bit3 CLR_ERR */
 #define SIMD_STATUS      0x84            /* bit0 idle, bit1 busy, bit2 done, bit3 error */
 #define SIMD_INST_COUNT  0x88
 #define SIMD_ERR_CODE    0x90
 #define SIMD_INSTR_BASE  0x800
 
+#define ST_BUSY          0x2u
 #define ST_DONE          0x4u
 #define ST_ERROR         0x8u
 
@@ -23,6 +24,7 @@
 int simd_load_program(const simd_prog_t *p)
 {
     if (p == 0 || p->n == 0 || p->n > SIMD_MAX_INSTR) return SIMD_ERR_ARG;
+    if (simd_busy()) return SIMD_ERR_BUSY;          /* instruction memory writes would be ignored */
 
     for (u32 i = 0; i < p->n; i++)
         REG_W(SIMD_INSTR_BASE + 4 * i, p->w[i]);
@@ -33,6 +35,16 @@ int simd_load_program(const simd_prog_t *p)
 void simd_start(void)
 {
     REG_W(SIMD_CTRL, 1);
+}
+
+void simd_go(void)
+{
+    REG_W(SIMD_CTRL, 0x2);
+}
+
+int simd_busy(void)
+{
+    return (REG_R(SIMD_STATUS) & ST_BUSY) != 0;
 }
 
 int simd_wait(u32 max_polls)

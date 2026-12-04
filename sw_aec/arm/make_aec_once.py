@@ -2,7 +2,7 @@
 Writes aec_once.c: one iteration of the LMS echo canceller on the SIMD hardware, in three steps
 (vector dot product, scalar x vector, vector add), with real data taken from the audio test set.
 
-    python make_aec_once.py [--data ../data_audio64_t07] [--n 100000]
+    python make_aec_once.py [--data ../data_echo_1] [--n 100000]
 
 The weights are the ones the filter has reached at sample n (computed here with the Q1.15 model), x is the
 64 newest far-end samples at n and d the microphone sample at n.  Copy aec_once.c into a Vitis application.
@@ -11,7 +11,7 @@ import argparse, os
 import numpy as np
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default="../data_audio64_t07")
+ap.add_argument("--data", default="../data_echo_1")
 ap.add_argument("--n", type=int, default=100000)
 ap.add_argument("--mu", type=int, default=1638)
 a = ap.parse_args()
@@ -30,14 +30,15 @@ for k in range(a.n + 1):
     if k == a.n: break
     y = sat((int(np.dot(w, xb)) + 16384) >> 15); e = sat(d[k] - y)
     if not fz[k]:
-        w = np.clip(w + ((MU * e * xb + (1 << 29)) >> 30), -32768, 32767)
+        gk = sat((MU * e + 16384) >> 15)
+        w = np.clip(w + ((gk * xb + 16384) >> 15), -32768, 32767)
 
-# what the hardware has to produce, step by step (VDOT / VMUL.S floor, VADD wraps)
+# what the hardware has to produce, step by step (VDOT / VMUL.S round half up, VADD wraps)
 wrap = lambda v: ((v + 32768) & 0xFFFF) - 32768
-acc = int(np.dot(w, xb)); y_hw = wrap(acc >> 15)
+acc = int(np.dot(w, xb)); y_hw = wrap((acc + 16384) >> 15)
 e_hw = sat(d[a.n] - y_hw)
 g_hw = sat((MU * e_hw + 16384) >> 15)
-upd = np.array([wrap((g_hw * int(v)) >> 15) for v in xb])
+upd = np.array([wrap((g_hw * int(v) + 16384) >> 15) for v in xb])
 wnew = np.array([wrap(int(p) + int(q)) for p, q in zip(w, upd)])
 
 arr = lambda v: ", ".join(str(int(t)) for t in v)

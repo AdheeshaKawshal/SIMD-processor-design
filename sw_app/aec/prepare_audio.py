@@ -1,7 +1,7 @@
 """
 PC side, before the board run: makes audio_in.bin (what aec_main.c expects in DDR) and WAV files to listen to.
 
-    python prepare_audio.py                                     # the project's data set, 60 s, 64 taps
+    python prepare_audio.py                                     # the test data in data/, 60 s, 64 taps
     python prepare_audio.py --taps 256 --mu 0.02
     python prepare_audio.py --far far.wav --mic mic.wav         # your own pair of recordings
 
@@ -21,13 +21,15 @@ RUN = os.path.join(HERE, "run")
 FS = 8000
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--data", default=os.path.join(HERE, "..", "..", "sw_aec", "data_echo_1"),
-                help="folder with x_q.txt and d_q.txt")
+ap.add_argument("--data", default=os.path.join(HERE, "data"),
+                help="folder with far_end.wav and microphone.wav")
 ap.add_argument("--far", help="far-end WAV file (use together with --mic)")
 ap.add_argument("--mic", help="microphone WAV file")
 ap.add_argument("--seconds", type=float, default=60.0, help="how much of the recording to use (at most 120)")
 ap.add_argument("--taps", type=int, default=64, help="filter length, a multiple of 16, at most 1024")
 ap.add_argument("--mu", type=float, default=0.05, help="step size")
+ap.add_argument("--eg-on-simd", action="store_true",
+                help="compute e = d - y and g = mu * e in the processor instead of on the ARM")
 a = ap.parse_args()
 
 
@@ -48,8 +50,8 @@ if bool(a.far) != bool(a.mic):
 if a.far:
     x, d = load_wav(a.far), load_wav(a.mic)
 else:
-    x = np.loadtxt(os.path.join(a.data, "x_q.txt")).astype(np.int16)
-    d = np.loadtxt(os.path.join(a.data, "d_q.txt")).astype(np.int16)
+    x = load_wav(os.path.join(a.data, "far_end.wav"))
+    d = load_wav(os.path.join(a.data, "microphone.wav"))
 
 n = min(len(x), len(d), int(a.seconds * FS), 120 * FS) & ~1
 mu = int(round(a.mu * 32768))
@@ -59,11 +61,11 @@ if n < 2 or not 0 < mu < 32768:
     ap.error("nothing to process, or --mu out of range")
 
 os.makedirs(RUN, exist_ok=True)
-header = struct.pack("<8I", 0x31434541, n, a.taps, mu, 0, 0, 0, 0)
+header = struct.pack("<8I", 0x31434541, n, a.taps, mu, int(a.eg_on_simd), 0, 0, 0)
 pairs = np.stack([x[:n], d[:n]], axis=1).astype("<i2")
 with open(os.path.join(RUN, "audio_in.bin"), "wb") as f:
     f.write(header + pairs.tobytes())
 wavfile.write(os.path.join(RUN, "far_end.wav"), FS, x[:n])
 wavfile.write(os.path.join(RUN, "microphone.wav"), FS, d[:n])
-print(f"{n} samples ({n / FS:.1f} s), {a.taps} taps, mu = {mu}/32768")
+print(f"{n} samples ({n / FS:.1f} s), {a.taps} taps, mu = {mu}/32768, e and g on the {'SIMD processor' if a.eg_on_simd else 'ARM'}")
 print("wrote audio_in.bin, far_end.wav, microphone.wav in", RUN)

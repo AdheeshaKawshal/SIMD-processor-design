@@ -1,0 +1,56 @@
+# sw_app: software for the 16-PE SIMD processor
+
+Bare-metal C for the Zybo Z7-10 (ARM Cortex-A9).
+
+| File | Contents |
+|---|---|
+| `accel.h` | Library declarations, instruction builders, hardware limits |
+| `driver.c` | Register access: load a program, start, wait, `GO`, errors |
+| `ops.c` | Program building and one-call operations (`simd_vadd`, `simd_mmul`, ...) |
+| `benchmark.c` | Application 1: times every operation against the ARM |
+| `aec/` | Application 2: acoustic echo canceller with test audio, two versions of the processor program and measured results, see [aec/README.md](aec/README.md) |
+
+## Requirements
+
+- Vivado / Vitis 2024.2
+- A hardware platform (`.xsa`, with bitstream) built from the current 16-lane RTL
+- A serial terminal at **115200 baud**
+
+## Set up Vitis (once)
+
+1. Create a **platform component** from the `.xsa` (standalone, `ps7_cortexa9_0`) and build it.
+2. Create an **empty application** on that platform for each program. Each has its own `main()`, so do not mix them.
+
+| Application | Files to add to its `src` folder |
+|---|---|
+| `bench_app` | `accel.h`, `driver.c`, `ops.c`, `benchmark.c` |
+| `aec_app` | `accel.h`, `driver.c`, `ops.c`, `aec/aec_main.c`, `aec/dtd.c`, `aec/dtd.h` |
+
+3. Set compiler optimisation to **None (-O0)** and build.
+
+Vitis uses its own copies of the files. After changing a file here, copy it again and rebuild.
+
+## Run the benchmark
+
+1. Connect the board and open the serial terminal.
+2. Run `bench_app` with FPGA programming enabled.
+3. The table prints these columns (times in ns):
+
+| Column | Meaning |
+|---|---|
+| ARM | Plain C on the Cortex-A9, caches on |
+| SIMD run | `START` to `DONE` |
+| SIMD total | Cache flush, program write, run and cache invalidate |
+| speed-up | ARM / SIMD total |
+| check | `ok` when the hardware result equals the ARM result |
+
+It ends with `ALL CHECKS PASSED`. Sizes are set at the top of `benchmark.c`.
+
+## Using the library
+
+- DDR arrays must be aligned to 32 bytes: `__attribute__((aligned(32)))`.
+- Every matrix row is padded to a multiple of 16 elements: `SIMD_PITCH(cols)`.
+- An operand must fit one local buffer (1024 words of 16 elements).
+- Vectors longer than 2047 elements must be a multiple of 1024.
+- The one-call functions handle the cache. If you build programs yourself, flush the inputs before `START` and
+  invalidate the result before reading it.

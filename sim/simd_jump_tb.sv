@@ -127,7 +127,7 @@ module mm2s_dma_model #(
                         tkeep  <= $urandom;
                     end else begin
                         tvalid <= 1;
-                        tdata  <= simd_jump_tb.dram[(sa_q >> 3) + sent];
+                        tdata  <= simd_jump_tb.dma_get_beat((sa_q >> 3) + sent);
                         tkeep  <= 8'hFF;
                         tlast  <= (sent == total - 1);
                     end
@@ -225,7 +225,7 @@ module s2mm_dma_model #(
                     if (recv >= total) begin
                         simd_jump_tb.fail($sformatf("%0s: more beats than the programmed length", NAME));
                     end else begin
-                        simd_jump_tb.dram[(da_q >> 3) + recv] = tdata;
+                        simd_jump_tb.dma_put_beat((da_q >> 3) + recv, tdata);
                         if (tkeep !== 8'hFF)
                             simd_jump_tb.fail($sformatf("%0s: beat %0d tkeep=%b, expected all ones", NAME, recv, tkeep));
                         if (tlast !== (recv == total - 1))
@@ -254,14 +254,35 @@ module simd_jump_tb;
 
     localparam CLK_PERIOD = 10;
 
-    // ---- DRAM model (64-bit words) and vector locations (byte addresses) ----
-    localparam int DRAM_WORDS = 16384;                 // 128 KB
+    // ---- word geometry: everything follows from the element width, the BRAM word width and the DMA beat width ----
+    localparam int LANE_W = 16;                        // element width
+    localparam int CORE_W = 256;                       // BRAM word width
+    localparam int DMA_W  = 64;                        // AXI-Stream beat width of the DMAs
+    localparam int LANES  = CORE_W / LANE_W;           // elements per BRAM word
+    localparam int RATIO  = CORE_W / DMA_W;            // DMA beats per BRAM word
+    localparam int WB     = CORE_W / 8;                // bytes per BRAM word
+    typedef logic [CORE_W-1:0] cw_t;                   // one BRAM word
+    localparam cw_t GUARD = {(CORE_W/32){32'hDEAD_BEEF}};   // pre-fill of the result regions
+
+    // ---- DRAM model: an array of BRAM words (the DMA models cut a word into RATIO beats), byte addresses below.
+    //      A "word" in this testbench is always one BRAM word (LANES elements, WB bytes); the byte addresses and
+    //      offsets are 4x the 4-lane ones, so every test keeps its word counts, bases and padding pattern.
+    //      Column counts in the test names are the 4-lane ones; the calls use the same pattern in LANES terms.
+    localparam int DRAM_WORDS = 16384;                 // 16384 words = 512 KB
     localparam [31:0] A_BASE = 32'h0000_0000;
-    localparam [31:0] B_BASE = 32'h0000_4000;
-    localparam [31:0] R_BASE = 32'h0000_8000;
-    localparam [31:0] E_BASE = 32'h0001_0000;          // extra operands of the chained / written-back tests
+    localparam [31:0] B_BASE = 32'h0001_0000;
+    localparam [31:0] R_BASE = 32'h0002_0000;
+    localparam [31:0] E_BASE = 32'h0004_0000;          // extra operands of the chained / written-back tests
     localparam int    SCR_W  = 12288;                  // DRAM word of a scratch area (expected intermediate results)
-    logic [63:0] dram [0:DRAM_WORDS-1];
+    cw_t dram [0:DRAM_WORDS-1];
+
+    // one DMA beat of the DRAM model (beat index = byte address / 8)
+    function automatic logic [DMA_W-1:0] dma_get_beat(input int bi);
+        return dram[bi / RATIO][(bi % RATIO) * DMA_W +: DMA_W];
+    endfunction
+    task automatic dma_put_beat(input int bi, input logic [DMA_W-1:0] d);
+        dram[bi / RATIO][(bi % RATIO) * DMA_W +: DMA_W] = d;
+    endtask
 
     // ---- CSR byte addresses ----
     localparam [15:0] CSR_PROC_CTRL   = 16'h0080;      // bit0 START, bit1 GO, bit3 CLR_ERR
@@ -316,7 +337,7 @@ module simd_jump_tb;
     wire [1:0]  rd_bresp;  wire rd_bvalid; wire rd_bready;
     wire [31:0] rd_araddr; wire rd_arvalid; wire rd_arready;
     wire [31:0] rd_rdata;  wire [1:0] rd_rresp; wire rd_rvalid; wire rd_rready;
-    wire [63:0] rd_tdata;  wire [7:0] rd_tkeep; wire rd_tvalid; wire rd_tready; wire rd_tlast;
+    wire [DMA_W-1:0] rd_tdata;  wire [DMA_W/8-1:0] rd_tkeep; wire rd_tvalid; wire rd_tready; wire rd_tlast;
 
     // read DMA B
     wire [31:0] rdb_awaddr; wire rdb_awvalid; wire rdb_awready;
@@ -324,7 +345,7 @@ module simd_jump_tb;
     wire [1:0]  rdb_bresp;  wire rdb_bvalid; wire rdb_bready;
     wire [31:0] rdb_araddr; wire rdb_arvalid; wire rdb_arready;
     wire [31:0] rdb_rdata;  wire [1:0] rdb_rresp; wire rdb_rvalid; wire rdb_rready;
-    wire [63:0] rdb_tdata;  wire [7:0] rdb_tkeep; wire rdb_tvalid; wire rdb_tready; wire rdb_tlast;
+    wire [DMA_W-1:0] rdb_tdata;  wire [DMA_W/8-1:0] rdb_tkeep; wire rdb_tvalid; wire rdb_tready; wire rdb_tlast;
 
     // write DMA
     wire [31:0] wr_awaddr; wire wr_awvalid; wire wr_awready;
@@ -332,9 +353,9 @@ module simd_jump_tb;
     wire [1:0]  wr_bresp;  wire wr_bvalid; wire wr_bready;
     wire [31:0] wr_araddr; wire wr_arvalid; wire wr_arready;
     wire [31:0] wr_rdata;  wire [1:0] wr_rresp; wire wr_rvalid; wire wr_rready;
-    wire [63:0] wr_tdata;  wire [7:0] wr_tkeep; wire wr_tvalid; wire wr_tready; wire wr_tlast;
+    wire [DMA_W-1:0] wr_tdata;  wire [DMA_W/8-1:0] wr_tkeep; wire wr_tvalid; wire wr_tready; wire wr_tlast;
 
-    SIMD_wrapper #(.INSTRUCTION_COUNT(64)) dut (
+    SIMD_wrapper #(.INSTRUCTION_COUNT(64), .LANE_W(LANE_W), .CORE_WIDTH(CORE_W), .DMA_WIDTH(DMA_W)) dut (
         .s_axi_aclk(clk), .s_axi_aresetn(rstn),
         .s_axi_awaddr(s_awaddr), .s_axi_awprot(3'b0), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
@@ -439,8 +460,12 @@ module simd_jump_tb;
         end
     endfunction
 
-    function automatic logic [63:0] rword();
-        return {rq(), rq(), rq(), rq()};
+    function automatic cw_t rword();
+        cw_t w;
+        begin
+            for (int l = 0; l < LANES; l++) w[LANE_W*l +: LANE_W] = rq();
+            return w;
+        end
     endfunction
 
     // a 16-bit element as a Q1.15 number, e.g. "+0.5000"
@@ -456,15 +481,23 @@ module simd_jump_tb;
         end
     endfunction
 
-    function automatic string word_str(input logic [63:0] w);
-        return $sformatf("%04h %04h %04h %04h   %s %s %s %s", w[15:0], w[31:16], w[47:32], w[63:48],
-                         q15str(w[15:0]), q15str(w[31:16]), q15str(w[47:32]), q15str(w[63:48]));
+    function automatic string lanes_hex(input cw_t w);
+        string s;
+        begin
+            s = "";
+            for (int l = 0; l < LANES; l++) s = {s, $sformatf("%04h ", w[LANE_W*l +: LANE_W])};
+            return s;
+        end
+    endfunction
+
+    function automatic string word_str(input cw_t w);
+        return $sformatf("%0s  %s %s %s %s ...", lanes_hex(w), q15str(w[15:0]), q15str(w[31:16]), q15str(w[47:32]), q15str(w[63:48]));
     endfunction
 
     // the input operands of a test, as the DUT reads them from DRAM: lanes 0..3 of every word, hex then Q1.15
     task automatic show_in(input string what, input int dram_word, input int n);
         begin
-            $display("     input %0s: %0d words, lane 0..3 in hex, then as Q1.15 (rows padded to whole words)", what, n);
+            $display("     input %0s: %0d words, all lanes in hex, then Q1.15 of lanes 0..3 (rows padded to whole words)", what, n);
             for (int i = 0; i < n && i < show_max; i++)
                 $display("       [%3d] %0s", i, word_str(dram[dram_word + i]));
             if (n > show_max) $display("       ... %0d more words", n - show_max);
@@ -612,9 +645,9 @@ module simd_jump_tb;
         end
     endtask
 
-    // a vector of `len` 64-bit words (= 4 * len 16-bit elements), placed at BRAM word 0
+    // a vector of `len` 64-bit words (= LANES * len 16-bit elements), placed at BRAM word 0
     task automatic emit_desc(input [4:0] d, input [31:0] ddr, input int len);
-        emit_mat(d, ddr, 1, 4 * len, 0);
+        emit_mat(d, ddr, 1, LANES * len, 0);
     endtask
 
     task automatic print_program(input string name);
@@ -661,7 +694,7 @@ module simd_jump_tb;
     endtask
 
     // ---- scoreboard storage ----
-    logic [63:0] exp_r [0:1023];
+    cw_t exp_r [0:1023];
 
     // =========================================================================
     // monitors: DUT output stream rules + event log of the internal modules
@@ -751,7 +784,7 @@ module simd_jump_tb;
     end
 
     // =========================================================================
-    // footprint unit monitor: words = rows * ceil(cols/4), one cycle per bit of rows
+    // footprint unit monitor: words = rows * ceil(cols/LANES), one cycle per bit of rows
     // =========================================================================
     int su_cycles = 0;
     int su_rows_q = 0;
@@ -788,20 +821,20 @@ module simd_jump_tb;
                          $time, dut.u_agu.su_id, su_rows_q, su_cols_q, dut.u_agu.su_acc_n, su_cycles);
                 if (su_cycles != bitlen(su_rows_q))
                     fail($sformatf("footprint unit took %0d cycles for rows=%0d, expected %0d", su_cycles, su_rows_q, bitlen(su_rows_q)));
-                if (dut.u_agu.su_acc_n !== su_rows_q * ((su_cols_q + 3) / 4))
+                if (dut.u_agu.su_acc_n !== su_rows_q * ((su_cols_q + LANES - 1) / LANES))
                     fail($sformatf("footprint %0d words for rows=%0d cols=%0d, expected %0d", dut.u_agu.su_acc_n,
-                                   su_rows_q, su_cols_q, su_rows_q * ((su_cols_q + 3) / 4)));
+                                   su_rows_q, su_cols_q, su_rows_q * ((su_cols_q + LANES - 1) / LANES)));
             end
         end
     end
 
     // =========================================================================
-    // lane-wise reference: a buffer word is four independent 16-bit lanes
+    // lane-wise reference: a buffer word is LANES independent 16-bit lanes
     // =========================================================================
-    function automatic [63:0] lane_op(input [63:0] a, input [63:0] b, input bit sub);
-        logic [63:0] r;
+    function automatic cw_t lane_op(input cw_t a, input cw_t b, input bit sub);
+        cw_t r;
         begin
-            for (int l = 0; l < 4; l++)
+            for (int l = 0; l < LANES; l++)
                 r[16*l +: 16] = sub ? (a[16*l +: 16] - b[16*l +: 16]) : (a[16*l +: 16] + b[16*l +: 16]);
             return r;
         end
@@ -809,11 +842,11 @@ module simd_jump_tb;
 
     // matrix reference: only the first `nvalid` lanes of the word belong to a column, the rest of the
     // row padding is written as 0
-    function automatic [63:0] lane_op_m(input [63:0] a, input [63:0] b, input bit sub, input int nvalid);
-        logic [63:0] r;
+    function automatic cw_t lane_op_m(input cw_t a, input cw_t b, input bit sub, input int nvalid);
+        cw_t r;
         begin
             r = lane_op(a, b, sub);
-            for (int l = 0; l < 4; l++)
+            for (int l = 0; l < LANES; l++)
                 if (l >= nvalid) r[16*l +: 16] = 16'h0000;
             return r;
         end
@@ -823,8 +856,8 @@ module simd_jump_tb;
     function automatic int nvalid_of(input int k, input int cols);
         int cw;
         begin
-            cw = (cols + 3) / 4;
-            return (k == cw - 1) ? cols - 4 * (cw - 1) : 4;
+            cw = (cols + LANES - 1) / LANES;
+            return (k == cw - 1) ? cols - LANES * (cw - 1) : LANES;
         end
     endfunction
 
@@ -842,13 +875,13 @@ module simd_jump_tb;
         end
     endfunction
 
-    // element-wise product of the four lanes; bcast: lane 0 of a goes to every lane (scalar srcA)
-    function automatic [63:0] lane_mul(input [63:0] a, input [63:0] b, input bit bcast);
-        logic [63:0]        r;
+    // element-wise product of the LANES lanes; bcast: lane 0 of a goes to every lane (scalar srcA)
+    function automatic cw_t lane_mul(input cw_t a, input cw_t b, input bit bcast);
+        cw_t                r;
         logic signed [15:0] ea, eb;
         logic signed [31:0] p;
         begin
-            for (int l = 0; l < 4; l++) begin
+            for (int l = 0; l < LANES; l++) begin
                 ea = bcast ? a[15:0] : a[16*l +: 16];
                 eb = b[16*l +: 16];
                 p  = ea * eb;
@@ -860,21 +893,21 @@ module simd_jump_tb;
 
     // dot product of the rows x cols matrices at A_BASE / B_BASE in the DRAM model: only the lanes that
     // belong to a column count; the 48-bit sum wraps like the hardware accumulators
-    function automatic [63:0] ref_dot(input int rows, input int cols);
+    function automatic cw_t ref_dot(input int rows, input int cols);
         logic signed [47:0] sum;
         logic signed [31:0] p;
         logic signed [15:0] ea, eb;
-        logic [63:0]        wa, wb;
+        cw_t                wa, wb;
         int                 cw, nv;
         begin
-            cw  = (cols + 3) / 4;
+            cw  = (cols + LANES - 1) / LANES;
             sum = 0;
             for (int r = 0; r < rows; r++)
                 for (int k = 0; k < cw; k++) begin
-                    wa = dram[A_BASE/8 + r * cw + k];
-                    wb = dram[B_BASE/8 + r * cw + k];
+                    wa = dram[A_BASE/WB + r * cw + k];
+                    wb = dram[B_BASE/WB + r * cw + k];
                     nv = nvalid_of(k, cols);
-                    for (int l = 0; l < 4; l++)
+                    for (int l = 0; l < LANES; l++)
                         if (l < nv) begin
                             ea  = wa[16*l +: 16];
                             eb  = wb[16*l +: 16];
@@ -882,7 +915,7 @@ module simd_jump_tb;
                             sum = sum + p;
                         end
                 end
-            return {48'd0, narrow_p(sum)};
+            return cw_t'(narrow_p(sum));
         end
     endfunction
 
@@ -891,7 +924,7 @@ module simd_jump_tb;
     // lanes of the last word of a C row are 0. Every element is a 48-bit wrapping sum of 16 x 16 products, then
     // narrowed like the hardware (add 0.5, drop FRAC_BITS low bits, keep 16).
     task automatic fill_exp_matmul(input int m, input int k, input int n);
-        exp_matmul_gen(A_BASE/8, B_BASE/8, m, k, n, 0);
+        exp_matmul_gen(A_BASE/WB, B_BASE/WB, m, k, n, 0);
     endtask
 
     // the same for operands at any DRAM-model word: A at word aw (m x k), B at word bw (k x n); the result words
@@ -901,19 +934,19 @@ module simd_jump_tb;
         logic signed [47:0] sum;
         logic signed [31:0] p;
         logic signed [15:0] ea, eb;
-        logic [63:0]        wa, wb, w;
+        cw_t                wa, wb, w;
         begin
-            cwa = (k + 3) / 4;
-            cwb = (n + 3) / 4;
+            cwa = (k + LANES - 1) / LANES;
+            cwb = (n + LANES - 1) / LANES;
             for (int i = 0; i < m; i++)
                 for (int j = 0; j < cwb; j++) begin
-                    w = 64'd0;
-                    for (int pl = 0; pl < 4; pl++)
-                        if (4 * j + pl < n) begin
+                    w = '0;
+                    for (int pl = 0; pl < LANES; pl++)
+                        if (LANES * j + pl < n) begin
                             sum = 0;
                             for (int kk = 0; kk < k; kk++) begin
-                                wa  = dram[aw + i * cwa + kk / 4];
-                                ea  = wa[16 * (kk % 4) +: 16];
+                                wa  = dram[aw + i * cwa + kk / LANES];
+                                ea  = wa[16 * (kk % LANES) +: 16];
                                 wb  = dram[bw + kk * cwb + j];
                                 eb  = wb[16 * pl +: 16];
                                 p   = ea * eb;
@@ -965,10 +998,9 @@ module simd_jump_tb;
         int bad;
         begin
             // the result as the hardware wrote it, next to the expected value ('*' marks a differing word)
-            $display("     output %0s: %0d words, hardware | expected (lane 0..3 in hex, then Q1.15 of the hardware word)", what, n);
+            $display("     output %0s: %0d words, hardware | expected (all lanes in hex, then Q1.15 of lanes 0..3 of the hardware word)", what, n);
             for (int i = 0; i < n && i < show_max; i++)
-                $display("       [%3d] %0s | %04h %04h %04h %04h %0s", i, word_str(dram[dram_word + i]),
-                         exp_r[exp_off + i][15:0], exp_r[exp_off + i][31:16], exp_r[exp_off + i][47:32], exp_r[exp_off + i][63:48],
+                $display("       [%3d] %0s | %0s%0s", i, word_str(dram[dram_word + i]), lanes_hex(exp_r[exp_off + i]),
                          (dram[dram_word + i] !== exp_r[exp_off + i]) ? "  <-- MISMATCH" : "");
             if (n > show_max) $display("       ... %0d more words", n - show_max);
             bad = 0;
@@ -976,10 +1008,10 @@ module simd_jump_tb;
                 if (dram[dram_word + i] !== exp_r[exp_off + i]) begin
                     bad = bad + 1;
                     if (bad <= 8)
-                        fail($sformatf("%0s[%0d] = %016h, expected %016h", what, i, dram[dram_word + i], exp_r[exp_off + i]));
+                        fail($sformatf("%0s[%0d] = %h, expected %h", what, i, dram[dram_word + i], exp_r[exp_off + i]));
                 end
             if (bad > 8) fail($sformatf("%0s: ... %0d result mismatches in total", what, bad));
-            if (dram[dram_word + n] !== 64'hDEAD_BEEF_DEAD_BEEF) fail($sformatf("%0s: write DMA wrote past the end of the result", what));
+            if (dram[dram_word + n] !== GUARD) fail($sformatf("%0s: write DMA wrote past the end of the result", what));
             if (bad == 0) $display("     %0s OK: %0d words", what, n);
         end
     endtask
@@ -1003,7 +1035,7 @@ module simd_jump_tb;
     // =========================================================================
     // JUMP: plain jump, and the sync loop with the PS (JUMP with the wait bit)
     // =========================================================================
-    localparam int JS_N = 4;           // sync-loop test: one row of 16 elements = 4 words
+    localparam int JS_N = 4;           // sync-loop test: one row of JS_N words
 
     int   n_comp = 0;                  // computes finished (rising edges of the DFU done pulse)
     logic comp_done_q = 0;
@@ -1016,12 +1048,12 @@ module simd_jump_tb;
     task automatic jump_refill();
         begin
             for (int i = 0; i < JS_N; i++) begin
-                dram[A_BASE/8 + i] = rword();
-                dram[B_BASE/8 + i] = rword();
+                dram[A_BASE/WB + i] = rword();
+                dram[B_BASE/WB + i] = rword();
             end
-            for (int i = 0; i <= JS_N; i++) dram[R_BASE/8 + i] = 64'hDEAD_BEEF_DEAD_BEEF;
+            for (int i = 0; i <= JS_N; i++) dram[R_BASE/WB + i] = GUARD;
             for (int i = 0; i < JS_N; i++)
-                exp_r[i] = lane_op(dram[A_BASE/8 + i], dram[B_BASE/8 + i], 1'b0);
+                exp_r[i] = lane_op(dram[A_BASE/WB + i], dram[B_BASE/WB + i], 1'b0);
         end
     endtask
 
@@ -1068,8 +1100,8 @@ module simd_jump_tb;
             stall_in_a = 0; stall_in_b = 0; stall_out = 0;
 
             plen = 0;
-            emit_mat(4'd0, A_BASE, 1, 16, 0);
-            emit_mat(4'd1, B_BASE, 1, 16, 0);
+            emit_mat(4'd0, A_BASE, 1, JS_N * LANES, 0);
+            emit_mat(4'd1, B_BASE, 1, JS_N * LANES, 0);
             emit_dst(4'd2, R_BASE, 0);
             loop_pc = plen;
             emit(i_vload_pair(4'd0, 4'd1));
@@ -1107,7 +1139,7 @@ module simd_jump_tb;
                 if (!(st[1] && st[2])) fail($sformatf("waiting for the PS: BUSY and DONE expected, status=%08h", st));
                 if (n_comp != want) fail($sformatf("computes finished: %0d, expected %0d", n_comp, want));
                 if (dut.u_decoder.go_pend !== 1'b0) fail("GO still pending after the wait passed");
-                check_result($sformatf("R iteration %0d", it), R_BASE/8, 0, JS_N);
+                check_result($sformatf("R iteration %0d", it), R_BASE/WB, 0, JS_N);
             end
             repeat (100) @(posedge clk);
             if (n_comp != want) fail($sformatf("the program ran on without a GO: %0d computes, expected %0d", n_comp, want));

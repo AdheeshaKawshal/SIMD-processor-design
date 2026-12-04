@@ -44,8 +44,10 @@ module SIMD_top #(
     parameter C_M_AXI_DATA_WIDTH = 32,
     parameter INSTRUCTION_COUNT  = 32,
     parameter MEM_ADDR_WIDTH     = 10,
-    parameter MEM_DATA_WIDTH     = 64,
-    parameter MEM_KEEP_WIDTH     = MEM_DATA_WIDTH/8
+    parameter LANE_W             = 16,
+    parameter CORE_WIDTH         = 256,
+    parameter DMA_WIDTH          = 64,
+    parameter DMA_KEEP_WIDTH     = DMA_WIDTH/8
 )(
     input  wire                              s_axi_aclk,
     input  wire                              s_axi_aresetn,
@@ -77,8 +79,8 @@ module SIMD_top #(
 
     // ---------------- S_AXIS_RD : AXI4-Stream SLAVE <- read (MM2S) DMA ------
     input  wire                              s_axis_rd_aclk,
-    input  wire [MEM_DATA_WIDTH-1:0]         s_axis_rd_tdata,
-    input  wire [MEM_KEEP_WIDTH-1:0]         s_axis_rd_tkeep,
+    input  wire [DMA_WIDTH-1:0]              s_axis_rd_tdata,
+    input  wire [DMA_KEEP_WIDTH-1:0]         s_axis_rd_tkeep,
     input  wire                              s_axis_rd_tvalid,
     output wire                              s_axis_rd_tready,
     input  wire                              s_axis_rd_tlast,
@@ -109,8 +111,8 @@ module SIMD_top #(
 
     // ---------------- S_AXIS_RDB : AXI4-Stream SLAVE <- read DMA B (input B) -
     input  wire                              s_axis_rdb_aclk,
-    input  wire [MEM_DATA_WIDTH-1:0]         s_axis_rdb_tdata,
-    input  wire [MEM_KEEP_WIDTH-1:0]         s_axis_rdb_tkeep,
+    input  wire [DMA_WIDTH-1:0]              s_axis_rdb_tdata,
+    input  wire [DMA_KEEP_WIDTH-1:0]         s_axis_rdb_tkeep,
     input  wire                              s_axis_rdb_tvalid,
     output wire                              s_axis_rdb_tready,
     input  wire                              s_axis_rdb_tlast,
@@ -165,8 +167,8 @@ module SIMD_top #(
 
     // ---------------- M_AXIS_WR : AXI4-Stream MASTER -> write (S2MM) DMA ----
     input  wire                              m_axis_wr_aclk,
-    output wire [MEM_DATA_WIDTH-1:0]         m_axis_wr_tdata,
-    output wire [MEM_KEEP_WIDTH-1:0]         m_axis_wr_tkeep,
+    output wire [DMA_WIDTH-1:0]              m_axis_wr_tdata,
+    output wire [DMA_KEEP_WIDTH-1:0]         m_axis_wr_tkeep,
     output wire                              m_axis_wr_tvalid,
     input  wire                              m_axis_wr_tready,
     output wire                              m_axis_wr_tlast
@@ -179,8 +181,10 @@ module SIMD_top #(
         .C_M_AXI_DATA_WIDTH (C_M_AXI_DATA_WIDTH),
         .INSTRUCTION_COUNT  (INSTRUCTION_COUNT),
         .MEM_ADDR_WIDTH     (MEM_ADDR_WIDTH),
-        .MEM_DATA_WIDTH     (MEM_DATA_WIDTH),
-        .MEM_KEEP_WIDTH     (MEM_KEEP_WIDTH)
+        .LANE_W             (LANE_W),
+        .CORE_WIDTH         (CORE_WIDTH),
+        .DMA_WIDTH          (DMA_WIDTH),
+        .DMA_KEEP_WIDTH     (DMA_KEEP_WIDTH)
     ) u_simd_wrapper (
         .s_axi_aclk     (s_axi_aclk),
         .s_axi_aresetn  (s_axi_aresetn),

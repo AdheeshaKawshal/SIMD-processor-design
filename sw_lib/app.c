@@ -9,14 +9,14 @@
 #include "simd.h"
 #include "xil_printf.h"
 
-#define ALIGN8  __attribute__((aligned(8)))     /* the DMA moves whole 64-bit words */
+#define ALIGN8  __attribute__((aligned(32)))    /* the PL moves whole 256-bit words */
 
 /* ---------------------------------------------------------------- data (static, placed in DDR) */
-#define VEC_N       32                          /* elements, a multiple of 4 */
+#define VEC_N       32                          /* elements, a multiple of 16 */
 
 #define MAT_ROWS    6
-#define MAT_COLS    10                          /* not a multiple of 4 ... */
-#define MAT_PITCH   ((int)SIMD_PITCH(MAT_COLS)) /* ... so every row is padded to 12 elements */
+#define MAT_COLS    10                          /* not a multiple of 16 ... */
+#define MAT_PITCH   ((int)SIMD_PITCH(MAT_COLS)) /* ... so every row is padded to 16 elements */
 
 static u16 va[VEC_N]                  ALIGN8;
 static u16 vb[VEC_N]                  ALIGN8;

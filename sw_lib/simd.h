@@ -7,9 +7,9 @@
  *   3. generators (simd_ops.c)     build the whole program for one operation
  *   4. helpers    (simd_ops.c)     sizes, checks, cache wrappers, high-level calls
  *
- * Data model: an element is a 16-bit value, a 64-bit word holds 4 of them. A matrix is row-major
- * and every row is padded up to a whole number of words (pitch = ceil(cols / 4) * 4 elements).
- * A vector is a matrix with one row. DDR buffers must start on an 8-byte boundary.
+ * Data model: an element is a 16-bit value, a 256-bit word (32 bytes) holds 16 of them. A matrix is row-major
+ * and every row is padded up to a whole number of words (pitch = ceil(cols / 16) * 16 elements).
+ * A vector is a matrix with one row. DDR buffers must start on a 32-byte boundary.
  *
  * Instruction format (5-bit id fields, 16 descriptors in the table, ids 16..31 raise error 2):
  *   [31:27] opcode | [26:22] descriptor | [21:0] operands
@@ -24,13 +24,13 @@
 
 /* ---------------------------------------------------------------- hardware limits */
 #define SIMD_MAX_INSTR   32u        /* instruction memory depth */
-#define SIMD_BUF_WORDS   1024u      /* depth of each local buffer, in 64-bit words */
-#define SIMD_LANES       4u         /* 16-bit elements per 64-bit word */
+#define SIMD_BUF_WORDS   1024u      /* depth of each local buffer, in 256-bit words */
+#define SIMD_LANES       16u        /* 16-bit elements per 256-bit word */
 #define SIMD_MAX_DIM     2047u      /* rows and cols fields are 11 bits */
 #define SIMD_NUM_DESC    16u        /* descriptors d0..d15 (the id field is 5 bits wide, 16..31 are errors) */
 
 /* padded row length in elements (a macro, so it can size a static array) */
-#define SIMD_PITCH(cols) ((((cols) + 3u) / 4u) * 4u)
+#define SIMD_PITCH(cols) ((((cols) + 15u) / 16u) * 16u)
 
 /* ---------------------------------------------------------------- opcodes */
 #define SIMD_OP_VADD         0x00u
@@ -71,7 +71,7 @@ enum {
     SIMD_OK = 0,
     SIMD_ERR_ARG        = -1,   /* bad argument (zero size, unknown op, ...) */
     SIMD_ERR_TOO_BIG    = -2,   /* does not fit a local buffer (this is where tiling will plug in) */
-    SIMD_ERR_ALIGN      = -3,   /* a DDR address is not 8-byte aligned */
+    SIMD_ERR_ALIGN      = -3,   /* a DDR address is not 32-byte aligned */
     SIMD_ERR_PROG_FULL  = -4,   /* more than SIMD_MAX_INSTR instructions */
     SIMD_ERR_HW         = -5,   /* the processor reported an error, see simd_get_error() */
     SIMD_ERR_TIMEOUT    = -6    /* the processor did not finish in time */
@@ -113,14 +113,14 @@ int simd_gen_msub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols);
 
 /* ---------------------------------------------------------------- layer 4: helpers */
 u32  simd_pitch(u32 cols);                       /* padded row length in elements */
-u32  simd_words(u32 rows, u32 cols);             /* footprint in 64-bit words */
+u32  simd_words(u32 rows, u32 cols);             /* footprint in 256-bit words */
 void simd_flush(const void *p, u32 bytes);       /* ARM cache -> DDR, before the PL reads */
 void simd_invalidate(void *p, u32 bytes);        /* drop the cached copy, before the ARM reads a PL result */
 const char *simd_strerror(int code);
 
 /* High level: generate + flush + run + invalidate in one call.
  * For matrices a, b, r point to arrays with the padded row length SIMD_PITCH(cols).
- * For vectors the arrays hold n elements rounded up to a multiple of 4. */
+ * For vectors the arrays hold n elements rounded up to a multiple of 16. */
 int simd_vadd(const u16 *a, const u16 *b, u16 *r, u32 n);
 int simd_vsub(const u16 *a, const u16 *b, u16 *r, u32 n);
 int simd_madd(const u16 *a, const u16 *b, u16 *r, u32 rows, u32 cols);

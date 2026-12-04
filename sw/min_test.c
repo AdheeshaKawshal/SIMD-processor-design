@@ -7,7 +7,7 @@
  *                                      BSP stdout / terminal settings are wrong (not the design)
  *   step 1  read of PROC_STATUS        first access to the SIMD hardware: if the next line is missing,
  *                                      the bitstream is not programmed or the address 0x40000000 is wrong
- *   step 2  program written + START    one VADD of 8 words, d0 + d1 -> d2
+ *   step 2  program written + START    one VADD of 2 words (32 elements), d0 + d1 -> d2
  *   step 3  wait for DONE / ERROR      with a timeout, prints the status and the error code
  *   step 4  compare the 32 results     PASS / FAIL with the first wrong elements
  *
@@ -53,7 +53,7 @@
 #define A_ADDR          0x10000000u     /* input A (DDR) */
 #define B_ADDR          0x10100000u     /* input B (DDR) */
 #define R_ADDR          0x11000000u     /* result (DDR) */
-#define NE              32              /* elements = 8 words of 4 */
+#define NE              32              /* elements = 2 words of 16 */
 
 static void hex4(u32 v)
 {

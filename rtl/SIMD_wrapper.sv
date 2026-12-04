@@ -28,9 +28,11 @@ module SIMD_wrapper #(
     parameter C_M_AXI_DATA_WIDTH = 32,
     parameter INSTRUCTION_COUNT  = 32,  // instruction slots (max 512, window is 2 KB)
     parameter MEM_ADDR_WIDTH     = 10,  // input_buffer/output_buffer depth = 2**MEM_ADDR_WIDTH words
-    parameter MEM_DATA_WIDTH     = 64,
-    parameter MEM_KEEP_WIDTH     = MEM_DATA_WIDTH/8,
-    parameter FRAC_BITS          = 15,  // fixed-point format Qm.n of the 16-bit elements: n fraction bits (15 = Q1.15, 8 = Q8.8)
+    parameter LANE_W             = 16,  // element width
+    parameter CORE_WIDTH         = 256, // BRAM word width; LANES = CORE_WIDTH / LANE_W processing elements (16 for 256 / 16)
+    parameter DMA_WIDTH          = 64,  // AXI-Stream beat width of the DMAs (CORE_WIDTH must be a multiple)
+    parameter DMA_KEEP_WIDTH     = DMA_WIDTH/8,
+    parameter FRAC_BITS          = 15,  // fixed-point format Qm.n of the LANE_W-bit elements: n fraction bits (15 = Q1.15, 8 = Q8.8)
     parameter ROUND_EN           = 1    // 1: round half up when a product / sum is narrowed to 16 bits, 0: truncate
 )(
     input  wire                              s_axi_aclk,
@@ -85,8 +87,8 @@ module SIMD_wrapper #(
     output wire                              m_axi_rd_rready,
 
     // ---- AXI4-Stream SLAVE: data side of the read (MM2S) DMA -> input_buffer
-    input  wire [MEM_DATA_WIDTH-1:0]         s_axis_rd_tdata,
-    input  wire [MEM_KEEP_WIDTH-1:0]         s_axis_rd_tkeep,
+    input  wire [DMA_WIDTH-1:0]              s_axis_rd_tdata,
+    input  wire [DMA_KEEP_WIDTH-1:0]         s_axis_rd_tkeep,
     input  wire                              s_axis_rd_tvalid,
     output wire                              s_axis_rd_tready,
     input  wire                              s_axis_rd_tlast,
@@ -115,8 +117,8 @@ module SIMD_wrapper #(
     output wire                              m_axi_rdb_rready,
 
     // ---- AXI4-Stream SLAVE: data side of the second read (MM2S) DMA -> input_buffer_b
-    input  wire [MEM_DATA_WIDTH-1:0]         s_axis_rdb_tdata,
-    input  wire [MEM_KEEP_WIDTH-1:0]         s_axis_rdb_tkeep,
+    input  wire [DMA_WIDTH-1:0]              s_axis_rdb_tdata,
+    input  wire [DMA_KEEP_WIDTH-1:0]         s_axis_rdb_tkeep,
     input  wire                              s_axis_rdb_tvalid,
     output wire                              s_axis_rdb_tready,
     input  wire                              s_axis_rdb_tlast,
@@ -145,8 +147,8 @@ module SIMD_wrapper #(
     output wire                              m_axi_wr_rready,
 
     // ---- AXI4-Stream MASTER: data side of the write (S2MM) DMA <- output_buffer
-    output wire [MEM_DATA_WIDTH-1:0]         m_axis_wr_tdata,
-    output wire [MEM_KEEP_WIDTH-1:0]         m_axis_wr_tkeep,
+    output wire [DMA_WIDTH-1:0]              m_axis_wr_tdata,
+    output wire [DMA_KEEP_WIDTH-1:0]         m_axis_wr_tkeep,
     output wire                              m_axis_wr_tvalid,
     input  wire                              m_axis_wr_tready,
     output wire                              m_axis_wr_tlast
@@ -178,9 +180,8 @@ module SIMD_wrapper #(
     localparam DESC_ID_W    = 5;                            // width of the descriptor id FIELD in the instructions (see architecture/simd_memory_isa.md)
     localparam TAB_ID_W     = 4;                            // descriptor TABLE index width: 16 descriptors (a bigger id raises ERR_DESC in the decoder)
     localparam WORDS_W      = MEM_ADDR_WIDTH + 1;           // word count of a transfer (a full-depth one needs one more bit)
-    localparam LANE_W       = 16;                           // element width
-    localparam LANES        = MEM_DATA_WIDTH / LANE_W;      // elements (PEs) per BRAM word
-    localparam BYTES_LOG2   = $clog2(MEM_DATA_WIDTH / 8);   // log2(bytes per BRAM word)
+    localparam LANES        = CORE_WIDTH / LANE_W;          // elements (PEs) per BRAM word
+    localparam BYTES_LOG2   = $clog2(CORE_WIDTH / 8);       // log2(bytes per BRAM word)
 
     // read-only capture of the low 32 bits of the first RX_CAP_N S_AXIS beats
     reg [C_S_AXI_DATA_WIDTH-1:0] rx_capture_reg [0:RX_CAP_N-1];
@@ -296,7 +297,7 @@ module SIMD_wrapper #(
     wire [C_S_AXI_DATA_WIDTH-1:0] instr_data = instr_mem[instr_addr];
 
     // DMA programming values come straight from the AGU's latched descriptors.
-    // bytes = words * (MEM_DATA_WIDTH/8)
+    // bytes = words * (CORE_WIDTH/8)
     wire [C_M_AXI_DATA_WIDTH-1:0] cha_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-BYTES_LOG2){1'b0}}, cha_words, {BYTES_LOG2{1'b0}}};
     wire [C_M_AXI_DATA_WIDTH-1:0] chb_dma_len = {{(C_M_AXI_DATA_WIDTH-WORDS_W-BYTES_LOG2){1'b0}}, chb_words, {BYTES_LOG2{1'b0}}};
     wire [C_M_AXI_DATA_WIDTH-1:0] st_dma_len  = {{(C_M_AXI_DATA_WIDTH-WORDS_W-BYTES_LOG2){1'b0}}, st_words,  {BYTES_LOG2{1'b0}}};
@@ -380,7 +381,7 @@ module SIMD_wrapper #(
         .ADDR_WIDTH     (C_M_AXI_ADDR_WIDTH),
         .DESC_ID_W      (TAB_ID_W),
         .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH),
-        .DATA_WIDTH     (MEM_DATA_WIDTH),
+        .DATA_WIDTH     (CORE_WIDTH),
         .LANE_W         (LANE_W)
     ) u_agu (
         .clk           (s_axi_aclk),
@@ -630,18 +631,19 @@ module SIMD_wrapper #(
     // (drained to M_AXIS), plus the compute-core side ports used below.
     // ------------------------------------------------------------------
     wire [MEM_ADDR_WIDTH-1:0] core_in_a_addr;
-    wire [MEM_DATA_WIDTH-1:0] core_in_a_data;
+    wire [CORE_WIDTH-1:0]     core_in_a_data;
     wire [MEM_ADDR_WIDTH-1:0] core_in_b_addr;
-    wire [MEM_DATA_WIDTH-1:0] core_in_b_data;
+    wire [CORE_WIDTH-1:0]     core_in_b_data;
     wire                      core_out_we;
     wire [MEM_ADDR_WIDTH-1:0] core_out_addr;
-    wire [MEM_DATA_WIDTH-1:0] core_out_data;
+    wire [CORE_WIDTH-1:0]     core_out_data;
 
     // the DFU generates the BRAM addresses of the running compute (slot base included)
 
     memory_design #(
         .ADDR_WIDTH (MEM_ADDR_WIDTH),
-        .DATA_WIDTH (MEM_DATA_WIDTH)
+        .CORE_WIDTH (CORE_WIDTH),
+        .DMA_WIDTH  (DMA_WIDTH)
     ) u_memory_design (
         .clk            (s_axi_aclk),
         .rst_n          (s_axi_aresetn),
@@ -787,10 +789,10 @@ module SIMD_wrapper #(
     // ------------------------------------------------------------------
     // DPU: pure datapath, out = A (op) B. Reads input_buffer / input_buffer_b
     // via core_in_*, writes output_buffer via core_out_*; addresses and
-    // timing come from the DFU. A word is four independent 16-bit lanes.
+    // timing come from the DFU. A word is LANES independent LANE_W-bit lanes.
     // ------------------------------------------------------------------
     DPU #(
-        .DATA_WIDTH (MEM_DATA_WIDTH),
+        .DATA_WIDTH (CORE_WIDTH),
         .LANE_W     (LANE_W),
         .FRAC_BITS  (FRAC_BITS),
         .ROUND_EN   (ROUND_EN)

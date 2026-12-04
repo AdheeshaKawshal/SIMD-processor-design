@@ -35,7 +35,7 @@ const char *simd_strerror(int code)
     case SIMD_OK:            return "ok";
     case SIMD_ERR_ARG:       return "bad argument";
     case SIMD_ERR_TOO_BIG:   return "does not fit a local buffer (needs tiling)";
-    case SIMD_ERR_ALIGN:     return "DDR address not 8-byte aligned";
+    case SIMD_ERR_ALIGN:     return "DDR address not 32-byte aligned";
     case SIMD_ERR_PROG_FULL: return "program longer than the instruction memory";
     case SIMD_ERR_HW:        return "processor reported an error";
     case SIMD_ERR_TIMEOUT:   return "timeout";
@@ -87,7 +87,7 @@ int simd_gen_binary(simd_prog_t *p, u32 op, u32 a, u32 b, u32 r, u32 rows, u32 c
     if (rows == 0 || cols == 0)                            return SIMD_ERR_ARG;
     if (rows > SIMD_MAX_DIM || cols > SIMD_MAX_DIM)        return SIMD_ERR_TOO_BIG;
     if (simd_words(rows, cols) > SIMD_BUF_WORDS)           return SIMD_ERR_TOO_BIG;
-    if ((a | b | r) & 7u)                                  return SIMD_ERR_ALIGN;
+    if ((a | b | r) & 31u)                                  return SIMD_ERR_ALIGN;
 
     simd_prog_init(p);
 
@@ -128,7 +128,7 @@ int simd_gen_msub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols)
 static int run_binary(u32 op, const u16 *a, const u16 *b, u16 *r, u32 rows, u32 cols)
 {
     simd_prog_t prog;
-    u32 bytes = simd_words(rows, cols) * 8u;
+    u32 bytes = simd_words(rows, cols) * 32u;
 
     TRY(simd_gen_binary(&prog, op, (u32)(UINTPTR)a, (u32)(UINTPTR)b, (u32)(UINTPTR)r, rows, cols));
 

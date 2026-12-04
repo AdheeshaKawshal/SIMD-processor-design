@@ -10,8 +10,11 @@
  *          "total" = what the PS really pays per call: flush the inputs, write the program, START -> DONE,
  *                    invalidate the result
  *
- * Operations: VADD, VMUL (Q1.15), VDOT on 64 and 2040 elements (the shape cols field is 11 bits),
- *             MMUL on 8x8, 16x16 and 32x32.
+ * Operations: VADD, VMUL (Q1.15), VDOT on 64 and 2032 elements (the shape cols field is 11 bits, so 2047 at most;
+ *             2032 = 127 words of 16 elements), MMUL on 8x8, 16x16 and 32x32.
+ *
+ * Hardware: 256-bit words = 16 lanes of 16 bits. Every matrix row is padded in DDR to a whole number of
+ * words (pitch = ceil(cols / 16) * 16 elements); the result padding lanes come back as 0.
  *
  * Stage breakdown (second and third line of every case): flush of the inputs, program upload and result
  * invalidate are timed on their own; inside START -> DONE the setup / load DMA / compute / store DMA times
@@ -68,7 +71,7 @@
 #define BR_SW_ADDR      0x18300000u     /* result of the PS */
 
 #define REPS_SMALL      200             /* repetitions of the small cases */
-#define REPS_BIG        20              /* repetitions of the 2040-element and 32x32 cases */
+#define REPS_BIG        20              /* repetitions of the 2032-element and 32x32 cases */
 
 #define barrier()       __asm__ volatile("" ::: "memory")
 
@@ -124,8 +127,13 @@ static u16 narrow_q15(long long sum)
     return (u16)((sum + 0x4000LL) >> 15);
 }
 
+#define LANES       16
+#define PITCH(c)    ((((c) + LANES - 1) / LANES) * LANES)     /* padded row length in elements */
+
+/* a: A rows with pitch PITCH(k); b and r: rows with pitch PITCH(n); out = elements of r that are compared */
 static void sw_op(u32 op, const u16 *a, const u16 *b, u16 *r, int m, int k, int n, int out)
 {
+    int pk = PITCH(k), pn = PITCH(n);
     switch (op) {
     case VADD:
         for (int i = 0; i < out; i++) r[i] = (u16)(a[i] + b[i]);
@@ -137,16 +145,17 @@ static void sw_op(u32 op, const u16 *a, const u16 *b, u16 *r, int m, int k, int 
         long long sum = 0;
         for (int i = 0; i < k; i++) sum += (long long)(s16)a[i] * (long long)(s16)b[i];
         r[0] = narrow_q15(sum);
-        r[1] = r[2] = r[3] = 0;
+        for (int i = 1; i < LANES; i++) r[i] = 0;
         break;
     }
     case MMUL:
         for (int i = 0; i < m; i++)
-            for (int j = 0; j < n; j++) {
+            for (int j = 0; j < pn; j++) {
                 long long sum = 0;
-                for (int kk = 0; kk < k; kk++)
-                    sum += (long long)(s16)a[i * k + kk] * (long long)(s16)b[kk * n + j];
-                r[i * n + j] = narrow_q15(sum);
+                if (j < n)
+                    for (int kk = 0; kk < k; kk++)
+                        sum += (long long)(s16)a[i * pk + kk] * (long long)(s16)b[kk * pn + j];
+                r[i * pn + j] = narrow_q15(sum);      /* padding columns: sum = 0 -> 0, as the hardware writes them */
             }
         break;
     }
@@ -182,22 +191,23 @@ static void put_ratio(u32 ps_ns, u32 hw_ns)       /* PS / SIMD with one decimal,
 /* ---- one case */
 static void bench(const char *name, u32 op, int m, int k, int n)
 {
-    /* sizes: vector ops use m = 1, k = n = elements; MMUL is (m x k) . (k x n), n and k multiples of 4 */
+    /* sizes: vector ops use m = 1, k = n = elements; MMUL is (m x k) . (k x n); rows are padded to 16 elements in DDR */
     volatile u16 *a  = (u16 *)BA_ADDR;
     volatile u16 *b  = (u16 *)BB_ADDR;
     volatile u16 *rh = (u16 *)BR_HW_ADDR;
     u16 *rs = (u16 *)BR_SW_ADDR;
     int ra = (op == MMUL) ? m : 1, ca = k;
     int rb = (op == MMUL) ? k : 1, cb = n;
-    int out = (op == MMUL) ? m * n : (op == VDOT ? 4 : n);
-    int a_el = ra * ca, b_el = rb * cb;
+    int pa = PITCH(ca), pb = PITCH(cb);
+    int out = (op == MMUL) ? m * pb : (op == VDOT ? LANES : pb);   /* VDOT: one word, dot in lane 0, rest 0 */
+    int a_el = ra * pa, b_el = rb * pb;                           /* elements incl. row padding */
     u32 reps = (a_el > 600 || (op == MMUL && m * k * n > 4096)) ? REPS_BIG : REPS_SMALL;
     u32 seed = 0x2545F491u;
     XTime t0, t1;
     u64 t_sw = 0, t_run = 0, t_tot = 0;
 
-    for (int i = 0; i < a_el; i++) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; a[i] = (u16)(seed >> 8); }
-    for (int i = 0; i < b_el; i++) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; b[i] = (u16)(seed >> 8); }
+    for (int i = 0; i < a_el; i++) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; a[i] = ((i % pa) < ca) ? (u16)(seed >> 8) : 0; }
+    for (int i = 0; i < b_el; i++) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; b[i] = ((i % pb) < cb) ? (u16)(seed >> 8) : 0; }
     for (int i = 0; i < out + 4; i++) { rh[i] = 0xBEEF; rs[i] = 0xBEEF; }
     Xil_DCacheFlushRange(BA_ADDR, a_el * 2);
     Xil_DCacheFlushRange(BB_ADDR, b_el * 2);
@@ -315,11 +325,11 @@ int main(void)
     xil_printf("# run = START -> DONE; total = flush inputs + write program + START -> DONE + invalidate result\r\n\r\n");
 
     bench("VADD  64 elem      ", VADD, 1, 64, 64);
-    bench("VADD  2040 elem    ", VADD, 1, 2040, 2040);
+    bench("VADD  2032 elem    ", VADD, 1, 2032, 2032);
     bench("VMUL  64 elem      ", VMUL, 1, 64, 64);
-    bench("VMUL  2040 elem    ", VMUL, 1, 2040, 2040);
+    bench("VMUL  2032 elem    ", VMUL, 1, 2032, 2032);
     bench("VDOT  64 elem      ", VDOT, 1, 64, 64);
-    bench("VDOT  2040 elem    ", VDOT, 1, 2040, 2040);
+    bench("VDOT  2032 elem    ", VDOT, 1, 2032, 2032);
     bench("MMUL  8x8 . 8x8    ", MMUL, 8, 8, 8);
     bench("MMUL  16x16 . 16x16", MMUL, 16, 16, 16);
     bench("MMUL  32x32 . 32x32", MMUL, 32, 32, 32);

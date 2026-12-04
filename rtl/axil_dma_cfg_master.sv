@@ -32,8 +32,6 @@ module axil_dma_cfg_master #(
     output logic                           busy,
     output logic                           done,       // 1-cycle pulse
     output logic                           error,
-    output logic  [C_M_AXI_DATA_WIDTH-1:0]   status_reg, // last SR value read back
-    output logic [2:0]                      dbg_state,  // FSM state, for software debug dumps
 
     // AXI4-Lite master port to the DMA controller's own AXI-Lite slave
     output logic  [C_M_AXI_ADDR_WIDTH-1:0]   m_axi_awaddr,
@@ -59,7 +57,7 @@ module axil_dma_cfg_master #(
     output logic                           m_axi_rready
 );
 
-    // dbg_state encoding: 0=IDLE 1=WRITE_AW 2=WRITE_W 3=WRITE_B
+    // state encoding: 0=IDLE 1=WRITE_AW 2=WRITE_W 3=WRITE_B
     //                     4=READ_AR 5=READ_R(polling SR) 6=DONE 7=ERROR
     localparam [2:0] S_IDLE     = 3'd0,
                       S_WRITE_AW = 3'd1,
@@ -72,8 +70,6 @@ module axil_dma_cfg_master #(
 
     logic [2:0] state;
     logic [1:0] field_idx; // 0=CR, 1=ADDR, 2=LEN
-
-    assign dbg_state = state;
 
     logic [C_M_AXI_ADDR_WIDTH-1:0] wr_addr_c;
     logic [C_M_AXI_DATA_WIDTH-1:0] wr_data_c;
@@ -93,7 +89,6 @@ module axil_dma_cfg_master #(
             busy          <= 1'b0;
             done          <= 1'b0;
             error         <= 1'b0;
-            status_reg    <= '0;
             m_axi_awaddr  <= '0;
             m_axi_awvalid <= 1'b0;
             m_axi_wdata   <= '0;
@@ -165,7 +160,6 @@ module axil_dma_cfg_master #(
                 S_READ_R: begin
                     if (m_axi_rvalid) begin
                         m_axi_rready <= 1'b0;
-                        status_reg   <= m_axi_rdata;
                         if (m_axi_rresp != 2'b00) begin
                             busy  <= 1'b0;
                             error <= 1'b1;

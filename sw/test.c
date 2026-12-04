@@ -5,17 +5,17 @@
  * memory, runs them, and prints the input vectors / matrices and the hardware results as
  * readable tables. Every result is checked against a software reference.
  *
- *   1. vector add     VADD   R = A + B                      8 words = 32 elements, flat walk
- *   2. matrix add/sub MADD / MSUB  R = A +/- B              6 x 10 matrix, row by row
- *                     the last word of every row is only partly used (10 columns = 2.5 words,
- *                     padded to 12); the matrix ops write 0 into the padding lanes
- *   3. strided tile   MADD on a 4 x 8 tile of an 8 x 64-element matrix in DDR
+ *   1. vector add     VADD   R = A + B                      8 words = 128 elements, flat walk
+ *   2. matrix add/sub MADD / MSUB  R = A +/- B              6 x 40 matrix, row by row
+ *                     the last word of every row is only partly used (40 columns = 2.5 words,
+ *                     padded to 48); the matrix ops write 0 into the padding lanes
+ *   3. strided tile   MADD on a 4 x 32 tile of an 8 x 256-element matrix in DDR
  *                     (SET_STRIDE: one DMA transaction per tile row), the rest of the result
  *                     matrix has to stay untouched
  *   4. VSUB           vector subtract, 16-bit wrap-around corners
  *   5. VMUL           element-wise product in Q1.15 ((a * b) >> 15), corner values
  *   6. VMUL.S         scalar x vector (srcA is a 1 x 1 scalar), scalar lane garbage ignored
- *   7. VDOT           dot product: 16, 5 (masked padding), 1 and 63 elements
+ *   7. VDOT           dot product: 64, 5 (masked padding), 1 and 255 elements
  *   8. MMUL           matrix multiply: square, K = 1, odd K and N, vector x matrix, matrix x column
  *   9. write-back     results written into pool A / B (SET_LBASE pool field) and used by the next MMUL
  *  10. high descriptor ids (d10..d15) and the accumulators restarting between two VDOTs
@@ -41,9 +41,9 @@
  *     purpose, matrix results: must be 0000)
  *   - "@RESULT PASS|FAIL wrong checked name" closes a case
  *
- * Data model: an element is 16 bits (unsigned, wrap-around), a 64-bit word holds 4 of them
- * (four processing elements, one per lane). A matrix is stored row-major, every row padded
- * to a multiple of 4 elements, so a row of `cols` elements takes ceil(cols / 4) words.
+ * Data model: an element is 16 bits (unsigned, wrap-around), a 256-bit word (32 bytes) holds 16 of them
+ * (sixteen processing elements, one per lane). A matrix is stored row-major, every row padded
+ * to a multiple of 16 elements, so a row of `cols` elements takes ceil(cols / 16) words.
  *
  * Instruction format (5-bit id field, 16 descriptors in the table, ids 16..31 raise error 2):
  *   [31:27] opcode | [26:22] descriptor | [21:0] operands
@@ -54,7 +54,7 @@
  * The pool of a loaded descriptor is not set by any SET_* instruction: VLOAD_PAIR loads its first descriptor
  * into pool A and its second into pool B, VSTORE uses the output buffer. Every descriptor
  * is placed in its buffer by SET_LBASE (BRAM word address, the size comes from SET_SHAPE).
- * The hardware derives the footprint (words = rows * ceil(cols / 4)). The buffers are
+ * The hardware derives the footprint (words = rows * ceil(cols / 16)). The buffers are
  * 1024 words deep. Descriptors keep their fields between programs, so every program
  * sets everything it relies on (also SET_STRIDE, 0 = contiguous).
  */
@@ -87,7 +87,7 @@
 #define SET_DDR_HI      0x10u
 #define SET_DDR_LO      0x11u
 #define SET_LBASE       0x12u           /* BRAM word address of the descriptor */
-#define SET_STRIDE      0x13u           /* DDR row pitch in 64-bit words, 0 = contiguous */
+#define SET_STRIDE      0x13u           /* DDR row pitch in 256-bit words (32 bytes), 0 = contiguous */
 #define SET_SHAPE       0x14u           /* rows [21:11], cols [10:0] in 16-bit elements */
 #define VLOAD_PAIR      0x19u
 #define VSTORE          0x1Au
@@ -112,6 +112,10 @@
 #define COMP_S(op, dst, a, b) (COMP(op, dst, a, b) | (1u << 11))          /* VMUL.S: srcA is a 1 x 1 scalar */
 #define LBASE_P(d, base, pool) INSTR(SET_LBASE, d, ((u32)(pool) << 16) | (u32)(base))   /* pool: 0 output buffer, 1 A, 2 B */
 #define VLOAD_D(d, pool)  INSTR(VLOAD, d, (u32)(pool) << 20)              /* pool: 0 = A, 1 = B */
+
+#define LANES           16              /* 16-bit elements per 256-bit word */
+#define WORD_BYTES      32              /* bytes per word = DMA length unit */
+#define PITCH(c)        ((((c) + LANES - 1) / LANES) * LANES)   /* padded row length in elements */
 
 /* DDR buffers */
 #define A_ADDR          0x10000000u     /* test 1: vectors */
@@ -276,8 +280,8 @@ static int run_program(const u32 *prog, int count)
 }
 
 /* ================================================================== 1. vector add */
-#define N               8               /* number of 64-bit words, 1..1024 */
-#define NE              (N * 4)         /* elements */
+#define N               8               /* number of 256-bit words, 1..1024 */
+#define NE              (N * LANES)         /* elements */
 
 static void test_vector(void)
 {
@@ -324,10 +328,10 @@ static void test_vector(void)
 
 /* ================================================================== 2. matrix add / sub */
 #define MR_ROWS         6
-#define MR_COLS         10              /* 2.5 words per row: the last word of a row is half used */
-#define MR_PCOLS        12              /* padded to a multiple of 4 elements = 3 words per row */
-#define MR_WORDS        (MR_ROWS * MR_PCOLS / 4)
-#define MR_BYTES        (MR_WORDS * 8)
+#define MR_COLS         40              /* 2.5 words per row: the last word of a row is half used */
+#define MR_PCOLS        PITCH(MR_COLS)  /* padded to a multiple of 16 elements = 3 words per row (48) */
+#define MR_WORDS        (MR_ROWS * MR_PCOLS / LANES)
+#define MR_BYTES        (MR_WORDS * WORD_BYTES)
 
 static void test_matrix(void)
 {
@@ -341,7 +345,7 @@ static void test_matrix(void)
     banner("TEST 2: matrix add / subtract  MADD, MSUB  (row by row)");
     xil_printf(" %d x %d matrices: %d columns = 2.5 words, rows padded to %d elements (3 words), %d words in all\r\n",
                MR_ROWS, MR_COLS, MR_COLS, MR_PCOLS, MR_WORDS);
-    xil_printf(" the 2 padding lanes of every row hold garbage in the inputs; the results must have 0000 there\r\n");
+    xil_printf(" the %d padding lanes of every row hold garbage in the inputs; the results must have 0000 there\r\n", MR_PCOLS - MR_COLS);
     xil_printf(" program: SET_* d0 (A), d1 (B), d2 (A+B), d3 (A-B) | VLOAD_PAIR d0,d1 | MADD d2,d0,d1 | MSUB d3,d0,d1\r\n");
     xil_printf("          | VSTORE d2 | VSTORE d3 | WAIT d3\r\n");
 
@@ -392,14 +396,14 @@ static void test_matrix(void)
 
 /* ================================================================== 3. strided tile */
 #define BIG_ROWS        8
-#define BIG_PW          16              /* big-matrix row pitch in 64-bit words */
-#define BIG_PE          (BIG_PW * 4)    /* ... in 16-bit elements */
-#define BIG_BYTES       (BIG_ROWS * BIG_PW * 8)
-#define T_R0            2               /* tile position: row 2, word 4 (= element 16) */
+#define BIG_PW          16              /* big-matrix row pitch in 256-bit words */
+#define BIG_PE          (BIG_PW * LANES) /* ... in 16-bit elements */
+#define BIG_BYTES       (BIG_ROWS * BIG_PW * WORD_BYTES)
+#define T_R0            2               /* tile position: row 2, word 4 (= element 64) */
 #define T_C0W           4
 #define T_ROWS          4
-#define T_COLS          8               /* 2 words per tile row */
-#define T_ADDR_OFF      (8u * (T_R0 * BIG_PW + T_C0W))      /* byte offset of the tile's first word */
+#define T_COLS          (2 * LANES)     /* 2 words per tile row */
+#define T_ADDR_OFF      ((u32)WORD_BYTES * (T_R0 * BIG_PW + T_C0W))      /* byte offset of the tile's first word */
 
 static void test_tile(void)
 {
@@ -411,8 +415,8 @@ static void test_tile(void)
     banner("TEST 3: tile of a bigger matrix  SET_STRIDE + MADD");
     xil_printf(" big matrices: %d rows x %d elements (%d words per row = the DMA row pitch)\r\n", BIG_ROWS, BIG_PE, BIG_PW);
     xil_printf(" tile: %d rows x %d elements at big-matrix row %d, element column %d (word %d)\r\n",
-               T_ROWS, T_COLS, T_R0, T_C0W * 4, T_C0W);
-    xil_printf(" the load / store is one DMA transaction per tile row (%d words each);\r\n", T_COLS / 4);
+               T_ROWS, T_COLS, T_R0, T_C0W * LANES, T_C0W);
+    xil_printf(" the load / store is one DMA transaction per tile row (%d words each);\r\n", T_COLS / LANES);
     xil_printf(" everything outside the tile in the result matrix has to stay 0\r\n");
     xil_printf(" program: SET_* with SET_STRIDE %d on d0 (A), d1 (B), d2 (R) | VLOAD_PAIR | MADD d2,d0,d1 | VSTORE d2\r\n", BIG_PW);
 
@@ -438,7 +442,7 @@ static void test_tile(void)
     /* the tile as the program sees it: rows of the big matrices, T_COLS elements each */
     for (int row = 0; row < T_ROWS; row++)
         for (int c = 0; c < T_COLS; c++) {
-            int i = (T_R0 + row) * BIG_PE + T_C0W * 4 + c;
+            int i = (T_R0 + row) * BIG_PE + T_C0W * LANES + c;
             ta[row * T_COLS + c] = a[i];
             tb[row * T_COLS + c] = b[i];
             te[row * T_COLS + c] = (u16)(a[i] + b[i]);
@@ -452,16 +456,16 @@ static void test_tile(void)
 
     for (int row = 0; row < T_ROWS; row++)
         for (int c = 0; c < T_COLS; c++)
-            tr[row * T_COLS + c] = r[(T_R0 + row) * BIG_PE + T_C0W * 4 + c];
+            tr[row * T_COLS + c] = r[(T_R0 + row) * BIG_PE + T_C0W * LANES + c];
 
     print_matrix("hw", "Output tile (written into the big result matrix)", tr, T_ROWS, T_COLS, T_COLS);
     print_matrix("exp", "Expected tile A + B", te, T_ROWS, T_COLS, T_COLS);
     print_matrix("hw", "Whole big result matrix (hardware): only the tile may be non-zero", r, BIG_ROWS, BIG_PE, BIG_PE);
 
-    /* the whole result matrix, one character per 64-bit word:
+    /* the whole result matrix, one character per 256-bit word:
      *   T tile word, correct    . untouched word, correct    X wrong value in the word */
     int bad = 0;
-    xil_printf("\r\n Big result matrix, one character per 64-bit word (T = tile word, . = untouched, X = wrong)\r\n");
+    xil_printf("\r\n Big result matrix, one character per 256-bit word (T = tile word, . = untouched, X = wrong)\r\n");
     xil_printf("          word: ");
     for (int w = 0; w < BIG_PW; w++) xil_printf("%c", (char)('0' + w % 10));
     xil_printf("\r\n");
@@ -470,10 +474,10 @@ static void test_tile(void)
         put_num(row, 2);
         xil_printf(": ");
         for (int w = 0; w < BIG_PW; w++) {
-            int in_tile = (row >= T_R0 && row < T_R0 + T_ROWS) && (w >= T_C0W && w < T_C0W + T_COLS / 4);
+            int in_tile = (row >= T_R0 && row < T_R0 + T_ROWS) && (w >= T_C0W && w < T_C0W + T_COLS / LANES);
             int wrong = 0;
-            for (int l = 0; l < 4; l++) {
-                int i = row * BIG_PE + w * 4 + l;
+            for (int l = 0; l < LANES; l++) {
+                int i = row * BIG_PE + w * LANES + l;
                 u16 want = in_tile ? (u16)(a[i] + b[i]) : 0;           /* outside the tile: untouched */
                 if (r[i] != want) { wrong++; bad++; }
             }
@@ -638,17 +642,17 @@ static void vec_case(const char *name, u32 op, int flags, const u16 *a, const u1
     volatile u16 *pb = (u16 *)X_B;
     volatile u16 *pr = (u16 *)X_R1;
     int scalar  = flags & F_SCALAR_A;
-    int words   = (n_in + 3) / 4;
+    int words   = (n_in + LANES - 1) / LANES;
 
-    for (int i = 0; i < words * 4; i++) {
+    for (int i = 0; i < words * LANES; i++) {
         pb[i] = (i < n_in) ? b[i] : 0x7FFF;
         if (!scalar) pa[i] = (i < n_in) ? a[i] : 0x7FFF;
     }
     if (scalar)
-        for (int i = 0; i < 4; i++) pa[i] = (i == 0) ? a[0] : 0xAAAA;
+        for (int i = 0; i < LANES; i++) pa[i] = (i == 0) ? a[0] : 0xAAAA;
     for (int i = 0; i < n_out + 4; i++) pr[i] = 0xBEEF;
-    Xil_DCacheFlushRange(X_A, words * 8);
-    Xil_DCacheFlushRange(X_B, words * 8);
+    Xil_DCacheFlushRange(X_A, words * WORD_BYTES);
+    Xil_DCacheFlushRange(X_B, words * WORD_BYTES);
     Xil_DCacheFlushRange(X_R1, (n_out + 4) * 2);
 
     glen = 0;
@@ -670,14 +674,14 @@ static void vec_case(const char *name, u32 op, int flags, const u16 *a, const u1
     case_result(name, bad, n_out);
 }
 
-/* VDOT: the result is one word, the dot product in lane 0 and 0 in the other three lanes */
+/* VDOT: the result is one word, the dot product in lane 0 and 0 in the other 15 lanes */
 static void dot_case(const char *name, const u16 *a, const u16 *b, int n)
 {
-    u16 exp[4];
+    u16 exp[LANES];
 
     exp[0] = dot_ref(a, b, n);
-    exp[1] = exp[2] = exp[3] = 0;
-    vec_case(name, VDOT, 0, a, b, n, exp, 4);
+    for (int i = 1; i < LANES; i++) exp[i] = 0;
+    vec_case(name, VDOT, 0, a, b, n, exp, LANES);
 }
 
 /* C = A x B for random m x k and k x n matrices; the padding columns of the result have to be 0 */
@@ -686,9 +690,9 @@ static void mmul_case(const char *name, int m, int k, int n)
     volatile u16 *a = (u16 *)X_A;
     volatile u16 *b = (u16 *)X_B;
     volatile u16 *r = (u16 *)X_R1;
-    static u16 e[16 * 16];
-    int pa = (k + 3) & ~3;                      /* row pitches in elements: rows are padded to whole words */
-    int pb = (n + 3) & ~3;
+    static u16 e[32 * 32];
+    int pa = PITCH(k);                      /* row pitches in elements: rows are padded to whole words */
+    int pb = PITCH(n);
 
     for (int i = 0; i < m; i++)
         for (int j = 0; j < pa; j++) a[i * pa + j] = (j < k) ? (u16)(rnd16() & 0x1FFF) : 0x5555;   /* 0..8191 (0.25): positive, results below 32767 */
@@ -701,8 +705,6 @@ static void mmul_case(const char *name, int m, int k, int n)
     ref_mmul(a, pa, b, pb, m, k, n, e);
 
     xil_printf("\r\n  ---- %s ----\r\n", name);
-    print_matrix("Input A", a, m, k, pa, 0);
-    print_matrix("Input B", b, k, n, pb, 0);
 
     glen = 0;
     p_mat(0, X_A, m, k, 0);
@@ -781,22 +783,22 @@ static void test_vmul_s(void)
 /* ================================================================== 7. VDOT */
 static void test_vdot(void)
 {
-    u16 a[64], b[64];
+    u16 a[256], b[256];
     static const u16 a5[5] = {0x4000, 0x2000, 0xC000, 0x1000, 0x7FFF};
     static const u16 b5[5] = {0x2000, 0x2000, 0x4000, 0x0001, 0x7FFF};
 
     banner("TEST 7: dot product  VDOT  (one 16-bit result in lane 0)");
 
-    for (int i = 0; i < 16; i++) { a[i] = rnd16(); b[i] = rnd16(); }
-    dot_case("VDOT: 16 elements (4 words)", a, b, 16);
+    for (int i = 0; i < 64; i++) { a[i] = rnd16(); b[i] = rnd16(); }
+    dot_case("VDOT: 64 elements (4 words)", a, b, 64);
 
-    dot_case("VDOT: 5 elements, the padding lanes of the 2nd word hold 0x7FFF and must not count", a5, b5, 5);
+    dot_case("VDOT: 5 elements, the padding lanes of the word hold 0x7FFF and must not count", a5, b5, 5);
 
     a[0] = 0x4000; b[0] = 0x2000;
     dot_case("VDOT: 1 element (0.5 * 0.25 = 0x1000)", a, b, 1);
 
-    for (int i = 0; i < 63; i++) { a[i] = rnd16(); b[i] = rnd16(); }
-    dot_case("VDOT: 63 elements (16 words, the last one holds 3 elements)", a, b, 63);
+    for (int i = 0; i < 255; i++) { a[i] = rnd16(); b[i] = rnd16(); }
+    dot_case("VDOT: 255 elements (16 words, the last one holds 15 elements)", a, b, 255);
 }
 
 /* ================================================================== 8. MMUL */
@@ -806,10 +808,13 @@ static void test_mmul(void)
     mmul_case("4x4 times 4x4", 4, 4, 4);
     mmul_case("1x1 times 1x1", 1, 1, 1);
     mmul_case("K = 1: 5x1 times 1x9 (outer product)", 5, 1, 9);
-    mmul_case("K and N not multiples of 4: 3x5 times 5x7", 3, 5, 7);
+    mmul_case("K and N not multiples of 16: 3x5 times 5x7", 3, 5, 7);
     mmul_case("vector x matrix: 1x5 times 5x6", 1, 5, 6);
     mmul_case("matrix x column: 6x3 times 3x1", 6, 3, 1);
     mmul_case("8x8 times 8x8", 8, 8, 8);
+    mmul_case("K and N cross a word: 5x20 times 20x24", 5, 20, 24);
+    mmul_case("16x16 times 16x16 (exactly one word per row)", 16, 16, 16);
+    mmul_case("17x17 times 17x17 (one element into the 2nd word)", 17, 17, 17);
 }
 
 /* ================================================================== 9. result written into pool A / B */
@@ -823,8 +828,8 @@ static void wb_case(const char *name, int to_b, int m, int k, int n, int p)
     volatile u16 *b = (u16 *)X_B;
     volatile u16 *x = (u16 *)X_E;
     volatile u16 *r = (u16 *)X_R1;
-    static u16 c1[16 * 16], e2[16 * 16];
-    int pk = (k + 3) & ~3, pn = (n + 3) & ~3, pp = (p + 3) & ~3, pm = (m + 3) & ~3;
+    static u16 c1[32 * 32], e2[32 * 32];
+    int pk = PITCH(k), pn = PITCH(n), pp = PITCH(p), pm = PITCH(m);
     int xr = to_b ? p : n;                      /* rows / row pitch of the third operand */
     int xp = to_b ? pm : pp;
     int nout = to_b ? p * pn : m * pp;
@@ -889,7 +894,7 @@ static void test_high_ids(void)
     volatile u16 *r3 = (u16 *)X_R3;
     volatile u16 *pa = (u16 *)X_A;
     volatile u16 *pb = (u16 *)X_B;
-    u16 a[16], b[16], eadd[16], edot[4];
+    u16 a[LANES], b[LANES], eadd[LANES], edot[LANES];
 
     banner("TEST 10: the highest descriptors d10..d15, two VDOTs one after the other");
     for (int i = 0; i < 16; i++) {
@@ -900,14 +905,14 @@ static void test_high_ids(void)
         pb[i] = b[i];
     }
     edot[0] = dot_ref(a, b, 16);
-    edot[1] = edot[2] = edot[3] = 0;
-    for (int i = 0; i < 20; i++) r1[i] = 0xBEEF;                 /* result + guard marker */
-    for (int i = 0; i < 8; i++)  { r2[i] = 0xBEEF; r3[i] = 0xBEEF; }
+    for (int i = 1; i < LANES; i++) edot[i] = 0;
+    for (int i = 0; i < LANES + 4; i++) r1[i] = 0xBEEF;          /* result + guard marker */
+    for (int i = 0; i < LANES + 4; i++) { r2[i] = 0xBEEF; r3[i] = 0xBEEF; }
     Xil_DCacheFlushRange(X_A, 32);
     Xil_DCacheFlushRange(X_B, 32);
     Xil_DCacheFlushRange(X_R1, 64);
-    Xil_DCacheFlushRange(X_R2, 32);
-    Xil_DCacheFlushRange(X_R3, 32);
+    Xil_DCacheFlushRange(X_R2, 64);
+    Xil_DCacheFlushRange(X_R3, 64);
 
     glen = 0;
     p_mat(10, X_A, 1, 16, 0);                                    /* d10 = A (pool A), d11 = B (pool B) */
@@ -928,17 +933,17 @@ static void test_high_ids(void)
     if (run_case("descriptors d10..d15")) return;
 
     Xil_DCacheInvalidateRange(X_R1, 64);
-    Xil_DCacheInvalidateRange(X_R2, 32);
-    Xil_DCacheInvalidateRange(X_R3, 32);
+    Xil_DCacheInvalidateRange(X_R2, 64);
+    Xil_DCacheInvalidateRange(X_R3, 64);
     print_vector("hw", "d15 = d10 + d11 (hardware)", r1, 16);
     print_vector("exp", "Expected d10 + d11", eadd, 16);
     case_result("d15 = d10 + d11 (VADD)", compare16(r1, eadd, 16) + guard_bad(r1, 16), 16);
-    print_vector("hw", "d13 = d10 . d11 (hardware)", r2, 4);
-    print_vector("exp", "Expected dot product", edot, 4);
-    case_result("d13 = d10 . d11 (VDOT)", compare16(r2, edot, 4) + guard_bad(r2, 4), 4);
-    print_vector("hw", "d12 = d10 . d11, second VDOT (hardware)", r3, 4);
-    print_vector("exp", "Expected dot product", edot, 4);
-    case_result("d12 = d10 . d11 (second VDOT)", compare16(r3, edot, 4) + guard_bad(r3, 4), 4);
+    print_vector("hw", "d13 = d10 . d11 (hardware)", r2, LANES);
+    print_vector("exp", "Expected dot product", edot, LANES);
+    case_result("d13 = d10 . d11 (VDOT)", compare16(r2, edot, LANES) + guard_bad(r2, LANES), LANES);
+    print_vector("hw", "d12 = d10 . d11, second VDOT (hardware)", r3, LANES);
+    print_vector("exp", "Expected dot product", edot, LANES);
+    case_result("d12 = d10 . d11 (second VDOT)", compare16(r3, edot, LANES) + guard_bad(r3, LANES), LANES);
 }
 
 /* ================================================================== 11. error codes */
@@ -1006,10 +1011,10 @@ static void test_errors(void)
 }
 
 /* ================================================================== 12..14. JUMP and the GO handshake */
-/* One round = VLOAD_PAIR, VADD, VSTORE on 16 elements (4 words), the same descriptors every round. The PS puts new
+/* One round = VLOAD_PAIR, VADD, VSTORE on 64 elements (4 words), the same descriptors every round. The PS puts new
  * random input into DDR before every round and clears the result region to a marker, so a stale DONE or a stale
  * result shows up as a wrong value. */
-#define J_NE            16
+#define J_NE            64
 
 static u16 j_exp[J_NE];
 
@@ -1217,7 +1222,7 @@ static void test_jump_loop(void)
 }
 
 /* ================================================================== 15. 64 x 64 matrix multiply, 16 x 16 tiles */
-/* C = A x B for 64 x 64 matrices (Q1.15 elements, row-major, 16 words = 64 elements per row in DDR).
+/* C = A x B for 64 x 64 matrices (Q1.15 elements, row-major, 4 words = 64 elements per row in DDR).
  * The hardware multiplies at most what fits a buffer, so the PS cuts the problem into 16 x 16 tiles:
  *
  *     C(i,j) = A(i,0) x B(0,j) + A(i,1) x B(1,j) + A(i,2) x B(2,j) + A(i,3) x B(3,j)        (i, j = 0..3)
@@ -1228,14 +1233,14 @@ static void test_jump_loop(void)
  * programs only moves the DDR addresses (SET_DDR_LO: the high half of every address is the same) and runs the
  * compute: 9 SET_DDR_LO + 4 VLOAD_PAIR + 7 compute + VSTORE + WAIT = 22 instructions. Per tile program, with the
  * pool layout below:
- *   - 4 x VLOAD_PAIR      A(i,k) -> pool A word 64*k, B(k,j) -> pool B word 64*k      (SET_STRIDE 16: one DMA
+ *   - 4 x VLOAD_PAIR      A(i,k) -> pool A word 16*k, B(k,j) -> pool B word 16*k      (SET_STRIDE 4: one DMA
  *                         transaction per tile row, the tile is cut out of the big matrix while it is loaded)
- *   - P0 = A(i,0) x B(0,j)  MMUL, result written into pool A word 256   (SET_LBASE pool field = 1)
- *   - P1 = A(i,1) x B(1,j)  MMUL, result into pool B word 256
- *   - S1 = P0 + P1          MADD (srcA from pool A, srcB from pool B), result into pool A word 320
- *   - P2 = A(i,2) x B(2,j)  MMUL, result into pool B word 320
- *   - S2 = S1 + P2          MADD, result into pool A word 384
- *   - P3 = A(i,3) x B(3,j)  MMUL, result into pool B word 384
+ *   - P0 = A(i,0) x B(0,j)  MMUL, result written into pool A word 64    (SET_LBASE pool field = 1)
+ *   - P1 = A(i,1) x B(1,j)  MMUL, result into pool B word 64
+ *   - S1 = P0 + P1          MADD (srcA from pool A, srcB from pool B), result into pool A word 80
+ *   - P2 = A(i,2) x B(2,j)  MMUL, result into pool B word 80
+ *   - S2 = S1 + P2          MADD, result into pool A word 96
+ *   - P3 = A(i,3) x B(3,j)  MMUL, result into pool B word 96
  *   - F  = S2 + P3          MADD, result into the output buffer
  *   - VSTORE F              strided: one DMA transaction per tile row into the big C matrix
  * Every region has its own place, so no load, compute result or store overlaps another one.
@@ -1247,8 +1252,8 @@ static void test_jump_loop(void)
 #define G_N             64              /* matrix size in elements */
 #define G_T             16              /* tile size */
 #define G_NT            (G_N / G_T)     /* tiles per side = K chunks per C tile */
-#define G_PW            (G_N / 4)       /* DDR row pitch in 64-bit words */
-#define G_TW            (G_T * G_T / 4) /* words of one tile in a buffer */
+#define G_PW            (G_N / LANES)   /* DDR row pitch in 256-bit words */
+#define G_TW            (G_T * G_T / LANES) /* words of one tile in a buffer (one word per tile row) */
 #define G_A_ADDR        0x18000000u
 #define G_B_ADDR        0x18100000u
 #define G_C_ADDR        0x19000000u
@@ -1315,12 +1320,12 @@ static int g_setup(void)
     if (g_run("setup: descriptors d4..d7 (B tiles)")) return -1;
 
     glen = 0;
-    p_dst(8,  G_C_ADDR, 4 * G_TW,     1);                        /* P0 -> pool A word 256 */
-    p_dst(9,  G_C_ADDR, 4 * G_TW,     2);                        /* P1 -> pool B word 256 */
-    p_dst(10, G_C_ADDR, 5 * G_TW,     2);                        /* P2 -> pool B word 320 */
-    p_dst(11, G_C_ADDR, 6 * G_TW,     2);                        /* P3 -> pool B word 384 */
-    p_dst(12, G_C_ADDR, 5 * G_TW,     1);                        /* S1 -> pool A word 320 */
-    p_dst(13, G_C_ADDR, 6 * G_TW,     1);                        /* S2 -> pool A word 384 */
+    p_dst(8,  G_C_ADDR, 4 * G_TW,     1);                        /* P0 -> pool A word 64 */
+    p_dst(9,  G_C_ADDR, 4 * G_TW,     2);                        /* P1 -> pool B word 64 */
+    p_dst(10, G_C_ADDR, 5 * G_TW,     2);                        /* P2 -> pool B word 80 */
+    p_dst(11, G_C_ADDR, 6 * G_TW,     2);                        /* P3 -> pool B word 96 */
+    p_dst(12, G_C_ADDR, 5 * G_TW,     1);                        /* S1 -> pool A word 80 */
+    p_dst(13, G_C_ADDR, 6 * G_TW,     1);                        /* S2 -> pool A word 96 */
     p_dst_s(G_DF, g_tile_addr(G_C_ADDR, 0, 0), 0, 0, G_PW);      /* F  -> output word 0, stored with stride */
     return g_run("setup: result descriptors d8..d14");
 }
@@ -1357,8 +1362,8 @@ static void test_tiled(void)
     banner("TEST 15: 64 x 64 matrix multiply in 16 x 16 tiles  (K split into 4 chunks)");
     xil_printf(" C = A x B, %d x %d elements, %d x %d tiles: %d C tiles, 4 MMUL + 3 MADD + 1 strided store each (22 instructions)\r\n",
                G_N, G_N, G_T, G_T, G_NT * G_NT);
-    xil_printf(" pool A: A tiles at words 0, 64, 128, 192; P0 at 256, S1 at 320, S2 at 384\r\n");
-    xil_printf(" pool B: B tiles at words 0, 64, 128, 192; P1 at 256, P2 at 320, P3 at 384\r\n");
+    xil_printf(" pool A: A tiles at words 0, 16, 32, 48; P0 at 64, S1 at 80, S2 at 96\r\n");
+    xil_printf(" pool B: B tiles at words 0, 16, 32, 48; P1 at 64, P2 at 80, P3 at 96\r\n");
     xil_printf(" the partial results never leave the chip; every MMUL rounds to 16 bits, so the reference is the sum of 4 rounded K chunks\r\n");
 
     for (int i = 0; i < G_N * G_N; i++) {
@@ -1414,7 +1419,7 @@ static void test_tiled(void)
 int main(void)
 {
     xil_printf("\r\n SIMD processor test: every compute instruction, corner cases and error codes\r\n");
-    xil_printf(" (16-bit elements, 4 per 64-bit word; lines starting with '@' are read by sw/simd_viewer.py)\r\n");
+    xil_printf(" (16-bit elements, 16 per 256-bit word; lines starting with '@' are read by sw/simd_viewer.py)\r\n");
 
     test_vector();
     test_matrix();

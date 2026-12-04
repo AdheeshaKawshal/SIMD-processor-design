@@ -1,34 +1,42 @@
 `timescale 1ns / 1ps
+// Input / output buffers between the DMA streams (DMA_WIDTH bits per beat) and the compute core (CORE_WIDTH bits
+// per BRAM word). The BRAMs are CORE_WIDTH wide on both ports:
+//   input buffers   DMA beats -> stream_upsizer -> one BRAM word write; the DPU can write a whole word directly
+//   output buffer   BRAM word read -> FIFO -> stream_downsizer -> DMA beats
+// Transfer lengths, bases and addresses are all in BRAM words; the beats per word (CORE_WIDTH / DMA_WIDTH) are
+// handled inside the stream converters. A transfer therefore always moves whole words.
 module memory_design #(
     parameter ADDR_WIDTH = 10,
-    parameter DATA_WIDTH = 64,
-    parameter KEEP_WIDTH = DATA_WIDTH/8,
-    parameter LEN_W      = ADDR_WIDTH + 1     // transfer length in words: a full-depth transfer needs one more bit
+    parameter CORE_WIDTH = 256,                  // BRAM word width
+    parameter DMA_WIDTH  = 64,                   // AXI-Stream beat width, CORE_WIDTH must be a multiple
+    parameter KEEP_WIDTH = DMA_WIDTH/8,          // tkeep width of the streams
+    parameter CORE_KEEP  = CORE_WIDTH/8,         // byte-write enable width of the BRAMs
+    parameter LEN_W      = ADDR_WIDTH + 1        // transfer length in words: a full-depth transfer needs one more bit
 )(
     input  logic                    clk,
     input  logic                    rst_n,
 
     // ---------------- AXI4-Stream slave: fills input_buffer_a ----------------
-    input  logic [DATA_WIDTH-1:0]    s_axis_a_tdata,
-    input  logic [KEEP_WIDTH-1:0]    s_axis_a_tkeep,
+    input  logic [DMA_WIDTH-1:0]    s_axis_a_tdata,
+    input  logic [KEEP_WIDTH-1:0]   s_axis_a_tkeep,   // not used: a transfer is whole words
     input  logic                    s_axis_a_tvalid,
     output logic                    s_axis_a_tready,
-    input  logic                    s_axis_a_tlast,
+    input  logic                    s_axis_a_tlast,   // not used: the transfer ends after in_a_xfer_len words
     // ---------------- AXI4-Stream slave B: fills input_buffer_b ----------------
-    input  logic [DATA_WIDTH-1:0]    s_axis_b_tdata,
-    input  logic [KEEP_WIDTH-1:0]    s_axis_b_tkeep,
+    input  logic [DMA_WIDTH-1:0]    s_axis_b_tdata,
+    input  logic [KEEP_WIDTH-1:0]   s_axis_b_tkeep,   // not used
     input  logic                    s_axis_b_tvalid,
     output logic                    s_axis_b_tready,
-    input  logic                    s_axis_b_tlast,
+    input  logic                    s_axis_b_tlast,   // not used
     // ---------------- AXI4-Stream master: drains output_buffer -------------
-    output logic [DATA_WIDTH-1:0]   m_axis_tdata,
+    output logic [DMA_WIDTH-1:0]    m_axis_tdata,
     output logic [KEEP_WIDTH-1:0]   m_axis_tkeep,
     output logic                    m_axis_tvalid,
     input  logic                    m_axis_tready,
     output logic                    m_axis_tlast,
 
-    // AXI-Stream side transfer sizing (in words), set before starting a stream
-    // Each transfer also has a base: the BRAM word address of the first beat
+    // AXI-Stream side transfer sizing (in BRAM words), set before starting a stream
+    // Each transfer also has a base: the BRAM word address of the first word
     // (the slot of the descriptor in its pool, see AGU.sv).
     input  logic [LEN_W-1:0]         in_a_xfer_len,   // words to accept on s_axis
     input  logic [ADDR_WIDTH-1:0]    in_a_xfer_base,  // first input_buffer_a address
@@ -47,16 +55,16 @@ module memory_design #(
 
     // ---------------- Compute-core side: reads input_buffer_a ----------------
     input  logic [ADDR_WIDTH-1:0]    core_in_a_addr,
-    output logic [DATA_WIDTH-1:0]    core_in_a_data,
+    output logic [CORE_WIDTH-1:0]    core_in_a_data,
 
     // ---------------- Compute-core side: reads input_buffer_b --------------
     input  logic [ADDR_WIDTH-1:0]    core_in_b_addr,
-    output logic [DATA_WIDTH-1:0]    core_in_b_data,
+    output logic [CORE_WIDTH-1:0]    core_in_b_data,
 
     // ---------------- Compute-core side: writes output_buffer --------------
     input  logic                     core_out_we,
     input  logic [ADDR_WIDTH-1:0]    core_out_addr,
-    input  logic [DATA_WIDTH-1:0]    core_out_data,
+    input  logic [CORE_WIDTH-1:0]    core_out_data,
 
     // The result is written into input buffer A (01) or B (10) INSTEAD of the output buffer: the DPU then owns
     // that buffer's write port (00 = result into the output buffer, the DMA streams own both input buffers).
@@ -65,20 +73,38 @@ module memory_design #(
 );
 
     // result write into an input buffer: all bytes of the word, at the result's address
-    wire [KEEP_WIDTH-1:0]   core_wea    = core_out_we ? {KEEP_WIDTH{1'b1}} : {KEEP_WIDTH{1'b0}};
+    wire [CORE_KEEP-1:0]    core_wea    = core_out_we ? {CORE_KEEP{1'b1}} : {CORE_KEEP{1'b0}};
     wire                    core_to_a   = (core_wr_pool == 2'b01);
     wire                    core_to_b   = (core_wr_pool == 2'b10);
 
     // ===================== input_buffer_a: S_AXIS write side ==================
     logic [ADDR_WIDTH-1:0] in_a_wr_addr;
-    logic [LEN_W-1:0]      in_a_wr_count;
+    logic [LEN_W-1:0]      in_a_wr_count;     // words still to write
     logic                  in_a_busy;
 
-    wire in_a_wr_en = s_axis_a_tvalid && s_axis_a_tready;
-    // byte-level write enable: only the lanes marked valid by tkeep are written,
-    // so a short last beat doesn't corrupt the untouched bytes already in the BRAM.
-    // Requires input_buffer_a regenerated with Write Enable width = KEEP_WIDTH (byte-write enable).
-    wire [KEEP_WIDTH-1:0] in_a_wea_bytes = in_a_wr_en ? s_axis_a_tkeep : {KEEP_WIDTH{1'b0}};
+    // the DMA beats are gathered into BRAM words; a beat is only accepted while a transfer is running
+    wire [CORE_WIDTH-1:0]  in_a_word;
+    wire                   in_a_word_valid;
+    wire                   in_a_up_tready;
+    wire                   in_a_word_ready = in_a_busy && (in_a_wr_count != '0);   // word taken (written) this cycle
+
+    stream_upsizer #(
+        .NARROW_W (DMA_WIDTH),
+        .WIDE_W   (CORE_WIDTH)
+    ) u_in_a_up (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .s_tdata  (s_axis_a_tdata),
+        .s_tvalid (s_axis_a_tvalid && in_a_busy),
+        .s_tready (in_a_up_tready),
+        .m_tdata  (in_a_word),
+        .m_tvalid (in_a_word_valid),
+        .m_tready (in_a_word_ready)
+    );
+    assign s_axis_a_tready = in_a_busy && in_a_up_tready;
+
+    wire in_a_wr_en = in_a_word_valid && in_a_word_ready;
+    wire [CORE_KEEP-1:0] in_a_wea_bytes = in_a_wr_en ? {CORE_KEEP{1'b1}} : {CORE_KEEP{1'b0}};
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -86,29 +112,21 @@ module memory_design #(
             in_a_wr_count   <= '0;
             in_a_busy       <= 1'b0;
             in_a_xfer_done  <= 1'b0;
-            s_axis_a_tready <= 1'b0;
-            
         end else begin
             in_a_xfer_done <= 1'b0;
 
             if (!in_a_busy) begin
-                s_axis_a_tready <= 1'b0;
                 if (in_a_xfer_start) begin
                     in_a_busy     <= 1'b1;
                     in_a_wr_addr  <= in_a_xfer_base;
                     in_a_wr_count <= in_a_xfer_len;
-                    s_axis_a_tready <= 1'b1;
                 end
-            end else begin
-                s_axis_a_tready <= (in_a_wr_count != '0);
-                if (in_a_wr_en) begin
-                    in_a_wr_addr  <= in_a_wr_addr + 1'b1;
-                    in_a_wr_count <= in_a_wr_count - 1'b1;
-                    if (in_a_wr_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1} || s_axis_a_tlast) begin
-                        in_a_busy       <= 1'b0;
-                        s_axis_a_tready <= 1'b0;
-                        in_a_xfer_done  <= 1'b1;
-                    end
+            end else if (in_a_wr_en) begin
+                in_a_wr_addr  <= in_a_wr_addr + 1'b1;
+                in_a_wr_count <= in_a_wr_count - 1'b1;
+                if (in_a_wr_count == {{(LEN_W-1){1'b0}}, 1'b1}) begin
+                    in_a_busy       <= 1'b0;
+                    in_a_xfer_done  <= 1'b1;
                 end
             end
         end
@@ -116,13 +134,13 @@ module memory_design #(
 
     blk_mem_gen_0 input_buffer_a (
         .clka  (clk),             // input logic clka
-        .wea   (core_to_a ? core_wea       : in_a_wea_bytes),   // byte-write enable: DPU result or DMA stream
+        .wea   (core_to_a ? core_wea       : in_a_wea_bytes),   // byte-write enable: DPU result or DMA word
         .addra (core_to_a ? core_out_addr  : in_a_wr_addr),
-        .dina  (core_to_a ? core_out_data  : s_axis_a_tdata),
+        .dina  (core_to_a ? core_out_data  : in_a_word),
         .clkb  (clk),          // input logic clkb
         .enb   (1'b1),         // input logic enb
         .addrb (core_in_a_addr), // input logic [9 : 0] addrb
-        .doutb (core_in_a_data)  // output logic [63 : 0] doutb
+        .doutb (core_in_a_data)  // output logic [CORE_WIDTH-1 : 0] doutb
     );
 
     // ===================== input_buffer_b: S_AXIS_B write side ==============
@@ -132,8 +150,28 @@ module memory_design #(
     logic [LEN_W-1:0]      in_b_wr_count;
     logic                  in_b_busy;
 
-    wire in_b_wr_en = s_axis_b_tvalid && s_axis_b_tready;
-    wire [KEEP_WIDTH-1:0] in_b_wea_bytes = in_b_wr_en ? s_axis_b_tkeep : {KEEP_WIDTH{1'b0}};
+    wire [CORE_WIDTH-1:0]  in_b_word;
+    wire                   in_b_word_valid;
+    wire                   in_b_up_tready;
+    wire                   in_b_word_ready = in_b_busy && (in_b_wr_count != '0);
+
+    stream_upsizer #(
+        .NARROW_W (DMA_WIDTH),
+        .WIDE_W   (CORE_WIDTH)
+    ) u_in_b_up (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .s_tdata  (s_axis_b_tdata),
+        .s_tvalid (s_axis_b_tvalid && in_b_busy),
+        .s_tready (in_b_up_tready),
+        .m_tdata  (in_b_word),
+        .m_tvalid (in_b_word_valid),
+        .m_tready (in_b_word_ready)
+    );
+    assign s_axis_b_tready = in_b_busy && in_b_up_tready;
+
+    wire in_b_wr_en = in_b_word_valid && in_b_word_ready;
+    wire [CORE_KEEP-1:0] in_b_wea_bytes = in_b_wr_en ? {CORE_KEEP{1'b1}} : {CORE_KEEP{1'b0}};
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -141,28 +179,21 @@ module memory_design #(
             in_b_wr_count   <= '0;
             in_b_busy       <= 1'b0;
             in_b_xfer_done  <= 1'b0;
-            s_axis_b_tready <= 1'b0;
         end else begin
             in_b_xfer_done <= 1'b0;
 
             if (!in_b_busy) begin
-                s_axis_b_tready <= 1'b0;
                 if (in_b_xfer_start) begin
                     in_b_busy       <= 1'b1;
                     in_b_wr_addr    <= in_b_xfer_base;
                     in_b_wr_count   <= in_b_xfer_len;
-                    s_axis_b_tready <= 1'b1;
                 end
-            end else begin
-                s_axis_b_tready <= (in_b_wr_count != '0);
-                if (in_b_wr_en) begin
-                    in_b_wr_addr  <= in_b_wr_addr + 1'b1;
-                    in_b_wr_count <= in_b_wr_count - 1'b1;
-                    if (in_b_wr_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1} || s_axis_b_tlast) begin
-                        in_b_busy       <= 1'b0;
-                        s_axis_b_tready <= 1'b0;
-                        in_b_xfer_done  <= 1'b1;
-                    end
+            end else if (in_b_wr_en) begin
+                in_b_wr_addr  <= in_b_wr_addr + 1'b1;
+                in_b_wr_count <= in_b_wr_count - 1'b1;
+                if (in_b_wr_count == {{(LEN_W-1){1'b0}}, 1'b1}) begin
+                    in_b_busy       <= 1'b0;
+                    in_b_xfer_done  <= 1'b1;
                 end
             end
         end
@@ -176,13 +207,14 @@ module memory_design #(
         .ena   (1'b1),
         .wea   (core_to_b ? core_wea       : in_b_wea_bytes),
         .addra (core_to_b ? core_out_addr  : in_b_wr_addr),
-        .dina  (core_to_b ? core_out_data  : s_axis_b_tdata),
+        .dina  (core_to_b ? core_out_data  : in_b_word),
         .clkb  (clk),
         .enb   (1'b1),
         .addrb (core_in_b_addr),
         .doutb (core_in_b_data)
     );
 
+    // ===================== output_buffer: read side -> FIFO -> beats ==========
     localparam OUT_FIFO_DEPTH = 4;
     localparam OUT_PTR_W      = 2;   // log2(OUT_FIFO_DEPTH)
 
@@ -191,21 +223,35 @@ module memory_design #(
     logic                  out_busy;       // transfer in progress (BRAM port B enabled)
     logic                  out_rd_valid_d; // doutb holds the word issued last cycle
     logic                  out_rd_last_d;  // ... and it is the last word of the transfer
-    logic [DATA_WIDTH-1:0] out_rd_data;
+    logic [CORE_WIDTH-1:0] out_rd_data;
 
-    logic [DATA_WIDTH-1:0] ofifo_data [0:OUT_FIFO_DEPTH-1];
+    // the FIFO holds BRAM words; the stream_downsizer sends the head word as DMA beats and pops it with its last beat
+    logic [CORE_WIDTH-1:0] ofifo_data [0:OUT_FIFO_DEPTH-1];
     logic                  ofifo_last [0:OUT_FIFO_DEPTH-1];
     logic [OUT_PTR_W-1:0]  ofifo_wptr, ofifo_rptr;
     logic [OUT_PTR_W:0]    ofifo_count;
 
     wire out_rd_issue = out_busy && ((ofifo_count + out_rd_valid_d) < OUT_FIFO_DEPTH);
     wire ofifo_push   = out_rd_valid_d;
-    wire ofifo_pop    = m_axis_tvalid && m_axis_tready;
+    wire ofifo_valid  = (ofifo_count != 0);
+    wire ofifo_pop;                         // the head word was sent (its last beat accepted)
 
-    assign m_axis_tvalid = (ofifo_count != 0);
-    assign m_axis_tdata  = ofifo_data[ofifo_rptr];
-    assign m_axis_tlast  = ofifo_last[ofifo_rptr];
-    assign m_axis_tkeep  = {KEEP_WIDTH{1'b1}};   // every beat is a full 64-bit word
+    stream_downsizer #(
+        .NARROW_W (DMA_WIDTH),
+        .WIDE_W   (CORE_WIDTH)
+    ) u_out_down (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .s_tdata  (ofifo_data[ofifo_rptr]),
+        .s_tlast  (ofifo_last[ofifo_rptr]),
+        .s_tvalid (ofifo_valid),
+        .s_tready (ofifo_pop),
+        .m_tdata  (m_axis_tdata),
+        .m_tlast  (m_axis_tlast),
+        .m_tvalid (m_axis_tvalid),
+        .m_tready (m_axis_tready)
+    );
+    assign m_axis_tkeep  = {KEEP_WIDTH{1'b1}};   // every beat is a full DMA_WIDTH word
 
     always_ff @(posedge clk) begin
         if (!rst_n) begin
@@ -236,8 +282,8 @@ module memory_design #(
                 out_rd_addr    <= out_rd_addr + 1'b1;
                 out_rd_count   <= out_rd_count - 1'b1;
                 out_rd_valid_d <= 1'b1;             // issued address is on doutb next cycle
-                out_rd_last_d  <= (out_rd_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1});
-                if (out_rd_count == {{(ADDR_WIDTH-1){1'b0}}, 1'b1})
+                out_rd_last_d  <= (out_rd_count == {{(LEN_W-1){1'b0}}, 1'b1});
+                if (out_rd_count == {{(LEN_W-1){1'b0}}, 1'b1})
                     out_busy <= 1'b0;
             end
             // else: FIFO full (DMA not ready) - address held, enb stays high, doutb re-reads the
@@ -250,7 +296,7 @@ module memory_design #(
             end
             if (ofifo_pop) begin
                 ofifo_rptr <= ofifo_rptr + 1'b1;
-                if (m_axis_tlast) out_xfer_done <= 1'b1;   // last word accepted by the DMA
+                if (ofifo_last[ofifo_rptr]) out_xfer_done <= 1'b1;   // last beat of the last word accepted by the DMA
             end
             ofifo_count <= ofifo_count + ofifo_push - ofifo_pop;
         end
@@ -260,11 +306,11 @@ module memory_design #(
         .clka  (clk),            // input logic clka
         .wea   (core_out_we && (core_wr_pool == 2'b00)),   // a result written into an input buffer is not copied here
         .addra (core_out_addr),  // input logic [9 : 0] addra
-        .dina  (core_out_data),  // input logic [63 : 0] dina
+        .dina  (core_out_data),  // input logic [CORE_WIDTH-1 : 0] dina
         .clkb  (clk),            // input logic clkb
         .enb   (out_busy),       // on for the whole transfer
         .addrb (out_rd_addr),    // input logic [9 : 0] addrb
-        .doutb (out_rd_data)     // output logic [63 : 0] doutb
+        .doutb (out_rd_data)     // output logic [CORE_WIDTH-1 : 0] doutb
     );
 
 endmodule

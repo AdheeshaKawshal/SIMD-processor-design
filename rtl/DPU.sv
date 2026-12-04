@@ -5,48 +5,6 @@
 // Pure datapath. It has no address counters: the DFU generates every BRAM address and says
 // when the inputs are valid. This file only contains the processing elements (dpu_pe), the wiring
 // between them and the output register; the sequencing is in dpu_controller.
-//
-// A buffer word holds LANES = DATA_WIDTH / LANE_W elements (e.g. 4 x 16 bit); element `pe` goes to
-// PE number `pe`. `in_mask` marks the valid lanes: the last word of a matrix row may only be partly used.
-//
-//   OP_ADD / OP_SUB   out = a (op) b, lane by lane, carries never cross a lane. Padding lanes give 0.
-//                     in_valid with a / b in cycle t -> out_valid with out_data in cycle t+1.
-//   OP_MUL            out = a * b, lane by lane, signed. The product is ACC_W bits wide; 0.5 (RND) is added,
-//                     its low FRAC_BITS bits are dropped and the next LANE_W bits are the result lane (like
-//                     the dot product, no saturation). Same timing as ADD / SUB.
-//
-//   OP_MAC            dot product of signed LANE_W-bit elements.
-//     1. Accumulate   every PE: acc[pe] <= acc[pe] + a[pe] * b[pe], one word per cycle.
-//                     `in_first` starts from 0, `in_last` marks the final word.
-//     2. Reduce       the accumulators are fed back to the PEs' adders as a binary tree:
-//                         PE i (i < LANES/2):   red_a = acc[2i]     red_b = acc[2i + 1]
-//                                               acc[i] <= red_a + red_b
-//                     Every level halves the number of live values (PEs i >= LANES/2 load 0), so
-//                     LANES values need log2(LANES) levels, one cycle each, and the sum ends in acc[0]:
-//                         4 PEs   level 0: acc0 = acc0+acc1   acc1 = acc2+acc3
-//                                 level 1: acc0 = acc0+acc1
-//                     LANES must be a power of two.
-//     The result has the size of one input element (signed LANE_W bits): one out_valid pulse, scalar in
-//     lane 0 of out_data (other lanes 0), LEVELS + 2 cycles after the cycle of the last word.
-//     The wide sum is narrowed once, after the tree (fixed-point scaling, round half up):
-//         result = ((sum + RND) >>> FRAC_BITS)[LANE_W-1:0],   RND = 1 << (FRAC_BITS-1) if ROUND_EN, else 0
-//     e.g. FRAC_BITS = 15: two Q1.15 vectors give a Q1.15 result; FRAC_BITS = 8: Q8.8. FRAC_BITS = 0: plain integers.
-//     No saturation: a result outside the LANE_W range wraps (only the low LANE_W bits of the shifted value
-//     are kept), like ADD / SUB. The accumulators are ACC_W = 3 * LANE_W (48) bits wide, so the sum of the
-//     products itself does not overflow for any realistic length.
-//
-//   OP_MATMUL         one step of C = A x B. In every step all PEs multiply the SAME element of A with
-//                     their own lane of the B word, and add it to their accumulator:
-//                         acc[pe] <= acc[pe] + A[i][k] * B[k][LANES*j + pe]
-//                     The A element comes from a shift register `a_sh`: when in_a_load is set the A word on
-//                     input `a` is the new word (its lane 0 is used now, the rest shifts into a_sh), otherwise
-//                     a_sh is used and shifts by one lane. So the element A[i][k] is always in lane 0 and
-//                     reaches the PEs through a 2-to-1 mux per PE (own lane, or this broadcast).
-//                     After the last step (in_last) the accumulators of all PEs are one result word, each
-//                     lane narrowed like the dot product (((acc + RND) >>> FRAC_BITS)[LANE_W-1:0]), written to
-//                     out_data; the next output word restarts the accumulators in the very next cycle.
-//                     in_mask marks the columns of the output word (padding columns add 0).
-//                     out_valid comes 2 cycles after the cycle of the last step.
 //////////////////////////////////////////////////////////////////////////////////
 module DPU #(
     parameter DATA_WIDTH = 16,           // buffer word width

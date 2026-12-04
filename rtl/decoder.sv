@@ -1,39 +1,9 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Module Name: decoder
-//
 // Instruction sequencer. Runs the program stored in instruction memory:
 //   START -> pc = 0 -> fetch instr[pc] -> decode -> execute -> pc + 1 ... until
 //   pc == inst_count, then wait for all DMA traffic to drain and raise `done`.
-//
-// Supported instructions (encoding: architecture/simd_memory_isa.md)
-//   SET_DDR_HI / SET_DDR_LO / SET_LBASE / SET_STRIDE / SET_SHAPE (rows, cols)
-//        -> written into the AGU descriptor table through the cfg_* port
-//   VLOAD      d,pool -> issue request to the AGU (pool field [22:21]: A or B)
-//   VLOAD_PAIR dA,dB -> issue request: input DMA A and B start in the same cycle
-//   VSTORE     d     -> issue request: output DMA (needs a finished result)
-//   VADD / VSUB dst,srcA,srcB -> issue request to the DFU (dst = srcA +/- srcB), flat over the footprint
-//   MADD / MSUB dst,srcA,srcB -> same, but row by row on matrices (padding lanes of every row are 0)
-//   Where a compute writes its result is a property of the dst descriptor: SET_LBASE bits [17:16] give the
-//   destination pool: 00 the output buffer (VSTORE reads it there), 01 / 10 input buffer A / B INSTEAD, so
-//   the result can be the srcA / srcB of the next compute without a trip through DRAM but cannot be stored
-//   (11 raises ERR_ILLEGAL_OP).
-//   MMUL dst,srcA,srcB -> same request, dst = srcA x srcB (matrix multiply, A is M x K, B is K x N, dst is M x N)
-//   VMUL dst,srcA,srcB -> same request, dst = srcA * srcB element by element (signed 16-bit, low FRAC_BITS dropped)
-//                         with bit 14 set, srcA is a 1 x 1 scalar multiplied with every element of srcB (VMUL.S)
-//   VDOT dst,srcA,srcB -> same request, dst = sum(srcA[i] * srcB[i]) as one signed 16-bit scalar (1 word)
-//   WAIT   d,m       -> stalls until descriptor d is ready (m=0) or idle (m=1)
-//   JUMP   target,w  -> pc = target (an instruction index below inst_count, else ERR_OVERRUN).
-//                       w = 0: jump at once.
-//                       w = 1: sync with the PS first. Wait until all loads, stores and computes are finished,
-//                       raise `done` (busy stays 1), wait for the PS trigger `go`, then jump. `go` is sticky:
-//                       a trigger that arrives early is remembered until the wait consumes (clears) it; a `go`
-//                       while the decoder is idle is ignored. The `go` write clears `done` on the same clock edge.
-// Anything else (other compute opcodes, SLOAD/SSTORE, SET_SCALAR_*) raises ERR_ILLEGAL_OP.
-//
-// Load/store issue is non-blocking: the decoder holds the request until the AGU
-// accepts it (issue_ack) or rejects it (issue_fail), then moves on to the next
-// instruction. The AGU owns descriptor checks, channel selection and the DMA starts.
 //////////////////////////////////////////////////////////////////////////////////
 module decoder #(
     parameter INSTR_COUNT = 32,                    // instruction slots

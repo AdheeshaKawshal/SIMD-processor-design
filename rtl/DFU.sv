@@ -29,11 +29,11 @@
 // Request checks (the decoder holds the request until ack or fail):
 //   fail ERR_DESC    srcA / srcB not valid, never loaded, in the wrong pool
 //                    (srcA must be pool A, srcB pool B), or dst equals a source
-//   fail ERR_BOUNDS  srcA and srcB shapes (rows, cols) differ, or the result does
-//                    not fit the output buffer at dst's SET_LBASE
+//   fail ERR_BOUNDS  srcA and srcB shapes (rows, cols) differ, or a footprint is empty
+//                    (the hardware does not check that regions fit the buffers or overlap:
+//                    the software places the data, see the AGU)
 //   stall            a descriptor's footprint is still being computed, a source load is
-//                    still in flight, dst is loading / being stored, a store still
-//                    drains the result region, or a previous compute is running
+//                    still in flight, dst is loading / being stored, or a previous compute is running
 //
 // Pipeline (BRAM read latency 1, DPU latency 1):
 //   cycle t   : rd_a_addr / rd_b_addr present word i
@@ -58,8 +58,8 @@
 // the mux in memory_design gives the DPU that buffer's write port for the whole run). A source may therefore
 // be a result that is still `computing` (the run starts when it is ready). Such a result is not in the output
 // buffer, so it cannot be stored. Checks: the load channel of that buffer must be finished before the run
-// starts (stall), the result region must not overlap the source region of that buffer (ERR_BOUNDS), and the
-// AGU holds back loads into that buffer while the run lasts.
+// starts (stall), and the AGU holds back loads into that buffer while the run lasts. The result region
+// must not overlap the source region of that buffer (the software has to place them apart).
 //
 // Matrix multiply (MMUL), C = A x B, A is M x K (rows x cols), B is K x N, C is M x N:
 //   PE p computes C[i][LANES*j + p] = sum over k of A[i][k] * B[k][LANES*j + p]. In step k the DPU
@@ -77,7 +77,7 @@
 //   The padding columns of the last C word of a row are masked (they add 0 and are written as 0).
 //   Checks: cols(A) must equal rows(B) (K), else ERR_BOUNDS. The result footprint M * cwB is
 //   computed by the AGU's shift-and-add footprint unit before the run: the DFU asks for it
-//   (sz_go), waits while dst is shape_busy, then checks that it fits at dst's SET_LBASE.
+//   (sz_go), waits while dst is shape_busy, then checks that it is not empty.
 //////////////////////////////////////////////////////////////////////////////////
 module DFU #(
     parameter DESC_ID_W      = 4,
@@ -128,8 +128,6 @@ module DFU #(
     input  logic [15:0]                 ld_lbase,        // dst: its SET_LBASE
     input  logic [1:0]                  ld_dpool,        // dst: where the result goes: 00 output buffer, 01 pool A, 10 pool B
     input  logic [WORDS_W-1:0]          ld_words,        // dst: its footprint (matmul, after sizing)
-    input  logic                        ld_oob,          // dst: footprint larger than the buffer (matmul, after sizing)
-    input  logic                        comp_hold,       // a store still drains the dst region
     input  logic                        su_busy,         // the AGU's footprint unit is running
     input  logic                        cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
     input  logic                        chb_busy,        // a load into pool B is in flight
@@ -139,7 +137,6 @@ module DFU #(
     output logic [DESC_ID_W-1:0]        sz_dst,
     output logic [10:0]                 sz_rows,
     output logic [10:0]                 sz_cols,
-    output logic [WORDS_W-1:0]          hold_words,      // result words, for the "a store still drains dst" check
     output logic [1:0]                  wr_pool,         // while a compute runs: input buffer (01 = A, 10 = B) the DPU writes, else 00
     output logic                        go,              // accepted: dst becomes "computing"
     output logic [DESC_ID_W-1:0]        go_dst,
@@ -149,12 +146,6 @@ module DFU #(
     output logic                        done,            // last word written: dst becomes "ready"
     output logic [DESC_ID_W-1:0]        done_dst,
     output logic                        busy,            // a compute is running
-    output logic [MEM_ADDR_WIDTH-1:0]   a_base,          // regions being read / written (hazard checks)
-    output logic [WORDS_W-1:0]          a_words,
-    output logic [MEM_ADDR_WIDTH-1:0]   b_base,
-    output logic [WORDS_W-1:0]          b_words,
-    output logic [MEM_ADDR_WIDTH-1:0]   d_base,
-    output logic [WORDS_W-1:0]          d_words,
 
     // ---------------- BRAM addresses ----------------
     output logic [MEM_ADDR_WIDTH-1:0]   rd_a_addr,       // input_buffer A
@@ -182,14 +173,6 @@ module DFU #(
 
     localparam [1:0] DST_A       = 2'b01;    // result also written into input buffer A
     localparam [1:0] DST_B       = 2'b10;    // result also written into input buffer B
-
-    localparam [17:0] DEPTH = 18'd1 << MEM_ADDR_WIDTH;
-
-    // two word ranges [lo1, lo1+n1) and [lo2, lo2+n2) share at least one word
-    function automatic logic overlap(input logic [17:0] lo1, input logic [17:0] n1,
-                                     input logic [17:0] lo2, input logic [17:0] n2);
-        overlap = (lo1 < lo2 + n2) && (lo2 < lo1 + n1);
-    endfunction
 
     localparam LANES_LOG2 = $clog2(LANES);
     localparam LN_W       = (LANES_LOG2 > 0) ? LANES_LOG2 : 1;   // width of the lane counter
@@ -247,32 +230,23 @@ module DFU #(
                      S_DRAIN = 3'd4;
     logic [2:0] state;
 
-    wire sized_q = (state == S_READY);           // matmul: dst's footprint is known (ld_words / ld_oob)
+    wire sized_q = (state == S_READY);           // matmul: dst's footprint is known (ld_words)
     wire issuing = (state == S_RUN);             // read addresses are being generated
     assign busy  = (state == S_RUN) || (state == S_DRAIN);
 
     // the result has the shape of the operands (a dot product: one element, 1 word; a matmul: M x N)
-    // and must fit the output buffer at dst's base
     // words of the vector / matrix operand: srcA, or srcB when srcA is the scalar
     wire [WORDS_W-1:0] mat_words = comp_sa ? lb_words : la_words;
     wire [WORDS_W-1:0] res_words = is_mm  ? ld_words :
                                    is_dot ? {{(WORDS_W-1){1'b0}}, 1'b1} : mat_words;
-    wire [17:0] dst_end    = {2'b00, ld_lbase} + {{(18-WORDS_W){1'b0}}, res_words};
 
     // shapes: matmul needs K = cols(A) = rows(B); a scalar srcA must be 1 x 1; otherwise both shapes are equal
     wire        shape_bad  = is_mm   ? (la_cols != lb_rows) :
                              comp_sa ? ((la_rows != 11'd1) || (la_cols != 11'd1))
                                      : ((la_rows != lb_rows) || (la_cols != lb_cols) || (la_words != lb_words));
     wire        pre_bounds = shape_bad || (mat_words == '0) || (is_mm && (lb_words == '0));
-    wire        size_bad   = ld_oob || (ld_words == '0) || (dst_end > DEPTH);   // matmul, once sized
-
-    // the result is also written into input buffer A / B: its region must not overlap the source region of
-    // that same buffer (a read and a write of the same BRAM would collide); the other buffer does not matter
-    wire        ov_bad     = ((ld_dpool == DST_A) && overlap({2'b00, ld_lbase}, {{(18-WORDS_W){1'b0}}, res_words},
-                                                               {{(18-MEM_ADDR_WIDTH){1'b0}}, la_base}, {{(18-WORDS_W){1'b0}}, la_words}))
-                          || ((ld_dpool == DST_B) && overlap({2'b00, ld_lbase}, {{(18-WORDS_W){1'b0}}, res_words},
-                                                               {{(18-MEM_ADDR_WIDTH){1'b0}}, lb_base}, {{(18-WORDS_W){1'b0}}, lb_words}));
-    wire        err_bounds = pre_bounds || (is_mm ? (sized_q && (size_bad || ov_bad)) : ((dst_end > DEPTH) || ov_bad));
+    wire        size_bad   = (ld_words == '0);                                  // matmul, once sized
+    wire        err_bounds = pre_bounds || (is_mm && sized_q && size_bad);
 
     assign comp_fail      = comp_req && !shape_wait && (err_desc || err_bounds);
     assign comp_fail_code = err_desc ? ERR_DESC : ERR_BOUNDS;
@@ -281,7 +255,7 @@ module DFU #(
     // the DPU takes over the write port of input buffer A / B for the whole run: the load channel of that
     // buffer must be finished first (the AGU holds back new loads into it while the run lasts)
     wire dpool_busy  = ((ld_dpool == DST_A) && cha_busy) || ((ld_dpool == DST_B) && chb_busy);
-    wire ready_to_go = la_ready && lb_ready && !ld_pending && !ld_busy && !comp_hold && !dpool_busy
+    wire ready_to_go = la_ready && lb_ready && !ld_pending && !ld_busy && !dpool_busy
                        && (is_mm ? (state == S_READY) : (state == S_IDLE));
     assign comp_ack = comp_req && !shape_wait && !err_desc && !err_bounds && ready_to_go;
 
@@ -292,7 +266,6 @@ module DFU #(
     assign sz_dst    = comp_dst;
     assign sz_rows   = la_rows;
     assign sz_cols   = lb_cols;
-    assign hold_words = res_words;
 
     assign go       = comp_ack;
     assign go_dst   = comp_dst;
@@ -308,6 +281,7 @@ module DFU #(
     logic [WORDS_W-1:0]        cw_q;                    // words per row of this run
     logic [LANES-1:0]          last_mask_q;             // valid lanes of the last word of a row
     logic [MEM_ADDR_WIDTH-1:0] a_addr_q, b_addr_q, d_addr_q;
+    logic [MEM_ADDR_WIDTH-1:0] b_base, d_base;          // first word of srcB / dst of the current run
     logic [2:0]                op_q;
     logic                      dot_q;                   // this run is a dot product
     logic                      sa_q;                    // this run has a scalar srcA
@@ -380,12 +354,8 @@ module DFU #(
             a_addr_q <= '0;
             b_addr_q <= '0;
             d_addr_q <= '0;
-            a_base   <= '0;
-            a_words  <= '0;
             b_base   <= '0;
-            b_words  <= '0;
             d_base   <= '0;
-            d_words  <= '0;
             op_q     <= '0;
             dot_q    <= 1'b0;
             sa_q     <= 1'b0;
@@ -457,12 +427,8 @@ module DFU #(
                 a_addr_q <= la_base;
                 b_addr_q <= lb_base;
                 d_addr_q <= ld_lbase[MEM_ADDR_WIDTH-1:0];
-                a_base   <= la_base;
-                a_words  <= la_words;
                 b_base   <= lb_base;
-                b_words  <= lb_words;
                 d_base   <= ld_lbase[MEM_ADDR_WIDTH-1:0];
-                d_words  <= res_words;
                 op_q     <= comp_op;
                 dot_q    <= is_dot;
                 sa_q     <= comp_sa;

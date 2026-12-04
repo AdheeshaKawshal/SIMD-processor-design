@@ -734,16 +734,16 @@ module simd_jump_tb;
                      disasm(dut.u_decoder.ir));
         if (dut.u_agu.go_a)
             $display("[%0t] AGU       issue load  -> input A   desc %0d  ddr=0x%08h  base=%0d  words=%0d", $time,
-                     dut.u_agu.issue_desc_a, dut.u_agu.u_desc_table.desc_ddr_base[dut.u_agu.issue_desc_a],
-                     dut.u_agu.u_desc_table.desc_lbase[dut.u_agu.issue_desc_a], dut.u_agu.u_desc_table.desc_words[dut.u_agu.issue_desc_a]);
+                     dut.u_agu.issue_desc_a, dut.u_desc_table.desc_ddr_base[dut.u_agu.issue_desc_a],
+                     dut.u_desc_table.desc_lbase[dut.u_agu.issue_desc_a], dut.u_desc_table.desc_words[dut.u_agu.issue_desc_a]);
         if (dut.u_agu.go_b)
             $display("[%0t] AGU       issue load  -> input B   desc %0d  ddr=0x%08h  base=%0d  words=%0d", $time,
-                     dut.u_agu.src_b, dut.u_agu.u_desc_table.desc_ddr_base[dut.u_agu.src_b],
-                     dut.u_agu.u_desc_table.desc_lbase[dut.u_agu.src_b], dut.u_agu.u_desc_table.desc_words[dut.u_agu.src_b]);
+                     dut.u_agu.src_b, dut.u_desc_table.desc_ddr_base[dut.u_agu.src_b],
+                     dut.u_desc_table.desc_lbase[dut.u_agu.src_b], dut.u_desc_table.desc_words[dut.u_agu.src_b]);
         if (dut.u_agu.st_go)
             $display("[%0t] AGU       issue store -> output    desc %0d  ddr=0x%08h  base=%0d  words=%0d", $time,
-                     dut.u_agu.issue_desc_a, dut.u_agu.u_desc_table.desc_ddr_base[dut.u_agu.issue_desc_a],
-                     dut.u_agu.u_desc_table.desc_lbase[dut.u_agu.issue_desc_a], dut.u_agu.u_desc_table.desc_words[dut.u_agu.issue_desc_a]);
+                     dut.u_agu.issue_desc_a, dut.u_desc_table.desc_ddr_base[dut.u_agu.issue_desc_a],
+                     dut.u_desc_table.desc_lbase[dut.u_agu.issue_desc_a], dut.u_desc_table.desc_words[dut.u_agu.issue_desc_a]);
         if (dut.issue_fail)
             $display("[%0t] AGU       REJECTS request, code %0d", $time, dut.issue_fail_code);
         if (dut.cha_start)   $display("[%0t] CFG MASTER read A  start (programs DMA A)", $time);
@@ -1014,15 +1014,15 @@ module simd_jump_tb;
     // descriptor table after a run: pool, placement, shape, footprint
     task automatic check_desc(input [4:0] d, input [1:0] pool, input int base, input int rows, input int cols, input int words);
         begin
-            if (dut.u_agu.u_desc_table.desc_pool[d] !== pool)
-                fail($sformatf("d%0d: pool=%0d, expected %0d", d, dut.u_agu.u_desc_table.desc_pool[d], pool));
-            if (dut.u_agu.u_desc_table.desc_lbase[d] !== base)
-                fail($sformatf("d%0d: lbase=%0d, expected %0d", d, dut.u_agu.u_desc_table.desc_lbase[d], base));
-            if (dut.u_agu.u_desc_table.desc_rows[d] !== rows || dut.u_agu.u_desc_table.desc_cols[d] !== cols)
-                fail($sformatf("d%0d: shape %0dx%0d, expected %0dx%0d", d, dut.u_agu.u_desc_table.desc_rows[d], dut.u_agu.u_desc_table.desc_cols[d], rows, cols));
-            if (dut.u_agu.u_desc_table.desc_words[d] !== words)
-                fail($sformatf("d%0d: footprint %0d words, expected %0d", d, dut.u_agu.u_desc_table.desc_words[d], words));
-            if (dut.u_agu.u_desc_table.desc_sbusy[d] !== 1'b0 || dut.u_agu.u_desc_table.desc_computing[d] !== 1'b0)
+            if (dut.u_desc_table.desc_pool[d] !== pool)
+                fail($sformatf("d%0d: pool=%0d, expected %0d", d, dut.u_desc_table.desc_pool[d], pool));
+            if (dut.u_desc_table.desc_lbase[d] !== base)
+                fail($sformatf("d%0d: lbase=%0d, expected %0d", d, dut.u_desc_table.desc_lbase[d], base));
+            if (dut.u_desc_table.desc_rows[d] !== rows || dut.u_desc_table.desc_cols[d] !== cols)
+                fail($sformatf("d%0d: shape %0dx%0d, expected %0dx%0d", d, dut.u_desc_table.desc_rows[d], dut.u_desc_table.desc_cols[d], rows, cols));
+            if (dut.u_desc_table.desc_words[d] !== words)
+                fail($sformatf("d%0d: footprint %0d words, expected %0d", d, dut.u_desc_table.desc_words[d], words));
+            if (dut.u_desc_table.desc_sbusy[d] !== 1'b0 || dut.u_desc_table.desc_computing[d] !== 1'b0)
                 fail($sformatf("d%0d: still shape_busy / computing after the program", d));
         end
     endtask
@@ -1066,8 +1066,8 @@ module simd_jump_tb;
             emit(i_set(OP_SET_DDR_HI, 5'd0, 16'h1234));
             run_prog("JUMP skips an instruction", 100, ok);
             if (ok) begin
-                if (dut.u_agu.u_desc_table.desc_ddr_base[0][31:16] !== 16'h1234)
-                    fail($sformatf("SET_DDR_HI after the jump did not run: %08h", dut.u_agu.u_desc_table.desc_ddr_base[0]));
+                if (dut.u_desc_table.desc_ddr_base[0][31:16] !== 16'h1234)
+                    fail($sformatf("SET_DDR_HI after the jump did not run: %08h", dut.u_desc_table.desc_ddr_base[0]));
                 axil_write(CSR_PROC_CTRL, 32'h2);                 // GO while idle
                 repeat (4) @(posedge clk);
                 if (dut.u_decoder.go_pend !== 1'b0) fail("a GO while idle was remembered");

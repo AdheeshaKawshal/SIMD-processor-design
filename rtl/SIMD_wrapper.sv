@@ -326,7 +326,138 @@ module SIMD_wrapper #(
         .dma_error    (rd_error || rdb_error || wr_error)
     );
 
-    // The DMA issue engine lives in the AGU, which holds the descriptor table (desc_table).
+    // ------------------------------------------------------------------
+    // Descriptor table: written by the decoder (SET_*), the DFU (compute) and the AGU (issue / finish),
+    // read by the DFU (srcA, srcB, dst), the AGU (the descriptors of a VLOAD / VSTORE) and WAIT.
+    // ------------------------------------------------------------------
+    wire                      ia_valid, ia_ready, ia_sbusy, ia_computing, ia_res;
+    wire [MEM_ADDR_WIDTH-1:0] ia_base;
+    wire [10:0]               ia_rows, ia_cols;
+    wire [WORDS_W-1:0]        ia_words;
+    wire [15:0]               ia_stride;
+    wire [C_M_AXI_ADDR_WIDTH-1:0] ia_ddr;
+    wire                      ib_valid, ib_sbusy, ib_computing;
+    wire [MEM_ADDR_WIDTH-1:0] ib_base;
+    wire [10:0]               ib_rows, ib_cols;
+    wire [WORDS_W-1:0]        ib_words;
+    wire [15:0]               ib_stride;
+    wire [C_M_AXI_ADDR_WIDTH-1:0] ib_ddr;
+    wire                      go_a, go_b, fin_a, fin_b, fin_s, fp_done;
+    wire [TAB_ID_W-1:0]       go_b_id, fin_a_id, fin_b_id, fin_s_id, fp_id;
+    wire [WORDS_W-1:0]        fp_words;
+
+    desc_table #(
+        .ADDR_WIDTH     (C_M_AXI_ADDR_WIDTH),
+        .DESC_ID_W      (TAB_ID_W),
+        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH),
+        .WORDS_W        (WORDS_W)
+    ) u_desc_table (
+        .clk            (s_axi_aclk),
+        .rst_n          (s_axi_aresetn),
+        .flags_clr      (proc_start && !proc_busy),
+
+        .cfg_we         (cfg_we),
+        .cfg_desc       (cfg_desc),
+        .cfg_field      (cfg_field),
+        .cfg_value      (cfg_value),
+        .cfg_dpool      (cfg_dpool),
+        .cfg_rows       (cfg_rows),
+        .cfg_cols       (cfg_cols),
+
+        .sz_go          (sz_go),
+        .sz_dst         (sz_dst),
+        .sz_rows        (sz_rows),
+        .sz_cols        (sz_cols),
+
+        .fp_done        (fp_done),
+        .fp_id          (fp_id),
+        .fp_words       (fp_words),
+
+        .go_a           (go_a),
+        .go_a_id        (issue_desc_a),
+        .go_b           (go_b),
+        .go_b_id        (go_b_id),
+        .go_s           (st_go),
+        .go_s_id        (issue_desc_a),
+
+        .fin_a          (fin_a),
+        .fin_a_id       (fin_a_id),
+        .fin_b          (fin_b),
+        .fin_b_id       (fin_b_id),
+        .fin_s          (fin_s),
+        .fin_s_id       (fin_s_id),
+
+        .dfu_go         (compute_start),
+        .dfu_go_dst     (dfu_go_dst),
+        .dfu_go_rows    (dfu_go_rows),
+        .dfu_go_cols    (dfu_go_cols),
+        .dfu_go_words   (dfu_go_words),
+        .dfu_done       (compute_done),
+        .dfu_done_dst   (dfu_done_dst),
+
+        .look_a         (comp_a),
+        .la_valid       (la_valid),
+        .la_ready       (la_ready),
+        .la_pending     (la_pending),
+        .la_sbusy       (la_sbusy),
+        .la_computing   (la_computing),
+        .la_pool        (la_pool),
+        .la_base        (la_base),
+        .la_rows        (la_rows),
+        .la_cols        (la_cols),
+        .la_words       (la_words),
+
+        .look_b         (comp_b),
+        .lb_valid       (lb_valid),
+        .lb_ready       (lb_ready),
+        .lb_pending     (lb_pending),
+        .lb_sbusy       (lb_sbusy),
+        .lb_computing   (lb_computing),
+        .lb_pool        (lb_pool),
+        .lb_base        (lb_base),
+        .lb_rows        (lb_rows),
+        .lb_cols        (lb_cols),
+        .lb_words       (lb_words),
+
+        .look_d         (comp_dst),
+        .ld_pending     (ld_pending),
+        .ld_busy        (ld_busy),
+        .ld_sbusy       (ld_sbusy),
+        .ld_lbase       (ld_lbase),
+        .ld_dpool       (ld_dpool),
+        .ld_words       (ld_words),
+
+        .issue_desc_a   (issue_desc_a),
+        .ia_valid       (ia_valid),
+        .ia_ready       (ia_ready),
+        .ia_sbusy       (ia_sbusy),
+        .ia_computing   (ia_computing),
+        .ia_res         (ia_res),
+        .ia_base        (ia_base),
+        .ia_rows        (ia_rows),
+        .ia_cols        (ia_cols),
+        .ia_words       (ia_words),
+        .ia_stride      (ia_stride),
+        .ia_ddr         (ia_ddr),
+
+        .issue_desc_b   (issue_desc_b),
+        .ib_valid       (ib_valid),
+        .ib_sbusy       (ib_sbusy),
+        .ib_computing   (ib_computing),
+        .ib_base        (ib_base),
+        .ib_rows        (ib_rows),
+        .ib_cols        (ib_cols),
+        .ib_words       (ib_words),
+        .ib_stride      (ib_stride),
+        .ib_ddr         (ib_ddr),
+
+        .wait_desc      (wait_desc),
+        .wait_ready     (wait_ready),
+        .wait_pending   (wait_pending),
+        .wait_busy      (wait_busy)
+    );
+
+    // The DMA issue engine and the footprint unit live in the AGU; it reads the table through ia_* / ib_*.
     AGU #(
         .ADDR_WIDTH     (C_M_AXI_ADDR_WIDTH),
         .DESC_ID_W      (TAB_ID_W),
@@ -340,8 +471,6 @@ module SIMD_wrapper #(
         .cfg_we        (cfg_we),
         .cfg_desc      (cfg_desc),
         .cfg_field     (cfg_field),
-        .cfg_value     (cfg_value),
-        .cfg_dpool     (cfg_dpool),
         .cfg_rows      (cfg_rows),
         .cfg_cols      (cfg_cols),
         .cfg_busy      (cfg_busy),
@@ -355,7 +484,6 @@ module SIMD_wrapper #(
         .issue_ack       (issue_ack),
         .issue_fail      (issue_fail),
         .issue_fail_code (issue_fail_code),
-        .wait_desc       (wait_desc),
 
         .cha_ddr_base  (cha_ddr_base),
         .cha_words     (cha_words),
@@ -368,49 +496,45 @@ module SIMD_wrapper #(
         .chb_base      (chb_base),
         .st_base       (st_base),
 
-        .look_a        (comp_a),
-        .look_b        (comp_b),
-        .look_d        (comp_dst),
-        .la_valid      (la_valid),
-        .la_ready      (la_ready),
-        .la_pending    (la_pending),
-        .la_sbusy      (la_sbusy),
-        .la_computing  (la_computing),
-        .la_pool       (la_pool),
-        .la_base       (la_base),
-        .la_rows       (la_rows),
-        .la_cols       (la_cols),
-        .la_words      (la_words),
-        .lb_valid      (lb_valid),
-        .lb_ready      (lb_ready),
-        .lb_pending    (lb_pending),
-        .lb_sbusy      (lb_sbusy),
-        .lb_computing  (lb_computing),
-        .lb_pool       (lb_pool),
-        .lb_base       (lb_base),
-        .lb_rows       (lb_rows),
-        .lb_cols       (lb_cols),
-        .lb_words      (lb_words),
-        .ld_pending    (ld_pending),
-        .ld_busy       (ld_busy),
-        .ld_sbusy      (ld_sbusy),
-        .ld_lbase      (ld_lbase),
-        .ld_dpool      (ld_dpool),
-        .ld_words      (ld_words),
+        .ia_valid      (ia_valid),
+        .ia_ready      (ia_ready),
+        .ia_sbusy      (ia_sbusy),
+        .ia_computing  (ia_computing),
+        .ia_res        (ia_res),
+        .ia_base       (ia_base),
+        .ia_rows       (ia_rows),
+        .ia_cols       (ia_cols),
+        .ia_words      (ia_words),
+        .ia_stride     (ia_stride),
+        .ia_ddr        (ia_ddr),
+        .ib_valid      (ib_valid),
+        .ib_sbusy      (ib_sbusy),
+        .ib_computing  (ib_computing),
+        .ib_base       (ib_base),
+        .ib_rows       (ib_rows),
+        .ib_cols       (ib_cols),
+        .ib_words      (ib_words),
+        .ib_stride     (ib_stride),
+        .ib_ddr        (ib_ddr),
+
+        .go_a          (go_a),
+        .go_b          (go_b),
+        .go_b_id       (go_b_id),
+        .fin_a         (fin_a),
+        .fin_a_id      (fin_a_id),
+        .fin_b         (fin_b),
+        .fin_b_id      (fin_b_id),
+        .fin_s         (fin_s),
+        .fin_s_id      (fin_s_id),
+        .fp_done       (fp_done),
+        .fp_id         (fp_id),
+        .fp_words      (fp_words),
+
         .sz_go         (sz_go),
         .sz_dst        (sz_dst),
         .sz_rows       (sz_rows),
         .sz_cols       (sz_cols),
-        .dfu_go        (compute_start),
-        .dfu_go_dst    (dfu_go_dst),
-        .dfu_go_rows   (dfu_go_rows),
-        .dfu_go_cols   (dfu_go_cols),
-        .dfu_go_words  (dfu_go_words),
         .dfu_wr_pool   (wr_pool),
-        .cha_busy      (cha_busy),
-        .chb_busy      (chb_busy),
-        .dfu_done      (compute_done),
-        .dfu_done_dst  (dfu_done_dst),
 
         .cha_start     (cha_start),
         .chb_start     (chb_start),
@@ -423,11 +547,10 @@ module SIMD_wrapper #(
         .dma_b_done    (rdb_done),
         .wr_done       (wr_done),
 
+        .cha_busy      (cha_busy),
+        .chb_busy      (chb_busy),
         .any_pending   (any_pending),
-        .any_busy      (agu_any_busy),
-        .wait_ready    (wait_ready),
-        .wait_pending  (wait_pending),
-        .wait_busy     (wait_busy)
+        .any_busy      (agu_any_busy)
     );
 
     // the program is not finished while a store or a compute is still running

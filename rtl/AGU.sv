@@ -2,7 +2,8 @@
 //////////////////////////////////////////////////////////////////////////////////
 // Module Name: AGU
 //
-// DMA issue engine + footprint unit around the descriptor table (desc_table). All three DMA channels
+// DMA issue engine + footprint unit. The descriptors live in desc_table (instantiated in the wrapper; the
+// AGU reads them through ia_* / ib_* and reports events). All three DMA channels
 // are controlled from here, driven only by what the decoder executes (SET_* / VLOAD / VSTORE).
 //
 //  * 16 descriptors = vector / matrix registers (DESC_ID_W = 4), stored in desc_table. The program writes
@@ -40,8 +41,7 @@
 //  * On accept, the descriptor's DRAM base, word count and BRAM base are latched per
 //    channel, so the cfg masters see stable values during the transfer, and a one-cycle
 //    start pulse is generated for the channel.
-//  * The DFU reads srcA / srcB / dst through the look_* / l?_* ports and reports
-//    compute start / done (dfu_go / dfu_done).
+//  * The DFU reads srcA / srcB / dst directly from desc_table and reports compute start / done to it.
 //////////////////////////////////////////////////////////////////////////////////
 module AGU #(
     parameter ADDR_WIDTH     = 32,   // DRAM address width
@@ -59,8 +59,6 @@ module AGU #(
     input  logic                        cfg_we,
     input  logic [DESC_ID_W-1:0]        cfg_desc,
     input  logic [2:0]                  cfg_field,       // FIELD_*
-    input  logic [15:0]                 cfg_value,       // SET_DDR_HI / SET_DDR_LO / SET_LBASE
-    input  logic [1:0]                  cfg_dpool,       // SET_LBASE: destination pool of a compute result (00 output buffer, 01 A, 10 B)
     input  logic [10:0]                 cfg_rows,        // SET_SHAPE
     input  logic [10:0]                 cfg_cols,        // SET_SHAPE
     output logic                        cfg_busy,        // the footprint unit is running: SET_SHAPE must wait
@@ -75,7 +73,6 @@ module AGU #(
     output logic                        issue_ack,       // request accepted this cycle
     output logic                        issue_fail,      // descriptor or size error
     output logic [2:0]                  issue_fail_code, // ERR_DESC / ERR_BOUNDS
-    input  logic [DESC_ID_W-1:0]        wait_desc,       // descriptor inspected by WAIT
 
     // ---------------- per-channel DMA parameters (latched at issue) ----------------
     output logic  [ADDR_WIDTH-1:0]       cha_ddr_base,    // channel A: Input A DMA
@@ -90,51 +87,47 @@ module AGU #(
     output logic  [MEM_ADDR_WIDTH-1:0]   chb_base,        // first word in input_buffer B
     output logic  [MEM_ADDR_WIDTH-1:0]   st_base,         // first word in output_buffer
 
-    // ---------------- DFU (compute) side ----------------
-    // lookup ports: the DFU reads srcA / srcB / dst descriptors by id
-    input  logic [DESC_ID_W-1:0]         look_a,
-    input  logic [DESC_ID_W-1:0]         look_b,
-    input  logic [DESC_ID_W-1:0]         look_d,
-    output logic                         la_valid,
-    output logic                         la_ready,
-    output logic                         la_pending,
-    output logic                         la_sbusy,
-    output logic                         la_computing,
-    output logic [1:0]                   la_pool,
-    output logic [MEM_ADDR_WIDTH-1:0]    la_base,
-    output logic [10:0]                  la_rows,
-    output logic [10:0]                  la_cols,
-    output logic [WORDS_W-1:0]           la_words,
-    output logic                         lb_valid,
-    output logic                         lb_ready,
-    output logic                         lb_pending,
-    output logic                         lb_sbusy,
-    output logic                         lb_computing,
-    output logic [1:0]                   lb_pool,
-    output logic [MEM_ADDR_WIDTH-1:0]    lb_base,
-    output logic [10:0]                  lb_rows,
-    output logic [10:0]                  lb_cols,
-    output logic [WORDS_W-1:0]           lb_words,
-    output logic                         ld_pending,
-    output logic                         ld_busy,
-    output logic                         ld_sbusy,
-    output logic [15:0]                  ld_lbase,        // dst: where SET_LBASE put the result
-    output logic [1:0]                   ld_dpool,        // dst: where a compute writes its result: 00 output buffer, 01 pool A, 10 pool B
-    output logic [WORDS_W-1:0]           ld_words,        // dst: its footprint (matmul reads it after the sizing)
+    // ---------------- descriptor table (desc_table, instantiated in the wrapper) ----------------
+    // read data of the descriptors named by issue_desc_a / issue_desc_b
+    input  logic                         ia_valid,
+    input  logic                         ia_ready,
+    input  logic                         ia_sbusy,
+    input  logic                         ia_computing,
+    input  logic                         ia_res,
+    input  logic [MEM_ADDR_WIDTH-1:0]    ia_base,
+    input  logic [10:0]                  ia_rows,
+    input  logic [10:0]                  ia_cols,
+    input  logic [WORDS_W-1:0]           ia_words,
+    input  logic [15:0]                  ia_stride,
+    input  logic [ADDR_WIDTH-1:0]        ia_ddr,
+    input  logic                         ib_valid,
+    input  logic                         ib_sbusy,
+    input  logic                         ib_computing,
+    input  logic [MEM_ADDR_WIDTH-1:0]    ib_base,
+    input  logic [10:0]                  ib_rows,
+    input  logic [10:0]                  ib_cols,
+    input  logic [WORDS_W-1:0]           ib_words,
+    input  logic [15:0]                  ib_stride,
+    input  logic [ADDR_WIDTH-1:0]        ib_ddr,
+    // events for the table: a load / store was issued, a transfer finished, a footprint is known
+    output logic                         go_a,            // load into pool A issued (descriptor issue_desc_a)
+    output logic                         go_b,            // load into pool B issued (descriptor go_b_id)
+    output logic [DESC_ID_W-1:0]         go_b_id,
+    output logic                         fin_a,           // last row of the load into pool A is in the buffer
+    output logic [DESC_ID_W-1:0]         fin_a_id,
+    output logic                         fin_b,
+    output logic [DESC_ID_W-1:0]         fin_b_id,
+    output logic                         fin_s,           // last row of the store is written
+    output logic [DESC_ID_W-1:0]         fin_s_id,
+    output logic                         fp_done,         // footprint known (words of descriptor fp_id)
+    output logic [DESC_ID_W-1:0]         fp_id,
+    output logic [WORDS_W-1:0]           fp_words,
     // matmul: the DFU asks for dst's footprint (rows x ceil(cols / LANES)); the footprint unit computes it
     input  logic                         sz_go,
     input  logic [DESC_ID_W-1:0]         sz_dst,
     input  logic [10:0]                  sz_rows,
     input  logic [10:0]                  sz_cols,
-    // compute accepted / finished (dst becomes "computing" / "ready")
-    input  logic                         dfu_go,
-    input  logic [DESC_ID_W-1:0]         dfu_go_dst,
-    input  logic [10:0]                  dfu_go_rows,
-    input  logic [10:0]                  dfu_go_cols,
-    input  logic [WORDS_W-1:0]           dfu_go_words,
     input  logic [1:0]                   dfu_wr_pool,     // the running compute writes input buffer A (01) / B (10): no load into it meanwhile
-    input  logic                         dfu_done,
-    input  logic [DESC_ID_W-1:0]         dfu_done_dst,
 
     // ---------------- channel start pulses ----------------
     output logic                         cha_start,       // registered: start input buffer A + read DMA A
@@ -152,10 +145,7 @@ module AGU #(
     output logic                         cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
     output logic                         chb_busy,        // a load into pool B is in flight
     output logic                         any_pending,     // a load is in flight (channel A or B)
-    output logic                         any_busy,        // a store is in flight
-    output logic                         wait_ready,
-    output logic                         wait_pending,
-    output logic                         wait_busy
+    output logic                         any_busy         // a store is in flight
 );
 
     // cfg_field encoding, equal to opcode[2:0] of the SET_* instructions (keep in sync with decoder.sv)
@@ -193,146 +183,29 @@ module AGU #(
     assign cfg_busy = su_busy;
 
     // ------------------------------------------------------------------
-    // Descriptor table
+    // Events for the descriptor table
     // ------------------------------------------------------------------
-    // descriptors read by the issue engine (port A: VLOAD / VSTORE / pool-A descriptor of a pair, port B: pool-B of a pair)
-    wire                        ia_valid, ia_ready, ia_sbusy, ia_computing, ia_res;
-    wire [MEM_ADDR_WIDTH-1:0]   ia_base;
-    wire [10:0]                 ia_rows, ia_cols;
-    wire [WORDS_W-1:0]          ia_words;
-    wire [15:0]                 ia_stride;
-    wire [ADDR_WIDTH-1:0]       ia_ddr;
-    wire                        ib_valid, ib_sbusy, ib_computing;
-    wire [MEM_ADDR_WIDTH-1:0]   ib_base;
-    wire [10:0]                 ib_rows, ib_cols;
-    wire [WORDS_W-1:0]          ib_words;
-    wire [15:0]                 ib_stride;
-    wire [ADDR_WIDTH-1:0]       ib_ddr;
-
-    // transfer finished: the last row of a load / store is done (the descriptor becomes ready / idle)
     logic  [DESC_ID_W-1:0] cha_desc, chb_desc, st_desc;   // descriptor each channel is working on
     logic  [10:0]          cha_rows_left, chb_rows_left, st_rows_left;
     logic                  cha_pending, chb_pending, st_busy;     // channel in flight
-    wire                   fin_a = in_a_done && cha_pending && (cha_rows_left == 11'd1);
-    wire                   fin_b = in_b_done && chb_pending && (chb_rows_left == 11'd1);
-    wire                   fin_s = wr_done && st_busy && !(st_rows_left > 11'd1);
 
-    wire                   go_a, go_b;
+    // transfer finished: the last row of a load / store is done (the descriptor becomes ready / idle)
+    assign fin_a    = in_a_done && cha_pending && (cha_rows_left == 11'd1);
+    assign fin_a_id = cha_desc;
+    assign fin_b    = in_b_done && chb_pending && (chb_rows_left == 11'd1);
+    assign fin_b_id = chb_desc;
+    assign fin_s    = wr_done && st_busy && !(st_rows_left > 11'd1);
+    assign fin_s_id = st_desc;
+
+    // footprint known: the table stores it in the last step of the footprint unit
+    assign fp_done  = su_busy && su_last;
+    assign fp_id    = su_id;
+    assign fp_words = su_acc_n[WORDS_W-1:0];
 
     // channel B takes desc_b for a pair, otherwise the single descriptor
     wire                   is_pair;
     wire [DESC_ID_W-1:0]   src_b = is_pair ? issue_desc_b : issue_desc_a;
-
-    desc_table #(
-        .ADDR_WIDTH     (ADDR_WIDTH),
-        .DESC_ID_W      (DESC_ID_W),
-        .MEM_ADDR_WIDTH (MEM_ADDR_WIDTH),
-        .WORDS_W        (WORDS_W)
-    ) u_desc_table (
-        .clk            (clk),
-        .rst_n          (rst_n),
-        .flags_clr      (flags_clr),
-
-        .cfg_we         (cfg_we),
-        .cfg_desc       (cfg_desc),
-        .cfg_field      (cfg_field),
-        .cfg_value      (cfg_value),
-        .cfg_dpool      (cfg_dpool),
-        .cfg_rows       (cfg_rows),
-        .cfg_cols       (cfg_cols),
-
-        .sz_go          (sz_go),
-        .sz_dst         (sz_dst),
-        .sz_rows        (sz_rows),
-        .sz_cols        (sz_cols),
-
-        .fp_done        (su_busy && su_last),
-        .fp_id          (su_id),
-        .fp_words       (su_acc_n[WORDS_W-1:0]),
-
-        .go_a           (go_a),
-        .go_a_id        (issue_desc_a),
-        .go_b           (go_b),
-        .go_b_id        (src_b),
-        .go_s           (st_go),
-        .go_s_id        (issue_desc_a),
-
-        .fin_a          (fin_a),
-        .fin_a_id       (cha_desc),
-        .fin_b          (fin_b),
-        .fin_b_id       (chb_desc),
-        .fin_s          (fin_s),
-        .fin_s_id       (st_desc),
-
-        .dfu_go         (dfu_go),
-        .dfu_go_dst     (dfu_go_dst),
-        .dfu_go_rows    (dfu_go_rows),
-        .dfu_go_cols    (dfu_go_cols),
-        .dfu_go_words   (dfu_go_words),
-        .dfu_done       (dfu_done),
-        .dfu_done_dst   (dfu_done_dst),
-
-        .look_a         (look_a),
-        .la_valid       (la_valid),
-        .la_ready       (la_ready),
-        .la_pending     (la_pending),
-        .la_sbusy       (la_sbusy),
-        .la_computing   (la_computing),
-        .la_pool        (la_pool),
-        .la_base        (la_base),
-        .la_rows        (la_rows),
-        .la_cols        (la_cols),
-        .la_words       (la_words),
-
-        .look_b         (look_b),
-        .lb_valid       (lb_valid),
-        .lb_ready       (lb_ready),
-        .lb_pending     (lb_pending),
-        .lb_sbusy       (lb_sbusy),
-        .lb_computing   (lb_computing),
-        .lb_pool        (lb_pool),
-        .lb_base        (lb_base),
-        .lb_rows        (lb_rows),
-        .lb_cols        (lb_cols),
-        .lb_words       (lb_words),
-
-        .look_d         (look_d),
-        .ld_pending     (ld_pending),
-        .ld_busy        (ld_busy),
-        .ld_sbusy       (ld_sbusy),
-        .ld_lbase       (ld_lbase),
-        .ld_dpool       (ld_dpool),
-        .ld_words       (ld_words),
-
-        .issue_desc_a   (issue_desc_a),
-        .ia_valid       (ia_valid),
-        .ia_ready       (ia_ready),
-        .ia_sbusy       (ia_sbusy),
-        .ia_computing   (ia_computing),
-        .ia_res         (ia_res),
-        .ia_base        (ia_base),
-        .ia_rows        (ia_rows),
-        .ia_cols        (ia_cols),
-        .ia_words       (ia_words),
-        .ia_stride      (ia_stride),
-        .ia_ddr         (ia_ddr),
-
-        .issue_desc_b   (issue_desc_b),
-        .ib_valid       (ib_valid),
-        .ib_sbusy       (ib_sbusy),
-        .ib_computing   (ib_computing),
-        .ib_base        (ib_base),
-        .ib_rows        (ib_rows),
-        .ib_cols        (ib_cols),
-        .ib_words       (ib_words),
-        .ib_stride      (ib_stride),
-        .ib_ddr         (ib_ddr),
-
-        .wait_desc      (wait_desc),
-        .wait_ready     (wait_ready),
-        .wait_pending   (wait_pending),
-        .wait_busy      (wait_busy)
-    );
+    assign go_b_id = src_b;
 
     // ------------------------------------------------------------------
     // Issue engine: check the request, pick the channel(s)

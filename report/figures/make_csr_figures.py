@@ -1,7 +1,7 @@
 """Adds two CSR pages to isa.drawio and writes their PNG previews.
 
 Only the two CSR pages are added (or replaced when run again); every other page of isa.drawio, including
-edits made in draw.io, is left as it is. Source of the register contents: rtl/SIMD_wrapper.sv.
+edits made in draw.io, is left as it is. Source of the register contents: rtl/host_interface.sv.
 """
 import os
 import re
@@ -17,59 +17,47 @@ PLAIN = ("#ffffff", "#666666")
 
 def page_architecture():
     boxes = [   # x, y, w, h, label, colour, font size
-        (620, 55, 330, 495, "", ("#fbfaff", "#9673a6"), 13),
+        (620, 55, 330, 270, "", ("#fbfaff", "#9673a6"), 13),
         (620, 55, 330, 30, "Control and status registers", HDR, 14),
         (20, 300, 130, 120, "ARM\nCortex-A9\n(PS)", PLAIN, 14),
         (210, 300, 150, 120, "AXI4-Lite\nslave interface", DSC, 14),
         (420, 300, 140, 120, "Address\ndecoder\n\n[15:11] block\n[10:2] word", FLG, 13),
-        (420, 470, 140, 80, "Read data\nmultiplexer", FLG, 13),
+        (420, 520, 140, 80, "Read data\nmultiplexer", FLG, 13),
         (640, 100, 290, 56, "PROC_CTRL  0x80  (write)\nSTART, GO, CLR_ERR", OPC, 13),
         (640, 168, 290, 52, "PROC_INST_COUNT  0x88  (read/write)", VAL, 13),
         (640, 232, 290, 70, "PROC_STATUS  0x84\nPROC_PC  0x8C\nPROC_ERR_CODE  0x90   (read only)", VAL, 13),
-        (640, 330, 290, 52, "DMA status  0x24, 0x28, 0x30", RSV, 13),
-        (640, 396, 290, 52, "Debug status  0x2C", RSV, 13),
-        (640, 462, 290, 62, "Stream A capture  0x40 - 0x5C\n(first 8 beats)", RSV, 13),
-        (620, 590, 330, 80, "Instruction memory  32 x 32 bit\n0x800 - 0x87C", DSC, 14),
+        (620, 390, 330, 80, "Instruction memory  32 x 32 bit\n0x800 - 0x87C", DSC, 14),
         (1100, 100, 170, 202, "Instruction\ndecoder", HDR, 14),
-        (1100, 330, 170, 52, "DMA configuration\nmasters", PLAIN, 12),
-        (1100, 396, 170, 52, "Internal handshake\nsignals", PLAIN, 12),
-        (1100, 462, 170, 62, "AXI4-Stream\ninput A", PLAIN, 12),
     ]
     arrows = [  # points, arrow at the start too
         ([(150, 360), (210, 360)], True),
         ([(360, 330), (420, 330)], False),
         ([(560, 330), (592, 330), (592, 128), (640, 128)], False),
         ([(592, 194), (640, 194)], False),
-        ([(560, 390), (592, 390), (592, 610), (620, 610)], False),
-        ([(620, 510), (560, 510)], False),
-        ([(620, 650), (490, 650), (490, 550)], False),
-        ([(420, 510), (285, 510), (285, 420)], False),
+        ([(560, 400), (620, 400)], False),
+        ([(620, 310), (578, 310), (578, 540), (560, 540)], False),
+        ([(620, 455), (598, 455), (598, 580), (560, 580)], False),
+        ([(420, 560), (285, 560), (285, 420)], False),
         ([(930, 128), (1100, 128)], False),
         ([(930, 194), (1100, 194)], False),
         ([(1100, 267), (930, 267)], False),
-        ([(1100, 356), (930, 356)], False),
-        ([(1100, 422), (930, 422)], False),
-        ([(1100, 493), (930, 493)], False),
-        ([(1270, 200), (1310, 200), (1310, 630), (950, 630)], True),
+        ([(1270, 200), (1310, 200), (1310, 430), (950, 430)], True),
     ]
     texts = [   # x, y, w, h, label, font size, bold
-        (320, 10, 700, 28, "Control and status register (CSR) architecture", 20, True),
+        (320, 10, 700, 28, "host_interface: AXI4-Lite slave, registers and instruction memory", 20, True),
         (140, 335, 80, 20, "AXI4-Lite", 11, False),
         (355, 292, 70, 34, "address,\ndata", 11, False),
         (594, 106, 44, 18, "write", 11, False),
-        (496, 590, 94, 36, "write\n(only if idle)", 11, False),
-        (561, 515, 60, 18, "read", 11, False),
-        (500, 655, 110, 18, "read back", 11, False),
-        (290, 515, 100, 18, "read data", 11, False),
+        (462, 462, 112, 34, "register\nread", 11, False),
+        (640, 474, 290, 18, "instruction memory writes only while idle", 11, False),
+        (606, 548, 90, 18, "read back", 11, False),
+        (300, 565, 100, 18, "read data", 11, False),
         (945, 106, 145, 18, "start, go, clr_err", 11, False),
         (945, 172, 145, 18, "inst_count", 11, False),
         (945, 228, 145, 34, "busy, done, error,\npc, err_code", 11, False),
-        (945, 334, 145, 18, "raw status", 11, False),
-        (945, 400, 145, 18, "snapshot", 11, False),
-        (945, 471, 145, 18, "tdata[31:0]", 11, False),
-        (1010, 636, 260, 18, "fetch: instr_addr, instr_data", 11, False),
+        (1000, 436, 260, 18, "fetch: instr_addr, instr_data", 11, False),
     ]
-    return boxes, texts, arrows, 1330, 700
+    return boxes, texts, arrows, 1330, 630
 
 
 def page_registers():
@@ -95,13 +83,6 @@ def page_registers():
          [(31, 10, "reserved (0)", RSV, 624), (9, 0, "program counter", DSC, 400)]),
         ("PROC_ERR_CODE", "0x90   read only",
          [(31, 3, "reserved (0)", RSV, 724), (2, 0, "error code", DSC, 300)]),
-        ("DMA status", "0x24, 0x28, 0x30   read only", one("status register of read DMA A, write DMA, read DMA B")),
-        ("Debug status", "0x2C   read only",
-         [(31, 22, "0", RSV, 100), (21, 19, "write DMA\nFSM", DSC, 110), (18, 16, "read DMA\nFSM", DSC, 110),
-          (15, 15, "compute\ndone", VAL, 80), (14, 14, "compute\nbusy", VAL, 80), (13, 13, "output\ndone", VAL, 80),
-          (12, 12, "input A\ndone", VAL, 80), (11, 8, "write DMA\n0,err,done,busy", FLG, 128),
-          (7, 4, "read DMA\n0,err,done,busy", FLG, 128), (3, 0, "stream\nready/valid", FLG, 128)]),
-        ("Stream capture", "0x40 - 0x5C   read only", one("low 32 bits of beat i received on input stream A (i = 0 to 7)")),
         ("Instruction memory", "0x800 + 4i   read/write", one("instruction i (i = 0 to 31); writes ignored while busy")),
     ]
     boxes = []

@@ -169,10 +169,10 @@ computes with its PEs, and writes the results back to DDR.
 \textbf{Feature} & \textbf{Value} \\ \hline
 Target device & Zynq-7000 \texttt{xc7z010clg400-1} (Zybo Z7-10) \\ \hline
 Processor clock & 50 MHz \\ \hline
-Processing elements & 4 \\ \hline
+Processing elements & 16 \\ \hline
 Element format & 16-bit signed, Qm.n with configurable $n$ (default Q1.15) \\ \hline
 Accumulator & 48 bits per PE \\ \hline
-Local memory & Input buffer A, input buffer B and output buffer, each $1024 \times 64$ bits \\ \hline
+Local memory & Input buffer A, input buffer B and output buffer, each $1024 \times 256$ bits (32~KB) \\ \hline
 Descriptors & 16 \\ \hline
 Instruction memory & 32 instructions of 32 bits \\ \hline
 Operations & Vector and matrix add and subtract, element-wise multiply, scalar multiply, dot product,
@@ -182,33 +182,17 @@ Control flow & Unconditional jump with an optional handshake with the ARM \\ \hl
 \end{table}
 
 \subsection{Design Decisions}
-\subsubsection{16-bit Elements}
-The processor supports 16-bit elements only. This was a deliberate choice:
-\begin{itemize}
-    \item four elements fit in each 64-bit memory word, so four PEs work in parallel;
-    \item a $16 \times 16$ multiplication fits in one DSP slice, so each PE needs only one;
-    \item it needs half the buffer space and memory bandwidth of 32-bit data;
-    \item 16-bit data is common in audio and signal processing.
-\end{itemize}
-The cost is that 8-bit and 32-bit data types are not supported, and that range and precision are limited.
-
-\subsubsection{Other Decisions}
 \begin{table}[H]
 \centering
 \caption{Main design decisions}
-\begin{tabular}{|p{3.6cm}|p{5.6cm}|p{5.2cm}|}
+\begin{tabular}{|p{6cm}|p{8.4cm}|}
 \hline
-\textbf{Decision} & \textbf{Reason} & \textbf{Cost} \\ \hline
-Four PEs & One PE per lane of a 64-bit word, small enough for the target device & Limited parallelism \\ \hline
-48-bit accumulators, one rounding at the end & Long sums keep every bit until the result is narrowed &
-Wider adders \\ \hline
-Wrap-around instead of saturation & Simpler hardware & The program must avoid overflow \\ \hline
-Descriptors instead of addresses in instructions & Short instructions; the same operation works on any shape
-& Descriptors must be set up first \\ \hline
-Own DMA control in hardware & The ARM does not manage individual transfers & Fixed overhead for each
-transfer \\ \hline
-Separate buffers for A, B and results & Both operands can be loaded and read in parallel & Data must be
-placed in the correct buffer \\ \hline
+\textbf{Decision} & \textbf{Reason} \\ \hline
+16-bit elements only & Each PE needs only one DSP slice \\ \hline
+16 PEs & One for each element of a 256-bit buffer word \\ \hline
+Descriptors for addresses and shapes & Keeps the instructions short \\ \hline
+DMA controlled by the hardware & The ARM does not manage the transfers \\ \hline
+No bounds or overlap checks in hardware & Simpler logic; the software must place the data correctly \\ \hline
 \end{tabular}
 \end{table}
 
@@ -216,15 +200,11 @@ placed in the correct buffer \\ \hline
 \begin{table}[H]
 \centering
 \caption{What can be configured}
-\begin{tabular}{|p{4cm}|p{10.4cm}|}
+\begin{tabular}{|p{6cm}|p{8.4cm}|}
 \hline
 \textbf{When} & \textbf{Settings} \\ \hline
-By the program, at run time & Shapes of scalars, vectors and matrices, DDR strides, buffer placement and
-the destination buffer of a result \\ \hline
-When the hardware is built & Number of fraction bits (for example Q1.15, Q8.8 or integer) and rounding or
-truncation. The results in this report were obtained with Q1.15 and rounding. \\ \hline
-Fixed in this design & Element width of 16 bits. Changing the number of PEs, the buffer depth or the program
-size also affects other parts of the system and has not been verified. \\ \hline
+At run time (by the program) & Data shapes, DDR strides and buffer placement \\ \hline
+At build time (hardware) & Number of fraction bits (default Q1.15) and rounding or truncation \\ \hline
 \end{tabular}
 \end{table}
 
@@ -234,18 +214,23 @@ size also affects other parts of the system and has not been verified. \\ \hline
 \onefig{0.95}{system_architecture.png}{Top-level system architecture}{fig:system}
 
 \subsection{System Components}
-\begin{itemize}
-    \item \textbf{Zynq processing system (PS)}: the ARM Cortex-A9 (650 MHz) runs bare-metal C. It prepares
-          the data in DDR, loads the program and starts the processor.
-    \item \textbf{SIMD processor (\texttt{SIMD\_top})}: the custom logic in the PL.
-    \item \textbf{Three AXI DMA engines}: read DMA A and read DMA B move data from DDR to the two input
-          buffers; the write DMA moves results from the output buffer to DDR.
-    \item \textbf{AXI SmartConnect blocks}: connect the ARM master port (\texttt{M\_AXI\_GP0}) to the processor
-          registers, and the DMA masters to the high-performance ports (\texttt{S\_AXI\_HP0} to
-          \texttt{HP2}).
-    \item \textbf{Processor system reset}: generates the synchronised reset of the PL.
-    \item \textbf{System ILA}: an integrated logic analyser used only for debugging.
-\end{itemize}
+\begin{table}[H]
+\centering
+\caption{System components}
+\begin{tabular}{|p{6cm}|p{8.4cm}|}
+\hline
+\textbf{Component} & \textbf{Function} \\ \hline
+Zynq processing system (PS) & ARM Cortex-A9 (650 MHz); prepares the data in DDR, loads the program and starts
+the processor \\ \hline
+SIMD processor (\texttt{SIMD\_top}) & The custom logic in the PL \\ \hline
+Read DMA A and read DMA B & Move data from DDR to the two input buffers \\ \hline
+Write DMA & Moves results from the output buffer to DDR \\ \hline
+AXI SmartConnect blocks & Connect the ARM (\texttt{M\_AXI\_GP0}) to the processor registers, and the DMAs to
+\texttt{S\_AXI\_HP0} to \texttt{HP2} \\ \hline
+Processor system reset & Generates the synchronised reset of the PL \\ \hline
+System ILA & Logic analyser used only for debugging \\ \hline
+\end{tabular}
+\end{table}
 
 \onefig{0.95}{block_design.png}{Vivado block design}{fig:bd}
 
@@ -294,55 +279,49 @@ lists the modules.
 \hline
 \textbf{Module} & \textbf{Responsibility} \\ \hline
 \texttt{SIMD\_top} & Top-level shell with the external AXI interfaces \\ \hline
-\texttt{SIMD\_wrapper} & Registers, instruction memory and connection of all units \\ \hline
+\texttt{SIMD\_wrapper} & Connects all units and holds the three DMA configuration masters \\ \hline
+\texttt{host\_interface} & AXI4-Lite slave, control and status registers, instruction memory \\ \hline
 \texttt{decoder} & Program counter, fetch, decode and instruction sequencing \\ \hline
-\texttt{AGU} & Descriptor table and issue of DMA transfers \\ \hline
+\texttt{desc\_table} & The 16 descriptors and their status bits \\ \hline
+\texttt{AGU} & Issue of DMA transfers, tile sequencing and footprint calculation \\ \hline
 \texttt{DFU} & Compute address generation and data flow \\ \hline
-\texttt{DPU} & Datapath with four processing elements \\ \hline
+\texttt{DPU} & Datapath with 16 processing elements \\ \hline
 \texttt{dpu\_controller} & Control signals of the processing elements \\ \hline
 \texttt{dpu\_pe} & One processing element: ALU, multiplier and accumulator \\ \hline
 \texttt{memory\_design} & The three block RAM buffers and their stream interfaces \\ \hline
+\texttt{stream\_upsizer} & Collects 64-bit stream beats into a 256-bit word (two instances) \\ \hline
+\texttt{stream\_downsizer} & Splits a 256-bit word into 64-bit stream beats \\ \hline
 \texttt{axil\_dma\_cfg\_master} & Programs one AXI DMA engine (three instances) \\ \hline
 \end{tabular}
 \end{table}
 
 % ------------------------------------------------------------
 \subsection{Top Level: \texttt{SIMD\_top} and \texttt{SIMD\_wrapper}}
-% TODO: update this subsection when the modularisation of the top level is finished
-%       (list the new sub-modules and update Table of RTL modules and the figure).
 \texttt{SIMD\_top} is a thin shell that exposes the AXI interfaces so that the processor can be placed in a
-Vivado block design. \texttt{SIMD\_wrapper} contains the control plane and connects the units:
-
-\begin{itemize}
-    \item \textbf{AXI4-Lite slave.} Accepts single-beat reads and writes from the ARM. Address bits
-          $[15{:}11]$ select a 2~KB block (registers or instruction memory) and bits $[10{:}2]$ select a
-          32-bit word inside the block.
-    \item \textbf{Control and status registers.} A write to the control register produces the one-cycle
-          \texttt{START}, \texttt{GO} and \texttt{CLR\_ERR} pulses. The status register returns the idle,
-          busy, done and error flags.
-    \item \textbf{Instruction memory.} 32 words, written by the ARM and read combinationally by the decoder.
-          Writes are accepted only as whole words and are ignored while the processor is busy, so a running
-          program cannot be corrupted.
-    \item \textbf{Debug registers.} Raw DMA status registers, a snapshot of the internal handshake signals
-          and the first eight data beats received on stream A.
-\end{itemize}
+Vivado block design. \texttt{SIMD\_wrapper} is the structural level of the processor: it instantiates the
+host interface, the decoder, the descriptor table, the AGU, the DFU, the DPU, the memory subsystem and three
+DMA configuration masters, and connects them. It also converts the word count of each transfer into a length
+in bytes (32 bytes per word) for the DMA engines.
 
 \onefig{0.85}{simd_wrapper.png}{Structure of the top level}{fig:wrapper}
 
 % ------------------------------------------------------------
-\subsection{Control and Status Register File}
-The control and status register (CSR) file is the interface between the ARM and the processor. It is
-accessed through the AXI4-Lite slave in \texttt{SIMD\_wrapper}.
+\subsection{Host Interface and Control and Status Registers (\texttt{host\_interface})}
+This module contains everything that the ARM can access: an AXI4-Lite slave, the control and status registers
+(CSRs) and the instruction memory.
 
 \begin{itemize}
+    \item \textbf{AXI4-Lite slave.} Accepts single-beat reads and writes. Address bits $[15{:}11]$ select a
+          2~KB block (registers or instruction memory) and bits $[10{:}2]$ select a 32-bit word inside it.
     \item \textbf{Control register.} Writing a one to \texttt{START}, \texttt{GO} or \texttt{CLR\_ERR}
           creates a pulse of one clock cycle for the decoder. The bits are not stored.
     \item \textbf{Instruction count.} Holds the program length, which the decoder uses to find the end of the
           program.
     \item \textbf{Status, program counter and error code.} Read-only values that come directly from the
           decoder. Only the first error is kept, until it is cleared or a new program is started.
-    \item \textbf{Debug registers.} Read-only views of the DMA status registers, the internal handshake
-          signals and the first data beats of input stream A.
+    \item \textbf{Instruction memory.} 32 words, written by the ARM and read combinationally by the decoder.
+          Writes are accepted only as whole words and are ignored while the processor is busy, so a running
+          program cannot be corrupted.
     \item \textbf{Read path.} A multiplexer selects the addressed register or instruction memory word.
           Reserved addresses read as zero.
 \end{itemize}
@@ -354,7 +333,7 @@ The register offsets and bit fields are given in Section~\ref{sec:regmap}.
 \begin{signals}
 \texttt{s\_axi\_*} & In, Out & AXI4-Lite slave channels from the ARM \\ \hline
 \texttt{proc\_start}, \texttt{proc\_go}, \texttt{proc\_clr\_err} & Out & Control pulses to the decoder \\ \hline
-\texttt{inst\_count\_reg} & Out & Program length to the decoder \\ \hline
+\texttt{inst\_count} & Out & Program length to the decoder \\ \hline
 \texttt{proc\_busy}, \texttt{proc\_done}, \texttt{proc\_error} & In & Status flags from the decoder \\ \hline
 \texttt{proc\_pc}, \texttt{proc\_err\_code} & In & Program counter and error code \\ \hline
 \texttt{instr\_addr}, \texttt{instr\_data} & In, Out & Instruction fetch port of the instruction memory \\ \hline
@@ -366,7 +345,8 @@ The decoder owns the program counter and executes one instruction at a time. Eac
 into the instruction register and then executed.
 
 \begin{itemize}
-    \item \texttt{SET\_*} instructions are written directly into the descriptor table in one step.
+    \item \texttt{SET\_*} instructions are written directly into the descriptor table in one step; \texttt{SET\_SHAPE}
+          also starts the footprint calculation in the AGU.
     \item Load and store instructions raise a request to the AGU, which is held until it is accepted or
           rejected.
     \item Compute instructions raise a request to the DFU in the same way.
@@ -399,51 +379,83 @@ into the instruction register and then executed.
 \texttt{start}, \texttt{go}, \texttt{clr\_err} & In & Control pulses from the control register \\ \hline
 \texttt{inst\_count} & In & Program length \\ \hline
 \texttt{instr\_addr}, \texttt{instr\_data} & Out, In & Instruction memory read port \\ \hline
-\texttt{cfg\_*} & Out & Descriptor writes to the AGU \\ \hline
+\texttt{cfg\_*} & Out & Descriptor writes to the descriptor table and the AGU \\ \hline
 \texttt{issue\_req/ack/fail} & Out, In & Load and store handshake with the AGU \\ \hline
 \texttt{comp\_req/ack/fail} & Out, In & Compute handshake with the DFU \\ \hline
 \texttt{busy}, \texttt{done}, \texttt{error}, \texttt{err\_code}, \texttt{pc\_out} & Out & Status for the ARM \\ \hline
 \end{signals}
 
 % ------------------------------------------------------------
+\subsection{Descriptor Table (\texttt{desc\_table})}
+The descriptor table holds the 16 descriptors, which act as the vector and matrix registers of the processor.
+It only stores and answers; all decisions are made by the AGU and the DFU.
+
+\begin{table}[H]
+\centering
+\caption{Contents of a descriptor}
+\begin{tabular}{|l|p{10.5cm}|}
+\hline
+\textbf{Field or bit} & \textbf{Meaning} \\ \hline
+DDR address, stride & Location of the data in DDR and the row pitch (0 means contiguous) \\ \hline
+Buffer address, result pool & First buffer word, and the buffer a result is written to \\ \hline
+Rows, columns, words & Shape and footprint of the data \\ \hline
+Pool & Buffer in which the data currently lives \\ \hline
+\texttt{valid} & A shape has been set \\ \hline
+\texttt{pending}, \texttt{ready} & A load is in flight; the data is in the buffer \\ \hline
+\texttt{busy} & A store is in flight \\ \hline
+\texttt{computing}, \texttt{res} & The DFU is producing the data; the data is a result in the output buffer \\ \hline
+\texttt{sbusy} & The footprint is still being calculated \\ \hline
+\end{tabular}
+\end{table}
+
+The table is written by the decoder (\texttt{SET\_*}), the AGU (start and end of a transfer, footprint) and the
+DFU (start and end of a computation). Separate read ports serve the two sources and the destination of a
+computation, the two descriptors of a load or store, and \texttt{WAIT}.
+
+\onefig{0.85}{desc_table.png}{Descriptor table}{fig:desc_table}
+
+% ------------------------------------------------------------
 \subsection{Address Generation Unit (\texttt{AGU})}
-The AGU holds the 16-entry descriptor table and controls all data movement between DDR and the buffers.
+The AGU controls all data movement between DDR and the buffers.
 
-\paragraph{Descriptors.} Each descriptor stores the DDR base address, the buffer base address, the DDR row
-stride and the shape (rows and columns). The hardware derives the footprint in 64-bit words,
+\paragraph{Footprint calculation.} The size of a descriptor in 256-bit words is
 \[
-\text{words} = \text{rows} \times \left\lceil \text{cols}/4 \right\rceil ,
+\text{words} = \text{rows} \times \left\lceil \text{cols}/16 \right\rceil .
 \]
-with a shared shift-and-add unit that needs one cycle per bit of \texttt{rows} and no multiplier. Status
-bits (valid, pending, ready, busy, computing) record the state of the data.
+It is calculated by a shared shift-and-add unit that needs one cycle per bit of \texttt{rows} and no multiplier.
 
-\paragraph{DMA issue.} There are three channels: two for loads and one for stores. On accepting a request the
-AGU latches the address and length for the channel and starts the buffer and the DMA configuration master.
-\texttt{VLOAD\_PAIR} starts both load channels in the same cycle.
+\paragraph{DMA issue.} There are three channels: two for loads and one for stores. A request is accepted when
+the channels it needs are free. The AGU then latches the address and length for each channel and starts the
+buffer and the DMA configuration master. \texttt{VLOAD\_PAIR} starts both load channels in the same cycle.
 
 \paragraph{Strided transfers.} If a stride is set, the descriptor is a tile of a larger matrix. The AGU then
 issues one DMA transfer per row, adding the stride to the DDR address, while the tile is packed contiguously
 in the buffer.
 
-\paragraph{Hazard protection.} A request waits while its buffer region overlaps a region that the running
-computation reads or writes, or that a store is still draining. A request outside the buffer or on an
-invalid descriptor is rejected with an error.
+\paragraph{Ordering and data placement.} A store waits until its result is ready, and a load waits while its
+channel is busy or while a computation is writing into the same input buffer. A request with an invalid
+descriptor, an empty size or an illegal stride is rejected with an error. The hardware does \emph{not} check
+that data fits inside a buffer or that two regions do not overlap: the software has to place the data, and use
+\texttt{WAIT} before a region is reused.
 
 \onefig{0.85}{agu.png}{Address generation unit}{fig:agu}
 
 \begin{signals}
-\texttt{cfg\_*} & In & Descriptor writes \\ \hline
+\texttt{cfg\_*} & In, Out & Shape written by the decoder; footprint unit busy \\ \hline
 \texttt{issue\_*} & In, Out & Load and store requests \\ \hline
-\texttt{look\_a/b/d}, \texttt{la\_*}, \texttt{lb\_*}, \texttt{ld\_*} & In, Out & Descriptor lookups for the DFU \\ \hline
+\texttt{ia\_*}, \texttt{ib\_*} & In & Contents of the requested descriptors \\ \hline
+\texttt{go\_*}, \texttt{fin\_*}, \texttt{fp\_*} & Out & Updates for the descriptor table \\ \hline
 \texttt{cha\_*}, \texttt{chb\_*}, \texttt{st\_*} & Out & DDR address, length, buffer base and start of each channel \\ \hline
-\texttt{in\_a\_done}, \texttt{dma\_a\_done}, \texttt{wr\_done} & In & Completion from the buffers and DMA masters \\ \hline
-\texttt{dfu\_go}, \texttt{dfu\_done} & In & Marks a result descriptor as computing, then ready \\ \hline
+\texttt{in\_a\_done}, \texttt{in\_b\_done}, \texttt{dma\_a\_done}, \texttt{dma\_b\_done}, \texttt{wr\_done} & In &
+Completion from the buffers and DMA masters \\ \hline
+\texttt{sz\_*}, \texttt{dfu\_wr\_pool} & In & Result size request and active write pool of the DFU \\ \hline
 \end{signals}
 
 % ------------------------------------------------------------
 \subsection{Data Flow Unit (\texttt{DFU})}
-The DFU is the compute-side partner of the AGU. It checks a compute request, waits until both source
-descriptors are ready, and then generates one buffer address per clock cycle for the DPU.
+The DFU is the compute-side partner of the AGU. It checks a compute request (valid sources in the correct
+pools and matching shapes), waits until both source descriptors are ready, and then generates one buffer
+address per clock cycle for the DPU.
 
 \begin{table}[H]
 \centering
@@ -456,7 +468,7 @@ descriptors are ready, and then generates one buffer address per clock cycle for
 \texttt{MADD}, \texttt{MSUB} & Row by row; padding lanes are written as zero & words \\ \hline
 \texttt{VDOT} & Row by row; one scalar result after reduction & words $+$ reduction \\ \hline
 \texttt{MMUL} ($M{\times}K$ by $K{\times}N$) & Loops over output row, output word and $k$ &
-$M \lceil N/4 \rceil K$ \\ \hline
+$M \lceil N/16 \rceil K$ \\ \hline
 \end{tabular}
 \end{table}
 
@@ -473,25 +485,26 @@ DFU first asks the AGU to compute the size of the result matrix.
 \texttt{dpu\_first}, \texttt{dpu\_last} & Out & Start and end of an accumulation \\ \hline
 \texttt{dpu\_a\_load}, \texttt{dpu\_bcast\_a} & Out & Matrix multiply and scalar operand control \\ \hline
 \texttt{dpu\_mask} & Out & Valid lanes of the current word \\ \hline
-\texttt{go}, \texttt{done}, \texttt{busy}, \texttt{wr\_pool} & Out & Compute status for the AGU and the buffers \\ \hline
+\texttt{la\_*}, \texttt{lb\_*}, \texttt{ld\_*} & In & Contents of the source and destination descriptors \\ \hline
+\texttt{go}, \texttt{done}, \texttt{busy}, \texttt{wr\_pool} & Out & Compute status for the descriptor table, AGU and buffers \\ \hline
 \end{signals}
 
 % ------------------------------------------------------------
 \subsection{Data Processing Unit (\texttt{DPU})}
-A buffer word of 64 bits holds four 16-bit elements, and element $p$ is processed by PE $p$. The DPU has no
+A buffer word of 256 bits holds sixteen 16-bit elements, and element $p$ is processed by PE $p$. The DPU has no
 address counters; it only contains the PEs, their wiring and the output register.
 
 \begin{itemize}
     \item \textbf{Add, subtract, multiply:} each PE works on its own lane; carries never cross lanes.
-    \item \textbf{Dot product:} each PE accumulates $a_p b_p$ over all words. The four accumulators are then
-          fed back to the PE adders as a binary tree, so the sum is formed in two cycles without a separate
+    \item \textbf{Dot product:} each PE accumulates $a_p b_p$ over all words. The 16 accumulators are then
+          fed back to the PE adders as a binary tree, so the sum is formed in four cycles without a separate
           adder tree.
     \item \textbf{Matrix multiply:} all PEs multiply the same element $A[i][k]$, supplied by a shift
           register, with their own element of one word of $B$:
           \[
-          C[i][4j+p] = \sum_{k=0}^{K-1} A[i][k]\; B[k][4j+p], \qquad p = 0,\dots,3 .
+          C[i][16j+p] = \sum_{k=0}^{K-1} A[i][k]\; B[k][16j+p], \qquad p = 0,\dots,15 .
           \]
-          After $K$ steps the four accumulators form one result word. No transpose of $B$ is needed.
+          After $K$ steps the 16 accumulators form one result word. No transpose of $B$ is needed.
     \item \textbf{Narrowing:} products and sums are rounded once at the end,
           $r = \big((s + 2^{n-1}) \gg n\big)_{15:0}$, with $n = 15$ for Q1.15. There is no saturation.
 \end{itemize}
@@ -500,7 +513,7 @@ address counters; it only contains the PEs, their wiring and the output register
 
 \subsubsection{DPU Controller (\texttt{dpu\_controller})}
 The controller translates the operation into common control signals for all PEs. Only the dot product needs a
-sequence: after the last word it enters a reduction state for $\log_2 4 = 2$ cycles.
+sequence: after the last word it enters a reduction state for $\log_2 16 = 4$ cycles.
 
 \begin{table}[H]
 \centering
@@ -533,7 +546,7 @@ two PEs. A padding lane produces zero. The PE has no state machine.
 
 % ------------------------------------------------------------
 \subsection{Memory Subsystem (\texttt{memory\_design})}
-Three simple dual-port block RAMs of $1024 \times 64$ bits form the local memory.
+Three simple dual-port block RAMs of $1024 \times 256$ bits form the local memory.
 
 \begin{table}[H]
 \centering
@@ -548,15 +561,24 @@ Output buffer & DPU result & Write DMA \\ \hline
 \end{table}
 
 \begin{itemize}
-    \item On the input side an address and a word counter place the stream beats at the requested buffer base.
-          The stream \texttt{TKEEP} signal drives the byte write enables.
-    \item On the output side a four-entry FIFO decouples the one-cycle block RAM read latency from the
-          stream back-pressure, and generates \texttt{TLAST}.
+    \item On each input side a \texttt{stream\_upsizer} collects four 64-bit beats into one 256-bit word, and an
+          address and a word counter place the words at the requested buffer base. A transfer always moves whole
+          words.
+    \item On the output side a four-entry FIFO decouples the one-cycle block RAM read latency from the stream
+          back-pressure. A \texttt{stream\_downsizer} sends each word as four beats and generates \texttt{TLAST}.
     \item A result can be written into input buffer A or B instead of the output buffer. The next computation
           can then use it directly, without a round trip through DDR.
 \end{itemize}
 
 \onefig{0.85}{memory_design.png}{Memory subsystem}{fig:mem}
+
+\subsubsection{Stream Width Converters (\texttt{stream\_upsizer}, \texttt{stream\_downsizer})}
+The DMA streams are 64 bits wide and the buffers 256 bits wide. The upsizer fills a word register beat by beat,
+lowest bits first, and can accept the first beat of the next word in the cycle in which a full word is taken, so
+no cycle is lost between words. The downsizer selects one quarter of the word with a beat counter and releases
+the word after the last beat. Both are parameterised by the two widths.
+
+\onefig{0.85}{stream_converters.png}{Stream width converters}{fig:converters}
 
 % ------------------------------------------------------------
 \subsection{DMA Configuration Master (\texttt{axil\_dma\_cfg\_master})}
@@ -572,9 +594,9 @@ used, one per DMA channel.
 % ============================================================
 \subsection{Data Model}
 \begin{itemize}
-    \item An element is 16 bits. A 64-bit word holds four elements.
-    \item A matrix is stored row-major, and each row is padded to a whole number of words. A vector is a
-          matrix with one row; a scalar is a $1 \times 1$ matrix.
+    \item An element is 16 bits. A 256-bit buffer word holds 16 elements.
+    \item A matrix is stored row-major, and each row is padded to a whole number of words (a multiple of 16
+          elements). A vector is a matrix with one row; a scalar is a $1 \times 1$ matrix.
     \item A \emph{descriptor} acts as a vector or matrix register. Compute, load and store instructions name
           descriptors, never addresses.
     \item There are three buffer pools: input A, input B and output.
@@ -606,7 +628,7 @@ All instructions are 32 bits wide, with the opcode in bits $[31{:}27]$.
 \textbf{Instruction} & \textbf{Effect} \\ \hline
 \texttt{SET\_DDR\_HI}, \texttt{SET\_DDR\_LO} & Upper and lower half of the DDR byte address \\ \hline
 \texttt{SET\_LBASE} & First buffer word; for a result, also the destination pool (00 output, 01 A, 10 B) \\ \hline
-\texttt{SET\_STRIDE} & DDR row pitch in 64-bit words; 0 means contiguous \\ \hline
+\texttt{SET\_STRIDE} & DDR row pitch in 256-bit words (32 bytes); 0 means contiguous \\ \hline
 \texttt{SET\_SHAPE} & Rows and columns; marks the descriptor valid and starts the footprint calculation \\ \hline
 \end{tabular}
 \end{table}
@@ -641,8 +663,8 @@ All instructions are 32 bits wide, with the opcode in bits $[31{:}27]$.
 \end{tabular}
 \end{table}
 
-Source A must be in pool A and source B in pool B, and the destination must differ from both sources. Sums
-wrap on overflow; products are rounded half up.
+Source A must be in pool A and source B in pool B. The program must not place a result over a source that is
+still being read. Sums wrap on overflow; products are rounded half up.
 
 \subsection{Control Instruction and Handshake}
 \texttt{JUMP target, 0} sets the program counter directly. \texttt{JUMP target, 1} lets a program loop and
@@ -674,15 +696,13 @@ is decoded, and Figure~\ref{fig:csr_regs} shows the bit fields.
 \begin{tabular}{|l|l|p{8.5cm}|}
 \hline
 \textbf{Offset} & \textbf{Register} & \textbf{Description} \\ \hline
-\texttt{0x24}, \texttt{0x28}, \texttt{0x30} & DMA status & Raw status of read A, write and read B DMA \\ \hline
-\texttt{0x2C} & Debug status & Snapshot of internal handshake signals \\ \hline
-\texttt{0x40}--\texttt{0x5C} & Capture & First eight beats received on stream A \\ \hline
 \texttt{0x80} & Control & bit 0 \texttt{START}, bit 1 \texttt{GO}, bit 3 \texttt{CLR\_ERR} \\ \hline
 \texttt{0x84} & Status & bit 0 idle, bit 1 busy, bit 2 done, bit 3 error \\ \hline
 \texttt{0x88} & Instruction count & Program length \\ \hline
 \texttt{0x8C} & Program counter & Read only \\ \hline
 \texttt{0x90} & Error code & See Table~\ref{tab:errors} \\ \hline
 \texttt{0x800 + 4i} & Instruction memory & Instruction $i$ \\ \hline
+Other offsets & Reserved & Read as zero; writes are ignored \\ \hline
 \end{tabular}
 \end{table}
 
@@ -696,7 +716,7 @@ is decoded, and Figure~\ref{fig:csr_regs} shows the bit fields.
 1 & Illegal opcode \\ \hline
 2 & Invalid descriptor \\ \hline
 3 & DMA error \\ \hline
-4 & Invalid transfer size or shape \\ \hline
+4 & Shapes do not match, empty transfer or illegal stride \\ \hline
 5 & Program length or jump target out of range \\ \hline
 \end{tabular}
 \end{table}
@@ -736,6 +756,9 @@ Helpers & \texttt{simd\_ops.c} & Size checks, cache maintenance and one-call ope
 \end{tabular}
 \end{table}
 
+The library places every row on a multiple of 16 elements, requires DDR addresses aligned to 32 bytes and
+checks that an operand fits a local buffer, since the hardware does not.
+
 An application call consists of: flushing the operands from the data cache, writing the program, starting,
 polling the status register, and invalidating the cache lines of the result. The cache operations are needed
 because the DMA engines access DDR directly.
@@ -756,9 +779,9 @@ comparison of the application with a reference model in software.
 \hline
 \textbf{Testbench} & \textbf{Scope} & \textbf{Status} \\ \hline
 \texttt{decoder\_jump\_tb} & Decoder alone, cycle-accurate check of \texttt{JUMP} and \texttt{GO} & Passed \\ \hline
-\texttt{simd\_jump\_tb} & Complete processor: jump, handshake loop and error cases & Passed \\ \hline
-\texttt{simd\_program\_tb} & Complete processor: compute instructions, errors, footprint unit and buffer
-hazards & \tbd \\ \hline
+\texttt{simd\_jump\_tb} & Complete processor: jump, handshake loop and error cases & \tbd \\ \hline
+\texttt{simd\_program\_tb} & Complete processor: compute instructions, errors, footprint unit and data
+placement & \tbd \\ \hline
 \end{tabular}
 \end{table}
 
@@ -807,22 +830,21 @@ then set to the rounding rule of the hardware, and the board results are compare
 \begin{tabular}{|l|r|r|r|r|}
 \hline
 \textbf{Block} & \textbf{LUT} & \textbf{Flip-flop} & \textbf{BRAM36} & \textbf{DSP} \\ \hline
-SIMD processor logic (\texttt{SIMD\_top}) & 5001 & 3300 & 0 & 4 \\ \hline
-Local buffers (three block RAM IPs) & 2 & 0 & 6 & 0 \\ \hline
-Read DMA A & 602 & 840 & 1.5 & 0 \\ \hline
-Write DMA & 1197 & 1629 & 1.5 & 0 \\ \hline
+SIMD processor logic (\texttt{SIMD\_top}) & \tbd & \tbd & \tbd & \tbd \\ \hline
+Local buffers (three block RAM IPs) & \tbd & \tbd & \tbd & \tbd \\ \hline
+Read DMA A & \tbd & \tbd & \tbd & \tbd \\ \hline
+Write DMA & \tbd & \tbd & \tbd & \tbd \\ \hline
 Read DMA B & \tbd & \tbd & \tbd & \tbd \\ \hline
-Four SmartConnect blocks & 1856 & 1855 & 0 & 0 \\ \hline
-Processor system reset & 19 & 40 & 0 & 0 \\ \hline
-System ILA (debug only) & 7074 & 9547 & 24 & 0 \\ \hline
+Four SmartConnect blocks & \tbd & \tbd & \tbd & \tbd \\ \hline
+Processor system reset & \tbd & \tbd & \tbd & \tbd \\ \hline
+System ILA (debug only) & \tbd & \tbd & \tbd & \tbd \\ \hline
 \textbf{Available in the device} & 17600 & 35200 & 60 & 80 \\ \hline
 \end{tabular}
 \end{table}
 
-The processor logic uses 28.4\,\% of the LUTs, 9.4\,\% of the flip-flops and 5\,\% of the DSP slices, one DSP
-slice for each PE. The debug analyser is larger than the processor and is not part of the design itself. The
-figures above are synthesis estimates of the individual blocks; the totals after implementation are given in
-Figure~\ref{fig:util_report}.
+Each PE contains one $16 \times 16$ multiplier, so 16 of the 80 DSP slices are expected to be used by the
+processor. The totals after implementation are given in Figure~\ref{fig:util_report}.
+% TODO: fill Table (utilisation) from the Vivado reports of the 16-lane build and add the percentages here.
 
 \onefig{0.95}{utilization_report.png}{Utilisation report after implementation}{fig:util_report}
 \onefig{0.7}{device_view.png}{Implemented design on the device}{fig:device}
@@ -848,12 +870,13 @@ Estimated maximum frequency, $1/(20\,\text{ns} - \text{WNS})$ & \tbd \\ \hline
 \onefig{0.85}{power_report.png}{Estimated on-chip power}{fig:power}
 
 \subsection{Execution Time Model}
-The measured \texttt{START}-to-\texttt{DONE} time agrees closely with a simple cycle count,
+The \texttt{START}-to-\texttt{DONE} time can be estimated from a simple cycle count,
 \[
 T_{\text{run}} \approx T_0 + (L + C + S) \times 20\ \text{ns},
 \]
-where $L$ is the number of words loaded (A and B load in parallel), $C$ the compute cycles, $S$ the words
-stored and $T_0 \approx 4\,\mu$s the fixed overhead of decoding and starting the DMA engines.
+where $L$ is the number of 64-bit stream beats loaded (A and B load in parallel), $C$ the compute cycles, $S$ the
+beats stored and $T_0$ the fixed overhead of decoding and starting the DMA engines, assumed here to be about
+$4\,\mu$s. One buffer word takes four beats to transfer but only one cycle to process.
 
 \begin{table}[H]
 \centering
@@ -862,18 +885,19 @@ stored and $T_0 \approx 4\,\mu$s the fixed overhead of decoding and starting the
 \hline
 \textbf{Operation} & \textbf{$L$} & \textbf{$C$} & \textbf{$S$} & \textbf{Predicted ($\mu$s)} &
 \textbf{Measured ($\mu$s)} \\ \hline
-\texttt{VADD} 1024 & 256 & 256 & 256 & 19.4 & 19.4 \\ \hline
-\texttt{VADD} 4096 & 1024 & 1024 & 1024 & 65.4 & 65.6 \\ \hline
-\texttt{VDOT} 4096 & 1024 & 1024 & 1 & 45.0 & 44.6 \\ \hline
-\texttt{MMUL} $16 \times 16$ & 64 & 1024 & 64 & 27.0 & 27.2 \\ \hline
-\texttt{MMUL} $32 \times 32$ & 256 & 8192 & 256 & 178.1 & 178.2 \\ \hline
-\texttt{MMUL} $64 \times 64$ & 1024 & 65536 & 1024 & 1355.7 & 1355.8 \\ \hline
+\texttt{VADD} 1024 & 256 & 64 & 256 & 15.5 & \tbd \\ \hline
+\texttt{VADD} 4096 & 1024 & 256 & 1024 & 50.1 & \tbd \\ \hline
+\texttt{VDOT} 4096 & 1024 & 256 & 4 & 29.7 & \tbd \\ \hline
+\texttt{MMUL} $16 \times 16$ & 64 & 256 & 64 & 11.7 & \tbd \\ \hline
+\texttt{MMUL} $32 \times 32$ & 256 & 2048 & 256 & 55.2 & \tbd \\ \hline
+\texttt{MMUL} $64 \times 64$ & 1024 & 16384 & 1024 & 372.6 & \tbd \\ \hline
 \end{tabular}
 \end{table}
 
-For element-wise operations two thirds of the time is spent moving data. For large matrix multiplications
-computation dominates: over a whole call the $64 \times 64$ product reaches about $184 \times 10^6$
-multiply-accumulates per second, 92\,\% of the peak of $200 \times 10^6$ (four PEs at 50 MHz).
+The model shows that element-wise operations are now dominated by data movement, which takes about eight times
+as long as the computation. For large matrix multiplications computation still dominates: the predicted rate of a
+$64 \times 64$ product over a whole call is about $704 \times 10^6$ multiply-accumulates per second, 88\,\% of the
+peak of $800 \times 10^6$ (16 PEs at 50 MHz).
 
 % ============================================================
 \section{Hardware Emulation Results}
@@ -891,9 +915,9 @@ and run on the Zybo Z7-10. Results are printed on the serial port at 115200 baud
 \hline
 \textbf{Operations} & \textbf{Sizes} & \textbf{Result} \\ \hline
 \texttt{VADD}, \texttt{VSUB}, \texttt{VMUL}, \texttt{VMUL.S}, \texttt{VDOT} & 16 to 4096 elements &
-All match \\ \hline
-\texttt{MADD}, \texttt{MSUB}, \texttt{MMUL} & $4 \times 4$ to $64 \times 64$ & All match \\ \hline
-\texttt{JUMP} and \texttt{GO} loop & Echo canceller, 2000 samples & 0 wrong samples \\ \hline
+\tbd \\ \hline
+\texttt{MADD}, \texttt{MSUB}, \texttt{MMUL} & $4 \times 4$ to $64 \times 64$ & \tbd \\ \hline
+\texttt{JUMP} and \texttt{GO} loop & Echo canceller, 2000 samples & \tbd \\ \hline
 \end{tabular}
 \end{table}
 
@@ -917,6 +941,7 @@ Both sides process the same random data, and every hardware result is compared w
 averages over repeated runs. Operations on 4096 elements use four rows of 1024 elements.
 
 \subsection{Vector and Matrix Operations}
+% ARM times do not depend on the processor; SIMD columns are to be measured on the 16-lane build.
 \begin{longtable}{|l|r|r|r|r|r|}
 \caption{Benchmark results (times in ns)} \label{tab:bench} \\
 \hline
@@ -927,79 +952,49 @@ averages over repeated runs. Operations on 4096 elements use four rows of 1024 e
 \textbf{Operation} & \textbf{Size} & \textbf{ARM} & \textbf{SIMD run} & \textbf{SIMD total} &
 \textbf{Speed-up} \\ \hline
 \endhead
-\texttt{VADD} & 16 & 1058 & 3976 & 11563 & 0.09 \\
- & 64 & 4077 & 4795 & 13078 & 0.31 \\
- & 256 & 16206 & 7864 & 19167 & 0.84 \\
- & 1024 & 64729 & 19405 & 42743 & 1.51 \\
- & 4096 & 258815 & 65644 & 137071 & 1.88 \\ \hline
-\texttt{VSUB} & 16 & 1058 & 3883 & 11469 & 0.09 \\
- & 64 & 4083 & 4798 & 13080 & 0.31 \\
- & 256 & 16213 & 7850 & 19154 & 0.84 \\
- & 1024 & 64729 & 19405 & 42744 & 1.51 \\
- & 4096 & 258813 & 65643 & 137072 & 1.88 \\ \hline
-\texttt{VMUL} & 16 & 973 & 3972 & 11558 & 0.08 \\
- & 64 & 3689 & 4798 & 13079 & 0.28 \\
- & 256 & 14619 & 7863 & 19167 & 0.76 \\
- & 1024 & 58338 & 19405 & 42744 & 1.36 \\
- & 4096 & 227442 & 65643 & 137072 & 1.65 \\ \hline
-\texttt{VMUL.S} & 16 & 767 & 3908 & 11495 & 0.06 \\
- & 64 & 2792 & 4788 & 12790 & 0.21 \\
- & 256 & 11007 & 7850 & 17662 & 0.62 \\
- & 1024 & 43869 & 19411 & 36421 & 1.20 \\
- & 4096 & 175528 & 65647 & 111434 & 1.57 \\ \hline
-\texttt{VDOT} & 16 & 827 & 3778 & 11454 & 0.07 \\
- & 64 & 2861 & 4446 & 12711 & 0.22 \\
- & 256 & 11133 & 6146 & 16827 & 0.66 \\
- & 1024 & 44215 & 13967 & 34318 & 1.28 \\
- & 4096 & 176611 & 44572 & 103564 & 1.70 \\ \hline
-\texttt{MADD} & $4 \times 4$ & 1058 & 3929 & 11515 & 0.09 \\
- & $8 \times 8$ & 4077 & 4800 & 13082 & 0.31 \\
- & $16 \times 16$ & 16212 & 7869 & 19162 & 0.84 \\
- & $32 \times 32$ & 64729 & 19410 & 42736 & 1.51 \\
- & $64 \times 64$ & 258816 & 65645 & 137064 & 1.88 \\ \hline
-\texttt{MSUB} & $4 \times 4$ & 1058 & 3939 & 11525 & 0.09 \\
- & $8 \times 8$ & 4082 & 4796 & 13076 & 0.31 \\
- & $16 \times 16$ & 16212 & 7849 & 19146 & 0.84 \\
- & $32 \times 32$ & 64729 & 19406 & 42735 & 1.51 \\
- & $64 \times 64$ & 258816 & 65646 & 137067 & 1.88 \\ \hline
-\texttt{MMUL} & $4 \times 4$ & 5544 & 4114 & 11702 & 0.47 \\
- & $8 \times 8$ & 37468 & 7180 & 15461 & 2.42 \\
- & $16 \times 16$ & 286215 & 27220 & 38529 & 7.42 \\
- & $32 \times 32$ & 2361495 & 178180 & 201506 & 11.71 \\
- & $64 \times 64$ & 18564739 & 1355842 & 1427260 & 13.00 \\ \hline
+\texttt{VADD} & 16 & 1058 & \tbd & \tbd & \tbd \\
+ & 64 & 4077 & \tbd & \tbd & \tbd \\
+ & 256 & 16206 & \tbd & \tbd & \tbd \\
+ & 1024 & 64729 & \tbd & \tbd & \tbd \\
+ & 4096 & 258815 & \tbd & \tbd & \tbd \\ \hline
+\texttt{VSUB} & 16 & 1058 & \tbd & \tbd & \tbd \\
+ & 64 & 4083 & \tbd & \tbd & \tbd \\
+ & 256 & 16213 & \tbd & \tbd & \tbd \\
+ & 1024 & 64729 & \tbd & \tbd & \tbd \\
+ & 4096 & 258813 & \tbd & \tbd & \tbd \\ \hline
+\texttt{VMUL} & 16 & 973 & \tbd & \tbd & \tbd \\
+ & 64 & 3689 & \tbd & \tbd & \tbd \\
+ & 256 & 14619 & \tbd & \tbd & \tbd \\
+ & 1024 & 58338 & \tbd & \tbd & \tbd \\
+ & 4096 & 227442 & \tbd & \tbd & \tbd \\ \hline
+\texttt{VMUL.S} & 16 & 767 & \tbd & \tbd & \tbd \\
+ & 64 & 2792 & \tbd & \tbd & \tbd \\
+ & 256 & 11007 & \tbd & \tbd & \tbd \\
+ & 1024 & 43869 & \tbd & \tbd & \tbd \\
+ & 4096 & 175528 & \tbd & \tbd & \tbd \\ \hline
+\texttt{VDOT} & 16 & 827 & \tbd & \tbd & \tbd \\
+ & 64 & 2861 & \tbd & \tbd & \tbd \\
+ & 256 & 11133 & \tbd & \tbd & \tbd \\
+ & 1024 & 44215 & \tbd & \tbd & \tbd \\
+ & 4096 & 176611 & \tbd & \tbd & \tbd \\ \hline
+\texttt{MADD} & $4 \times 4$ & 1058 & \tbd & \tbd & \tbd \\
+ & $8 \times 8$ & 4077 & \tbd & \tbd & \tbd \\
+ & $16 \times 16$ & 16212 & \tbd & \tbd & \tbd \\
+ & $32 \times 32$ & 64729 & \tbd & \tbd & \tbd \\
+ & $64 \times 64$ & 258816 & \tbd & \tbd & \tbd \\ \hline
+\texttt{MSUB} & $4 \times 4$ & 1058 & \tbd & \tbd & \tbd \\
+ & $8 \times 8$ & 4082 & \tbd & \tbd & \tbd \\
+ & $16 \times 16$ & 16212 & \tbd & \tbd & \tbd \\
+ & $32 \times 32$ & 64729 & \tbd & \tbd & \tbd \\
+ & $64 \times 64$ & 258816 & \tbd & \tbd & \tbd \\ \hline
+\texttt{MMUL} & $4 \times 4$ & 5544 & \tbd & \tbd & \tbd \\
+ & $8 \times 8$ & 37468 & \tbd & \tbd & \tbd \\
+ & $16 \times 16$ & 286215 & \tbd & \tbd & \tbd \\
+ & $32 \times 32$ & 2361495 & \tbd & \tbd & \tbd \\
+ & $64 \times 64$ & 18564739 & \tbd & \tbd & \tbd \\ \hline
 \end{longtable}
 
-\begin{figure}[H]
-    \centering
-    \begin{minipage}[t]{0.49\textwidth}
-        \centering
-        \begin{tikzpicture}
-        \begin{axis}[width=\linewidth, height=6cm, xmode=log, log basis x=2, xlabel={Elements},
-                     ylabel={Speed-up}, grid=major, legend pos=north west, legend style={font=\scriptsize}]
-        \addplot coordinates {(16,0.09) (64,0.31) (256,0.84) (1024,1.51) (4096,1.88)};
-        \addplot coordinates {(16,0.08) (64,0.28) (256,0.76) (1024,1.36) (4096,1.65)};
-        \addplot coordinates {(16,0.07) (64,0.22) (256,0.66) (1024,1.28) (4096,1.70)};
-        \addplot[dashed, black, mark=none] coordinates {(16,1) (4096,1)};
-        \legend{VADD, VMUL, VDOT}
-        \end{axis}
-        \end{tikzpicture}
-        \captionof{figure}{Speed-up of vector operations}
-        \label{fig:speed_vec}
-    \end{minipage}
-    \hfill
-    \begin{minipage}[t]{0.49\textwidth}
-        \centering
-        \begin{tikzpicture}
-        \begin{axis}[width=\linewidth, height=6cm, xmode=log, log basis x=2, xlabel={Matrix size $n$},
-                     ylabel={Speed-up}, grid=major]
-        \addplot coordinates {(4,0.47) (8,2.42) (16,7.42) (32,11.71) (64,13.00)};
-        \addplot[dashed, black, mark=none] coordinates {(4,1) (64,1)};
-        \end{axis}
-        \end{tikzpicture}
-        \captionof{figure}{Speed-up of matrix multiplication}
-        \label{fig:speed_mmul}
-    \end{minipage}
-\end{figure}
+\twofig{speedup_vector.png}{Speed-up of vector operations}{fig:speed_vec}{speedup_mmul.png}{Speed-up of matrix multiplication}{fig:speed_mmul}
 
 % ============================================================
 \section{Example Application: Acoustic Echo Cancellation}
@@ -1071,7 +1066,7 @@ software models of each arithmetic}
 \textbf{Arithmetic} & \textbf{Echo cancelled} \\ \hline
 Fixed-point reference model & 21.4 dB \\ \hline
 SIMD processor arithmetic with rounding & 21.6 dB \\ \hline
-SIMD processor arithmetic with truncation (earlier version) & 5.0 dB \\ \hline
+SIMD processor arithmetic with truncation instead of rounding & 5.0 dB \\ \hline
 \end{tabular}
 \end{table}
 
@@ -1088,10 +1083,10 @@ rounding in the DPU, the quality matches the fixed-point reference.
 \begin{tabular}{|l|r|r|}
 \hline
 \textbf{Quantity} & \textbf{Mean} & \textbf{Worst} \\ \hline
-\texttt{GO} to \texttt{DONE} (processor) & 4649 ns & 6073 ns \\ \hline
-Whole sample (including ARM) & 6547 ns & 9163 ns \\ \hline
+\texttt{GO} to \texttt{DONE} (processor) & \tbd & \tbd \\ \hline
+Whole sample (including ARM) & \tbd & \tbd \\ \hline
 Available time at 8 kHz & \multicolumn{2}{c|}{125\,000 ns} \\ \hline
-Samples with a wrong output & \multicolumn{2}{c|}{0} \\ \hline
+Samples with a wrong output & \multicolumn{2}{c|}{\tbd} \\ \hline
 \end{tabular}
 \end{table}
 % NOTE: re-measure this table with compiler optimisation set to None if every ARM figure in the
@@ -1106,35 +1101,34 @@ The method of Section~\ref{sec:bench} is used, with times given per sample.
 \hline
 \textbf{Weights} & \textbf{ARM} & \textbf{SIMD (\texttt{GO} to \texttt{DONE})} & \textbf{SIMD $+$ ARM} &
 \textbf{Speed-up} \\ \hline
-64 & \tbd & 4633 & \tbd & \tbd \\ \hline
-256 & \tbd & 8536 & \tbd & \tbd \\ \hline
-1024 & \tbd & 23916 & \tbd & \tbd \\ \hline
+64 & \tbd & \tbd & \tbd & \tbd \\ \hline
+256 & \tbd & \tbd & \tbd & \tbd \\ \hline
+1024 & \tbd & \tbd & \tbd & \tbd \\ \hline
 \end{tabular}
 \end{table}
 % TODO: fill the TBD cells from aec_bench_64/256/1024.c built with compiler optimisation set to None.
 
-The processor time grows as approximately $3.35\,\mu\text{s} + N \times 20$ ns, one clock cycle per weight.
-All configurations are far within the $125\,\mu$s available for each sample.
-
 \subsection{Observations}
 The application performs only a few operations on each loaded value, and the ARM has to rearrange the sample
-window in memory for every sample. Both limit what the processor can gain here.
+window in memory for every sample. Both limit what the processor can gain here. With 16 PEs a 64-weight vector
+occupies only four buffer words, so short filters spend most of their time outside the computation.
 
 % ============================================================
 \section{Discussion and Limitations}
 % ============================================================
 \subsection{When the Processor Helps}
-Matrix multiplication gains the most, because each loaded element is used many times: an $n \times n$ product
+Matrix multiplication is expected to gain the most, because each loaded element is used many times: an $n \times n$ product
 loads $2n^2$ elements and performs $n^3$ multiply-accumulates. Element-wise operations and dot products use
-each loaded element once, so their time is dominated by data movement, and the gain stays small.
+each loaded element once, so their time is dominated by data movement, and the gain is expected to stay small.
 
-\subsection{Why Small Operations Are Slow}
+\subsection{Limits for Small Operations}
 \begin{itemize}
     \item A fixed cost per call: writing the program, starting, programming the DMA engines over AXI4-Lite,
-          polling and cache maintenance. For 16 elements a call takes about $11\,\mu$s.
+          polling and cache maintenance.
     \item Loading, computing and storing happen one after another within one operation.
     \item The processor runs at 50 MHz while the ARM runs at 650 MHz.
-    \item Only four PEs work in parallel.
+    \item Short vectors fill only a few of the 256-bit words, so the 16 PEs are busy for very few cycles.
+    \item Transfers use 64-bit streams, which take four cycles for every word the PEs process in one.
 \end{itemize}
 
 \subsection{Fairness of the Comparison}
@@ -1144,6 +1138,9 @@ speed-up values therefore describe this configuration and would be lower against
 \subsection{Limitations of the Design}
 \begin{itemize}
     \item Only 16-bit elements are supported.
+    \item The hardware does not check buffer bounds or overlapping regions; a wrongly placed program can corrupt
+          data without reporting an error.
+    \item Every row is padded to 16 elements, which wastes buffer space and bandwidth for narrow matrices.
     \item No saturation arithmetic; results that overflow wrap around.
     \item A matrix product must fit in the buffers along $K$. Splitting along $K$ in software rounds each part
           separately.
@@ -1155,20 +1152,21 @@ speed-up values therefore describe this configuration and would be lower against
 % ============================================================
 \section{Conclusion and Future Work}
 % ============================================================
-A general-purpose SIMD processor with four processing elements, its own descriptor-based instruction set and
-independent DMA data movement was designed and implemented on a Zynq-7000 device. The vector and matrix
-operations that were benchmarked produced results identical to those of the ARM. Compared with unoptimised ARM
-code, matrix multiplication reached a speed-up of up to 13 times and large vector operations up to about 1.9
-times, while short operations were slower than the ARM because of the fixed overhead of a call. As an example
-application, an LMS acoustic echo canceller ran sample by sample on the board with outputs identical to the
-reference arithmetic, well within the real-time budget.
+A general-purpose SIMD processor with 16 processing elements, its own descriptor-based instruction set and
+independent DMA data movement was designed for a Zynq-7000 device. The datapath works on 256-bit words, while the
+data is moved over 64-bit DMA streams, and the control is divided into separate modules for the host interface,
+instruction decoding, descriptor storage, data movement and computation. The performance results of this
+implementation are: \tbd.
+% TODO: summarise the measured speed-ups and the application results here.
 
 Possible improvements to the processor are:
 \begin{itemize}
     \item computing while the operands are still being loaded;
+    \item wider DMA streams, so that data movement can keep up with the 16 PEs;
+    \item bounds and overlap checking in hardware;
     \item support for other element widths, such as 8 and 32 bits;
     \item saturation arithmetic, conditional branches and a larger instruction memory;
-    \item a higher clock frequency and more processing elements;
+    \item a higher clock frequency;
     \item using the accelerator coherency port to avoid explicit cache maintenance.
 \end{itemize}
 

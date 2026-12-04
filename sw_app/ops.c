@@ -1,0 +1,244 @@
+/*
+ * Layers 2-4: emitters, generators and helpers. Only the cache wrappers touch hardware;
+ * everything else just fills a simd_prog_t, so it can be checked by printing the words.
+ */
+#include "accel.h"
+#include "xil_cache.h"
+
+#define TRY(x)  do { int rc_ = (x); if (rc_) return rc_; } while (0)
+
+/* ================================================================== layer 4: helpers */
+
+u32 simd_pitch(u32 cols)
+{
+    return SIMD_PITCH(cols);
+}
+
+u32 simd_words(u32 rows, u32 cols)
+{
+    return rows * (SIMD_PITCH(cols) / SIMD_LANES);
+}
+
+void simd_flush(const void *p, u32 bytes)
+{
+    Xil_DCacheFlushRange((INTPTR)p, bytes);
+}
+
+void simd_invalidate(void *p, u32 bytes)
+{
+    Xil_DCacheInvalidateRange((INTPTR)p, bytes);
+}
+
+const char *simd_strerror(int code)
+{
+    switch (code) {
+    case SIMD_OK:            return "ok";
+    case SIMD_ERR_ARG:       return "bad argument";
+    case SIMD_ERR_TOO_BIG:   return "does not fit a local buffer (needs tiling)";
+    case SIMD_ERR_ALIGN:     return "DDR address not 32-byte aligned";
+    case SIMD_ERR_PROG_FULL: return "program longer than the instruction memory";
+    case SIMD_ERR_HW:        return "processor reported an error";
+    case SIMD_ERR_TIMEOUT:   return "timeout";
+    case SIMD_ERR_BUSY:      return "processor busy (a JUMP loop is still waiting?), reset the PL";
+    default:                 return "unknown";
+    }
+}
+
+/* ================================================================== layer 2: emitters */
+
+void simd_prog_init(simd_prog_t *p)
+{
+    p->n = 0;
+}
+
+int simd_emit(simd_prog_t *p, u32 word)
+{
+    if (p->n >= SIMD_MAX_INSTR) return SIMD_ERR_PROG_FULL;
+    p->w[p->n++] = word;
+    return SIMD_OK;
+}
+
+int simd_emit_desc(simd_prog_t *p, u32 d, u32 ddr, u32 lbase, u32 stride_words, u32 rows, u32 cols)
+{
+    /* descriptors keep their fields between programs, so every field is set every time */
+    TRY(simd_emit(p, SIMD_I_DDR_HI(d, ddr)));
+    TRY(simd_emit(p, SIMD_I_DDR_LO(d, ddr)));
+    TRY(simd_emit(p, SIMD_I_LBASE(d, lbase)));
+    TRY(simd_emit(p, SIMD_I_STRIDE(d, stride_words)));
+    if (rows != 0)
+        TRY(simd_emit(p, SIMD_I_SHAPE(d, rows, cols)));
+    return SIMD_OK;
+}
+
+int simd_emit_dst(simd_prog_t *p, u32 d, u32 ddr, u32 lbase, u32 pool, u32 stride_words)
+{
+    if (pool > 2) return SIMD_ERR_ARG;
+    TRY(simd_emit(p, SIMD_I_DDR_HI(d, ddr)));
+    TRY(simd_emit(p, SIMD_I_DDR_LO(d, ddr)));
+    TRY(simd_emit(p, SIMD_I_LBASE_POOL(d, lbase, pool)));
+    TRY(simd_emit(p, SIMD_I_STRIDE(d, stride_words)));
+    return SIMD_OK;
+}
+
+/* ================================================================== layer 3: generators */
+
+int simd_vector_shape(u32 n, u32 *rows, u32 *cols)
+{
+    if (n == 0) return SIMD_ERR_ARG;
+    if (n <= SIMD_MAX_DIM) { *rows = 1; *cols = n; return SIMD_OK; }
+    if (n % 1024u)         return SIMD_ERR_ARG;            /* a long vector is split into rows of 1024 */
+    *rows = n / 1024u;
+    *cols = 1024u;
+    return SIMD_OK;
+}
+
+static int check_operand(u32 addr, u32 rows, u32 cols)
+{
+    if (rows == 0 || cols == 0)                            return SIMD_ERR_ARG;
+    if (rows > SIMD_MAX_DIM || cols > SIMD_MAX_DIM)        return SIMD_ERR_TOO_BIG;
+    if (simd_words(rows, cols) > SIMD_BUF_WORDS)           return SIMD_ERR_TOO_BIG;
+    if (addr & 31u)                                        return SIMD_ERR_ALIGN;
+    return SIMD_OK;
+}
+
+/* the shape of the result of op on A (ar x ac) and B (br x bc); also checks that the shapes fit together */
+static int result_shape(u32 op, u32 scalar, u32 ar, u32 ac, u32 br, u32 bc, u32 *rr, u32 *rc)
+{
+    if (op > SIMD_OP_VDOT || (scalar && op != SIMD_OP_VMUL)) return SIMD_ERR_ARG;
+
+    if (op == SIMD_OP_MMUL) {
+        if (ac != br) return SIMD_ERR_ARG;
+        *rr = ar; *rc = bc;
+    } else if (scalar) {
+        if (ar != 1 || ac != 1) return SIMD_ERR_ARG;
+        *rr = br; *rc = bc;
+    } else {
+        if (ar != br || ac != bc) return SIMD_ERR_ARG;
+        if (op == SIMD_OP_VDOT) { *rr = 1; *rc = 1; }
+        else                    { *rr = ar; *rc = ac; }
+    }
+    return SIMD_OK;
+}
+
+int simd_gen_compute(simd_prog_t *p, u32 op, u32 scalar, u32 a, u32 ar, u32 ac, u32 b, u32 br, u32 bc, u32 r)
+{
+    u32 rr, rc;
+
+    if (p == 0) return SIMD_ERR_ARG;
+    TRY(check_operand(a, ar, ac));
+    TRY(check_operand(b, br, bc));
+    TRY(result_shape(op, scalar, ar, ac, br, bc, &rr, &rc));
+    TRY(check_operand(r, rr, rc));
+
+    simd_prog_init(p);
+
+    /* d0 = A (pool A word 0), d1 = B (pool B word 0), d2 = R (output word 0) */
+    TRY(simd_emit_desc(p, 0, a, 0, 0, ar, ac));
+    TRY(simd_emit_desc(p, 1, b, 0, 0, br, bc));
+    TRY(simd_emit_desc(p, 2, r, 0, 0, 0, 0));              /* result shape comes from the compute */
+
+    TRY(simd_emit(p, SIMD_I_LOAD_PAIR(0, 1)));             /* d0 -> pool A, d1 -> pool B */
+    TRY(simd_emit(p, scalar ? SIMD_I_COMP_S(op, 2, 0, 1) : SIMD_I_COMP(op, 2, 0, 1)));
+    TRY(simd_emit(p, SIMD_I_STORE(2)));
+    TRY(simd_emit(p, SIMD_I_WAIT_IDLE(2)));
+    return SIMD_OK;
+}
+
+int simd_gen_binary(simd_prog_t *p, u32 op, u32 a, u32 b, u32 r, u32 rows, u32 cols)
+{
+    if (op > SIMD_OP_MSUB) return SIMD_ERR_ARG;
+    return simd_gen_compute(p, op, 0, a, rows, cols, b, rows, cols, r);
+}
+
+int simd_gen_vadd(simd_prog_t *p, u32 a, u32 b, u32 r, u32 n)
+{
+    u32 rows, cols;
+    TRY(simd_vector_shape(n, &rows, &cols));
+    return simd_gen_binary(p, SIMD_OP_VADD, a, b, r, rows, cols);
+}
+
+int simd_gen_vsub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 n)
+{
+    u32 rows, cols;
+    TRY(simd_vector_shape(n, &rows, &cols));
+    return simd_gen_binary(p, SIMD_OP_VSUB, a, b, r, rows, cols);
+}
+
+int simd_gen_madd(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols)
+{
+    return simd_gen_binary(p, SIMD_OP_MADD, a, b, r, rows, cols);
+}
+
+int simd_gen_msub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols)
+{
+    return simd_gen_binary(p, SIMD_OP_MSUB, a, b, r, rows, cols);
+}
+
+/* ================================================================== high level */
+
+static int run_compute(u32 op, u32 scalar, const u16 *a, u32 ar, u32 ac, const u16 *b, u32 br, u32 bc, u16 *r)
+{
+    simd_prog_t prog;
+    u32 rr, rc;
+
+    TRY(simd_gen_compute(&prog, op, scalar, (u32)(UINTPTR)a, ar, ac, (u32)(UINTPTR)b, br, bc, (u32)(UINTPTR)r));
+    TRY(result_shape(op, scalar, ar, ac, br, bc, &rr, &rc));
+
+    simd_flush(a, simd_words(ar, ac) * 32u);
+    simd_flush(b, simd_words(br, bc) * 32u);
+    simd_flush(r, simd_words(rr, rc) * 32u);       /* so no dirty line is written back over the PL result */
+
+    TRY(simd_run(&prog));
+
+    simd_invalidate(r, simd_words(rr, rc) * 32u);  /* the ARM now reads what the PL wrote */
+    return SIMD_OK;
+}
+
+static int run_vector(u32 op, const u16 *a, const u16 *b, u16 *r, u32 n)
+{
+    u32 rows, cols;
+    TRY(simd_vector_shape(n, &rows, &cols));
+    return run_compute(op, 0, a, rows, cols, b, rows, cols, r);
+}
+
+int simd_vadd(const u16 *a, const u16 *b, u16 *r, u32 n)
+{
+    return run_vector(SIMD_OP_VADD, a, b, r, n);
+}
+
+int simd_vsub(const u16 *a, const u16 *b, u16 *r, u32 n)
+{
+    return run_vector(SIMD_OP_VSUB, a, b, r, n);
+}
+
+int simd_vmul(const u16 *a, const u16 *b, u16 *r, u32 n)
+{
+    return run_vector(SIMD_OP_VMUL, a, b, r, n);
+}
+
+int simd_vmuls(const u16 *s, const u16 *b, u16 *r, u32 n)
+{
+    u32 rows, cols;
+    TRY(simd_vector_shape(n, &rows, &cols));
+    return run_compute(SIMD_OP_VMUL, 1, s, 1, 1, b, rows, cols, r);
+}
+
+int simd_vdot(const u16 *a, const u16 *b, u16 *r, u32 n)
+{
+    return run_vector(SIMD_OP_VDOT, a, b, r, n);
+}
+
+int simd_madd(const u16 *a, const u16 *b, u16 *r, u32 rows, u32 cols)
+{
+    return run_compute(SIMD_OP_MADD, 0, a, rows, cols, b, rows, cols, r);
+}
+
+int simd_msub(const u16 *a, const u16 *b, u16 *r, u32 rows, u32 cols)
+{
+    return run_compute(SIMD_OP_MSUB, 0, a, rows, cols, b, rows, cols, r);
+}
+
+int simd_mmul(const u16 *a, const u16 *b, u16 *r, u32 m, u32 k, u32 n)
+{
+    return run_compute(SIMD_OP_MMUL, 0, a, m, k, b, k, n, r);
+}

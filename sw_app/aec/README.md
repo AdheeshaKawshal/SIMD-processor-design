@@ -27,13 +27,14 @@ after 20 s.
 
 ## Two versions of the processor program
 
-| | Default | With `--eg-on-simd` |
+| | Version 1: `e`, `g` in the processor | Version 2: `e`, `g` on the ARM |
 |---|---|---|
-| Processor computes | `g * x`, new weights, `y` | Also `e = d - y` and `g = mu * e` |
-| ARM computes | `e`, `g`, double-talk detection, sample window | Double-talk detection, sample window |
-| ARM sends each sample | `g` and the new window | `d`, `mu` (0 during double talk) and the new window |
-| Looping program | 13 instructions | 22 instructions |
-| Overflow of `e` and `g` | Saturated | Wraps around |
+| Command | `python prepare_audio.py --eg-on-simd` | `python prepare_audio.py` |
+| Processor computes | `g * x`, new weights, `y`, `e = d - y`, `g = mu * e` | `g * x`, new weights, `y` |
+| ARM computes | Double-talk detection, sample window | Double-talk detection, sample window, `e`, `g` |
+| ARM sends each sample | `d`, `mu` (0 during double talk) and the new window | `g` and the new window |
+| Looping program | 22 instructions | 13 instructions |
+| Overflow of `e` and `g` | Wraps around | Saturated |
 
 The choice is stored in the header of `audio_in.bin`, so the same build runs both.
 
@@ -41,16 +42,18 @@ The choice is stored in the header of `audio_in.bin`, so the same build runs bot
 
 Times are per sample in ns. All runs had 0 differing outputs.
 
-| Weights, mu | `e`, `g` on | ARM alone | ARM + SIMD | Processor busy | Speed-up |
+| Weights, mu | Version | ARM alone | ARM + SIMD | Processor busy | Speed-up |
 |---|---|---|---|---|---|
-| 64, 0.05 | ARM | 13559 | 12144 | 4142 | 1.11 |
-| 64, 0.05 | processor | 13620 | 13263 | 5201 | 1.02 |
-| 256, 0.02 | ARM | 34829 | 16565 | 5853 | 2.10 |
-| 1024, 0.02 | ARM | 119933 | 33803 | 12305 | 3.54 |
-| 1024, 0.02 | processor | 119957 | 34178 | 12672 | 3.50 |
+| 64, 0.05 | 1 | 13620 | 13263 | 5201 | 1.02 |
+| 64, 0.05 | 2 | 13559 | 12144 | 4142 | 1.11 |
+| 256, 0.02 | 1 | 34865 | 16631 | 5879 | 2.09 |
+| 256, 0.02 | 2 | 34829 | 16565 | 5853 | 2.10 |
+| 1024, 0.02 | 1 | 119957 | 34178 | 12672 | 3.50 |
+| 1024, 0.02 | 2 | 119933 | 33803 | 12305 | 3.54 |
 
-Computing `e` and `g` in the processor is slower: it adds a transfer and three single-value operations, and the
-time the ARM spends outside the processor hardly changes. The default is therefore the better version.
+Version 1 is never faster (clearly slower at 64 weights, only slightly at 256 and 1024): it adds a transfer and
+three single-value operations, while the time the ARM spends outside the processor hardly changes. Version 2 is
+therefore the default.
 
 ## Build in Vitis
 
@@ -61,11 +64,14 @@ optimisation **None (-O0)**. See [../README.md](../README.md) for the platform.
 
 Replace `<repo>` with the path of this repository, using forward slashes in the console commands.
 
-**1. PC terminal**, in this folder:
+**1. PC terminal**, in this folder, for version 1 or version 2:
 
 ```
+python prepare_audio.py --eg-on-simd
 python prepare_audio.py
 ```
+
+Run one of the two commands, then continue with the steps below.
 
 **2. Vitis:** run the application with FPGA programming enabled. Open the serial terminal (115200 baud).
 
@@ -105,10 +111,10 @@ Listen to `run/microphone.wav` (with echo) and then `run/cancelled.wav`.
 
 | Command | Meaning |
 |---|---|
-| `python prepare_audio.py` | The test data in `data/`, 60 s, 64 weights, mu = 0.05 |
+| `python prepare_audio.py` | The test data in `data/`, 60 s, 64 weights, mu = 0.05, version 2 |
+| `python prepare_audio.py --eg-on-simd` | Version 1; can be combined with the options below |
 | `python prepare_audio.py --taps 256 --mu 0.02` | 256 weights |
 | `python prepare_audio.py --taps 1024 --mu 0.02` | 1024 weights |
-| `python prepare_audio.py --eg-on-simd` | `e = d - y` and `g = mu * e` in the processor instead of on the ARM (no saturation) |
 | `python prepare_audio.py --seconds 10` | A shorter run |
 | `python prepare_audio.py --far far.wav --mic mic.wav` | Your own recordings, made at the same time |
 | `python show_results.py --near-start 0` | No "near-end voice starts" line in the graph (for your own recordings) |

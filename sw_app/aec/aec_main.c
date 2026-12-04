@@ -5,17 +5,19 @@
  * Output, read back by the PC:         e[n] microphone signal with the echo removed
  *
  * For every sample:
- *   ARM        double-talk detector (dtd.c)
- *   filter     y = w . x          (VDOT)
- *   ARM        e = d - y,  g = mu * e   (g = 0 while double talk is detected)
- *   update     w = w + g * x      (VMUL.S, VADD)
+ *   ARM        double-talk detector (dtd.c) and sample window
+ *   filter     y = w . x                            (VDOT)
+ *              e = d - y,  g = mu * e               (g = 0 while double talk is detected)
+ *   update     w = w + g * x                        (VMUL.S, VADD)
+ *
+ * There are two versions of the processor program, chosen by prepare_audio.py:
+ *   version 1  e and g computed in the processor    (--eg-on-simd)
+ *   version 2  e and g computed on the ARM          (default, the faster one)
  *
  * The audio is processed twice, by the ARM alone and by the ARM with the SIMD processor, and the two
- * outputs are compared sample by sample. In the hardware version the weights stay inside the processor
+ * outputs are compared sample by sample. In the hardware versions the weights stay inside the processor
  * and one JUMP loop program runs for the whole recording. That loop never ends: reprogram the FPGA
  * before running again.
- *
- * Where e = d - y and g = mu * e are computed (ARM or processor) is chosen by prepare_audio.py.
  *
  * Vitis: this folder's .c and .h files together with accel.h, driver.c and ops.c; optimisation None (-O0).
  */
@@ -96,114 +98,18 @@ static void run_arm(void)
     }
 }
 
-/* ---------------------------------------------------------------- 2. ARM + SIMD processor */
+/* ---------------------------------------------------------------- ARM + SIMD processor: shared by both versions */
 static s16 w_start[MAX_TAPS] ALIGNED;          /* starting weights (zero), loaded once */
 static s16 x_even[MAX_TAPS]  ALIGNED;          /* x window of the even samples */
 static s16 x_odd[MAX_TAPS]   ALIGNED;          /* x window of the odd samples */
-static s16 g_word[16]        ALIGNED;          /* the scalar g, lane 0 */
-static s16 y_word[16]        ALIGNED;          /* the filter output y, lane 0 */
 static s16 window[MAX_TAPS];                   /* x[n], x[n-1], ... */
 static simd_prog_t loop;
 
 #define TRY(x)  do { int rc_ = (x); if (rc_) return rc_; } while (0)
 #define ADDR(p) ((u32)(UINTPTR)(p))
 
-/*
- * Descriptors              local buffer (word address)
- *   d0  weights, copy 0    A, 0
- *   d1  weights, copy 1    A, words
- *   d2  g                  A, 2 * words
- *   d3  x window, even     B, 0
- *   d4  x window, odd      B, words
- *   d5  g * x              B, 2 * words      (a result written into input buffer B)
- *   d6  y                  output buffer
- */
-static int hw_prepare(void)
-{
-    simd_prog_t setup;
-
-    memset(w_start, 0, sizeof w_start);
-    memset(x_even, 0, sizeof x_even);
-    memset(x_odd, 0, sizeof x_odd);
-    memset(window, 0, sizeof window);
-    memset(g_word, 0, sizeof g_word);
-    memset(y_word, 0, sizeof y_word);
-    simd_flush(w_start, sizeof w_start);
-    simd_flush(x_even, sizeof x_even);
-    simd_flush(x_odd, sizeof x_odd);
-    simd_flush(g_word, sizeof g_word);
-    simd_flush(y_word, sizeof y_word);
-
-    simd_prog_init(&setup);
-    TRY(simd_emit_dst(&setup, 0, ADDR(w_start), 0, 1, 0));
-    TRY(simd_emit(&setup, SIMD_I_SHAPE(0, 1, taps)));
-    TRY(simd_emit_dst(&setup, 1, 0, words, 1, 0));
-    TRY(simd_emit_desc(&setup, 2, ADDR(g_word), 2 * words, 0, 1, 1));
-    TRY(simd_emit_desc(&setup, 3, ADDR(x_even), 0,         0, 1, taps));
-    TRY(simd_emit_desc(&setup, 4, ADDR(x_odd),  words,     0, 1, taps));
-    TRY(simd_run(&setup));
-
-    simd_prog_init(&setup);
-    TRY(simd_emit_dst(&setup, 5, 0, 2 * words, 2, 0));
-    TRY(simd_emit_dst(&setup, 6, ADDR(y_word), 0, 0, 0));
-    TRY(simd_run(&setup));
-
-    /* the loop: two rounds, because the old and new weights (and x windows) swap places every sample */
-    simd_prog_init(&loop);
-    TRY(simd_emit(&loop, SIMD_I_LOAD_PAIR(0, 4)));                      /* once: weights, previous window */
-    u32 top = loop.n;
-    for (u32 r = 0; r < 2; r++) {
-        u32 w_old = r, w_new = 1u - r, x_new = 3u + r, x_prev = 4u - r;
-        TRY(simd_emit(&loop, SIMD_I_LOAD_PAIR(2, x_new)));              /* g and the new window */
-        TRY(simd_emit(&loop, SIMD_I_COMP_S(SIMD_OP_VMUL, 5, 2, x_prev)));
-        TRY(simd_emit(&loop, SIMD_I_COMP(SIMD_OP_VADD, w_new, w_old, 5)));
-        TRY(simd_emit(&loop, SIMD_I_COMP(SIMD_OP_VDOT, 6, w_new, x_new)));
-        TRY(simd_emit(&loop, SIMD_I_STORE(6)));
-        u32 target = (r == 0) ? loop.n + 1u : top;
-        TRY(simd_emit(&loop, SIMD_I_JUMP(target, 1)));                  /* wait here for GO */
-    }
-    return simd_load_program(&loop);
-}
-
-/* e goes straight to the output area; returns the number of samples completed */
-static u32 run_hw(s16 *e_out, u64 *busy_ticks)
-{
-    s16 g_prev = 0;
-    XTime t1, t2;
-
-    dtd_reset();
-    for (u32 n = 0; n < nsamp; n++) {
-        s16 xn = in[2 * n], dn = in[2 * n + 1];
-        int frozen = dtd_step(&dtd, xn, dn);
-        s16 *xbuf = (n & 1) ? x_odd : x_even;
-
-        memmove(&window[1], &window[0], (taps - 1) * sizeof(s16));
-        window[0] = xn;
-        memcpy(xbuf, window, taps * sizeof(s16));
-        g_word[0] = g_prev;
-        simd_flush(xbuf, taps * sizeof(s16));
-        simd_flush(g_word, sizeof g_word);
-
-        XTime_GetTime(&t1);
-        if (n == 0) simd_start();
-        else        simd_go();
-        int rc = simd_wait(1000000u);
-        XTime_GetTime(&t2);
-        *busy_ticks += t2 - t1;
-        if (rc) {
-            xil_printf(" sample %d: %s, processor error code %d\r\n", (int)n, simd_strerror(rc), (int)simd_get_error());
-            return n;
-        }
-
-        simd_invalidate(y_word, sizeof y_word);
-        s16 e = sat16((s32)dn - (s32)y_word[0]);
-        e_out[n] = e;
-        g_prev = step_size(e, frozen);
-    }
-    return nsamp;
-}
-
-/* ---------------------------------------------------------------- 3. the same, with e and g computed in the processor
+/* ---------------------------------------------------------------- 2. version 1: e and g computed in the processor
+ * (prepare_audio.py --eg-on-simd)
  * The ARM only sends the new window, d and the step size (0 while double talk is detected), and reads e back.
  *
  * Descriptors              local buffer (word address)
@@ -223,7 +129,7 @@ static s16 d_word[16]  ALIGNED;
 static s16 mu_word[16] ALIGNED;
 static s16 e_word[16]  ALIGNED;
 
-static int hw_prepare_eg(void)
+static int hw_prepare_eg_simd(void)
 {
     simd_prog_t setup;
 
@@ -283,7 +189,8 @@ static int hw_prepare_eg(void)
     return simd_load_program(&loop);
 }
 
-static u32 run_hw_eg(s16 *e_out, u64 *busy_ticks)
+/* e goes straight to the output area; returns the number of samples completed */
+static u32 run_hw_eg_simd(s16 *e_out, u64 *busy_ticks)
 {
     XTime t1, t2;
 
@@ -315,6 +222,107 @@ static u32 run_hw_eg(s16 *e_out, u64 *busy_ticks)
 
         simd_invalidate(e_word, sizeof e_word);
         e_out[n] = e_word[0];
+    }
+    return nsamp;
+}
+
+/* ---------------------------------------------------------------- 3. version 2: e and g computed on the ARM
+ * (default of prepare_audio.py)
+ * The ARM sends g and the new window, reads y back and computes e and g.
+ *
+ * Descriptors              local buffer (word address)
+ *   d0  weights, copy 0    A, 0
+ *   d1  weights, copy 1    A, words
+ *   d2  g                  A, 2 * words
+ *   d3  x window, even     B, 0
+ *   d4  x window, odd      B, words
+ *   d5  g * x              B, 2 * words      (a result written into input buffer B)
+ *   d6  y                  output buffer
+ */
+static s16 g_word[16] ALIGNED;                 /* the scalar g, lane 0 */
+static s16 y_word[16] ALIGNED;                 /* the filter output y, lane 0 */
+
+static int hw_prepare_eg_arm(void)
+{
+    simd_prog_t setup;
+
+    memset(w_start, 0, sizeof w_start);
+    memset(x_even, 0, sizeof x_even);
+    memset(x_odd, 0, sizeof x_odd);
+    memset(window, 0, sizeof window);
+    memset(g_word, 0, sizeof g_word);
+    memset(y_word, 0, sizeof y_word);
+    simd_flush(w_start, sizeof w_start);
+    simd_flush(x_even, sizeof x_even);
+    simd_flush(x_odd, sizeof x_odd);
+    simd_flush(g_word, sizeof g_word);
+    simd_flush(y_word, sizeof y_word);
+
+    simd_prog_init(&setup);
+    TRY(simd_emit_dst(&setup, 0, ADDR(w_start), 0, 1, 0));
+    TRY(simd_emit(&setup, SIMD_I_SHAPE(0, 1, taps)));
+    TRY(simd_emit_dst(&setup, 1, 0, words, 1, 0));
+    TRY(simd_emit_desc(&setup, 2, ADDR(g_word), 2 * words, 0, 1, 1));
+    TRY(simd_emit_desc(&setup, 3, ADDR(x_even), 0,         0, 1, taps));
+    TRY(simd_emit_desc(&setup, 4, ADDR(x_odd),  words,     0, 1, taps));
+    TRY(simd_run(&setup));
+
+    simd_prog_init(&setup);
+    TRY(simd_emit_dst(&setup, 5, 0, 2 * words, 2, 0));
+    TRY(simd_emit_dst(&setup, 6, ADDR(y_word), 0, 0, 0));
+    TRY(simd_run(&setup));
+
+    /* the loop: two rounds, because the old and new weights (and x windows) swap places every sample */
+    simd_prog_init(&loop);
+    TRY(simd_emit(&loop, SIMD_I_LOAD_PAIR(0, 4)));                      /* once: weights, previous window */
+    u32 top = loop.n;
+    for (u32 r = 0; r < 2; r++) {
+        u32 w_old = r, w_new = 1u - r, x_new = 3u + r, x_prev = 4u - r;
+        TRY(simd_emit(&loop, SIMD_I_LOAD_PAIR(2, x_new)));              /* g and the new window */
+        TRY(simd_emit(&loop, SIMD_I_COMP_S(SIMD_OP_VMUL, 5, 2, x_prev)));
+        TRY(simd_emit(&loop, SIMD_I_COMP(SIMD_OP_VADD, w_new, w_old, 5)));
+        TRY(simd_emit(&loop, SIMD_I_COMP(SIMD_OP_VDOT, 6, w_new, x_new)));
+        TRY(simd_emit(&loop, SIMD_I_STORE(6)));
+        u32 target = (r == 0) ? loop.n + 1u : top;
+        TRY(simd_emit(&loop, SIMD_I_JUMP(target, 1)));                  /* wait here for GO */
+    }
+    return simd_load_program(&loop);
+}
+
+/* returns the number of samples completed */
+static u32 run_hw_eg_arm(s16 *e_out, u64 *busy_ticks)
+{
+    s16 g_prev = 0;
+    XTime t1, t2;
+
+    dtd_reset();
+    for (u32 n = 0; n < nsamp; n++) {
+        s16 xn = in[2 * n], dn = in[2 * n + 1];
+        int frozen = dtd_step(&dtd, xn, dn);
+        s16 *xbuf = (n & 1) ? x_odd : x_even;
+
+        memmove(&window[1], &window[0], (taps - 1) * sizeof(s16));
+        window[0] = xn;
+        memcpy(xbuf, window, taps * sizeof(s16));
+        g_word[0] = g_prev;
+        simd_flush(xbuf, taps * sizeof(s16));
+        simd_flush(g_word, sizeof g_word);
+
+        XTime_GetTime(&t1);
+        if (n == 0) simd_start();
+        else        simd_go();
+        int rc = simd_wait(1000000u);
+        XTime_GetTime(&t2);
+        *busy_ticks += t2 - t1;
+        if (rc) {
+            xil_printf(" sample %d: %s, processor error code %d\r\n", (int)n, simd_strerror(rc), (int)simd_get_error());
+            return n;
+        }
+
+        simd_invalidate(y_word, sizeof y_word);
+        s16 e = sat16((s32)dn - (s32)y_word[0]);
+        e_out[n] = e;
+        g_prev = step_size(e, frozen);
     }
     return nsamp;
 }
@@ -372,12 +380,12 @@ int main(void)
     u32 ns_arm = ns_per_sample(t1 - t0);
 
     xil_printf(" running on the ARM with the SIMD processor ...\r\n");
-    int rc = eg_in_simd ? hw_prepare_eg() : hw_prepare();
+    int rc = eg_in_simd ? hw_prepare_eg_simd() : hw_prepare_eg_arm();
     if (rc) {
         xil_printf(" setup failed: %s\r\n", simd_strerror(rc));
         while (1);
     }
-    XTime_GetTime(&t0); u32 done = eg_in_simd ? run_hw_eg(e_out, &busy_ticks) : run_hw(e_out, &busy_ticks); XTime_GetTime(&t1);
+    XTime_GetTime(&t0); u32 done = eg_in_simd ? run_hw_eg_simd(e_out, &busy_ticks) : run_hw_eg_arm(e_out, &busy_ticks); XTime_GetTime(&t1);
     u32 ns_hw = ns_per_sample(t1 - t0);
 
     u32 wrong = 0;

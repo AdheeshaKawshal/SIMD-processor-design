@@ -39,6 +39,7 @@ const char *simd_strerror(int code)
     case SIMD_ERR_PROG_FULL: return "program longer than the instruction memory";
     case SIMD_ERR_HW:        return "processor reported an error";
     case SIMD_ERR_TIMEOUT:   return "timeout";
+    case SIMD_ERR_BUSY:      return "processor busy (a JUMP loop is still waiting?), reset the PL";
     default:                 return "unknown";
     }
 }

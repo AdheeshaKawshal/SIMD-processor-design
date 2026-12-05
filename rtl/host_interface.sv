@@ -18,12 +18,16 @@
 //   block 1, instruction memory: word i = instruction i (R/W). Writes are whole-word only and are
 //     ignored while the processor is busy (the program is frozen while it runs).
 //
-// The decoder fetches from the instruction memory with a combinational read (instr_addr -> instr_data).
+// The instruction memory is a block RAM (blk_mem_gen_3: simple dual port, 512 x 32, 1 cycle read latency, so
+// INSTRUCTION_COUNT must be 512). Port A takes the AXI-Lite writes, port B is read:
+//   - while a program runs (proc_busy) port B belongs to the decoder: instr_data is valid one cycle after instr_addr;
+//   - otherwise port B serves the AXI-Lite read-back of the instruction window (one extra cycle before rvalid).
+// A read-back of the instruction window while a program runs returns 0.
 //////////////////////////////////////////////////////////////////////////////////
 module host_interface #(
     parameter C_S_AXI_ADDR_WIDTH = 16,
     parameter C_S_AXI_DATA_WIDTH = 32,
-    parameter INSTRUCTION_COUNT  = 32,                       // instruction slots (max 512, the window is 2 KB)
+    parameter INSTRUCTION_COUNT  = 512,                      // instruction slots: the BRAM is 512 deep (the window is 2 KB)
     parameter CNT_W              = 10                        // width of inst_count / pc (0..512)
 )(
     input  wire                              clk,
@@ -146,14 +150,22 @@ module host_interface #(
     // ------------------------------------------------------------------
     // instruction memory: no reset (software loads it before START), one word per slot
     // ------------------------------------------------------------------
-    reg [C_S_AXI_DATA_WIDTH-1:0] instr_mem [0:INSTRUCTION_COUNT-1];
+    // the BRAM IP is 512 deep
+    initial if (INSTRUCTION_COUNT != 512) $error("host_interface: INSTRUCTION_COUNT must be 512 (blk_mem_gen_3 depth)");
 
-    always @(posedge clk) begin
-        if (instr_wr_en)
-            instr_mem[waddr_idx[INSTR_IDX_W-1:0]] <= s_axi_wdata;
-    end
+    wire [INSTR_IDX_W-1:0] instr_raddr = proc_busy ? instr_addr : raddr_idx[INSTR_IDX_W-1:0];   // port B address
 
-    assign instr_data = instr_mem[instr_addr];
+    blk_mem_gen_3 u_instr_mem (
+        .clka  (clk),
+        .ena   (1'b1),
+        .wea   (instr_wr_en),
+        .addra (waddr_idx[INSTR_IDX_W-1:0]),
+        .dina  (s_axi_wdata),
+        .clkb  (clk),
+        .enb   (1'b1),
+        .addrb (instr_raddr),
+        .doutb (instr_data)
+    );
 
     // ------------------------------------------------------------------
     // read channel
@@ -180,25 +192,37 @@ module host_interface #(
                 CSR_PROC_ERR_CODE   : rdata_mux = proc_err_code;
                 default             : ;
             endcase
-        end else if (raddr_block == BLOCK_INSTR && raddr_idx < INSTRUCTION_COUNT) begin
-            rdata_mux = instr_mem[raddr_idx[INSTR_IDX_W-1:0]];
         end
     end
 
+    // instruction window: the BRAM data arrives one cycle after the address
+    wire rd_is_instr = (raddr_block == BLOCK_INSTR) && (raddr_idx < INSTRUCTION_COUNT);
+    reg  rd_instr_pend;                                      // an instruction-window read waits for the BRAM
+
     always @(posedge clk) begin
         if (!rst_n) begin
-            axi_arready <= 1'b0;
-            axi_rvalid  <= 1'b0;
-            axi_rdata   <= '0;
+            axi_arready   <= 1'b0;
+            axi_rvalid    <= 1'b0;
+            axi_rdata     <= '0;
+            rd_instr_pend <= 1'b0;
         end else begin
             if (!axi_arready && s_axi_arvalid) begin
                 axi_arready <= 1'b1;
-                axi_rdata   <= rdata_mux;
-                axi_rvalid  <= 1'b1;
+                if (rd_is_instr) begin
+                    rd_instr_pend <= 1'b1;                   // rvalid follows when doutb is valid
+                end else begin
+                    axi_rdata  <= rdata_mux;
+                    axi_rvalid <= 1'b1;
+                end
             end else begin
                 axi_arready <= 1'b0;
-                if (axi_rvalid && s_axi_rready)
+                if (rd_instr_pend) begin
+                    rd_instr_pend <= 1'b0;
+                    axi_rdata     <= proc_busy ? '0 : instr_data;   // the decoder owns port B while a program runs
+                    axi_rvalid    <= 1'b1;
+                end else if (axi_rvalid && s_axi_rready) begin
                     axi_rvalid <= 1'b0;
+                end
             end
         end
     end

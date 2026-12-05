@@ -359,7 +359,7 @@ module simd_program_tb;
     wire [31:0] wr_rdata;  wire [1:0] wr_rresp; wire wr_rvalid; wire wr_rready;
     wire [DMA_W-1:0] wr_tdata;  wire [DMA_W/8-1:0] wr_tkeep; wire wr_tvalid; wire wr_tready; wire wr_tlast;
 
-    SIMD_wrapper #(.INSTRUCTION_COUNT(64), .LANE_W(LANE_W), .CORE_WIDTH(CORE_W), .DMA_WIDTH(DMA_W)) dut (
+    SIMD_wrapper #(.INSTRUCTION_COUNT(512), .LANE_W(LANE_W), .CORE_WIDTH(CORE_W), .DMA_WIDTH(DMA_W)) dut (
         .s_axi_aclk(clk), .s_axi_aresetn(rstn),
         .s_axi_awaddr(s_awaddr), .s_axi_awprot(3'b0), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
@@ -2208,7 +2208,7 @@ module simd_program_tb;
         test_err("VSTORE with a pitch smaller than a row", 4, -1);
 
         plen = 0; emit(i_vload(4'd0, POOL_A));
-        test_err("INST_COUNT larger than instruction memory", 5, 65);
+        test_err("INST_COUNT larger than instruction memory", 5, 513);
 
         // ---- bad compute programs ----
         plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);

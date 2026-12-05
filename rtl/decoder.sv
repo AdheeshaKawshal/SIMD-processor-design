@@ -26,7 +26,7 @@ module decoder #(
     output logic  [2:0]             err_code,
     output logic [CNT_W-1:0]        pc_out,
 
-    // ---------------- instruction memory (combinational read) ----------------
+    // ---------------- instruction memory (BRAM: instr_data is valid one cycle after instr_addr) ----------------
     output logic [PC_W-1:0]          instr_addr,
     input  logic [31:0]              instr_data,
 
@@ -105,16 +105,17 @@ module decoder #(
     localparam [2:0] ERR_BOUNDS     = 3'd4;   // zero or too large transfer
     localparam [2:0] ERR_OVERRUN    = 3'd5;   // inst_count above instruction memory size
 
-    localparam [2:0] S_IDLE  = 3'd0,
-                     S_FETCH = 3'd1,
-                     S_EXEC  = 3'd2,
-                     S_ISSUE = 3'd3,
-                     S_WAIT  = 3'd4,
-                     S_DRAIN = 3'd5,
-                     S_COMP  = 3'd6,
-                     S_SYNC  = 3'd7;     // JUMP with the wait bit: drained, waiting for the PS trigger
+    localparam [3:0] S_IDLE   = 4'd0,
+                     S_FETCH  = 4'd1,    // pc is presented to the instruction BRAM
+                     S_EXEC   = 4'd2,
+                     S_ISSUE  = 4'd3,
+                     S_WAIT   = 4'd4,
+                     S_DRAIN  = 4'd5,
+                     S_COMP   = 4'd6,
+                     S_SYNC   = 4'd7,    // JUMP with the wait bit: drained, waiting for the PS trigger
+                     S_FETCHW = 4'd8;    // the BRAM has one cycle of read latency: instr_data is valid in this state
 
-    logic [2:0]       state;
+    logic [3:0]       state;
     logic [CNT_W-1:0] pc;
     logic [31:0]      ir;
     logic             go_pend;           // PS trigger received, not yet consumed by a JUMP
@@ -201,7 +202,7 @@ module decoder #(
     logic       jmp;          // JUMP taken: pc = target
     logic       fail;
     logic [2:0] fail_code;
-    logic [2:0] next_state;
+    logic [3:0] next_state;
 
     always_comb begin
         cfg_we     = 1'b0;
@@ -218,7 +219,8 @@ module decoder #(
             fail_code = ERR_DMA;
         end else begin
             case (state)
-                S_FETCH: next_state = S_EXEC;
+                S_FETCH:  next_state = S_FETCHW;
+                S_FETCHW: next_state = S_EXEC;
 
                 S_EXEC: begin
                     if (id_bad) begin                                        // descriptor id beyond the table
@@ -337,7 +339,13 @@ module decoder #(
                     end
                 end
 
+                // the instruction memory is a BRAM (1 cycle read latency): pc is presented in S_FETCH,
+                // the instruction is on instr_data in S_FETCHW
                 S_FETCH: begin
+                    state <= S_FETCHW;
+                end
+
+                S_FETCHW: begin
                     ir    <= instr_data;
                     state <= S_EXEC;
                 end

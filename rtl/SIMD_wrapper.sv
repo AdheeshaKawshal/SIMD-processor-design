@@ -26,7 +26,7 @@ module SIMD_wrapper #(
     parameter C_S_AXI_DATA_WIDTH = 32,
     parameter C_M_AXI_ADDR_WIDTH = 32,
     parameter C_M_AXI_DATA_WIDTH = 32,
-    parameter INSTRUCTION_COUNT  = 32,  // instruction slots (max 512, window is 2 KB)
+    parameter INSTRUCTION_COUNT  = 512, // instruction slots: the instruction BRAM (blk_mem_gen_3) is 512 deep, window is 2 KB
     parameter MEM_ADDR_WIDTH     = 10,  // input_buffer/output_buffer depth = 2**MEM_ADDR_WIDTH words
     parameter LANE_W             = 16,  // element width
     parameter CORE_WIDTH         = 256, // BRAM word width; LANES = CORE_WIDTH / LANE_W processing elements (16 for 256 / 16)

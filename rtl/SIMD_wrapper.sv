@@ -240,6 +240,7 @@ module SIMD_wrapper #(
     wire [2:0]             dpu_op;
     wire                   dpu_first, dpu_last, dpu_a_load, dpu_bcast_a;
     wire [LANES-1:0]       dpu_mask;
+    wire [((LANES > 1) ? $clog2(LANES) : 1)-1:0] dpu_sel;   // transpose: lane of the A word taken by the DPU
     wire                   wait_ready, wait_pending, wait_busy;
     wire                   st_go;
 
@@ -755,6 +756,7 @@ module SIMD_wrapper #(
         .dpu_a_load     (dpu_a_load),
         .dpu_bcast_a    (dpu_bcast_a),
         .dpu_mask       (dpu_mask),
+        .dpu_sel        (dpu_sel),
         .dpu_out_valid  (core_out_we)
     );
 
@@ -779,6 +781,7 @@ module SIMD_wrapper #(
         .in_a_load (dpu_a_load),
         .in_bcast_a (dpu_bcast_a),
         .in_mask   (dpu_mask),
+        .in_sel    (dpu_sel),
         .a         (core_in_a_data),
         .b         (core_in_b_data),
 

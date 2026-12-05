@@ -53,7 +53,7 @@ module decoder #(
 
     // ---------------- DFU: compute request ----------------
     output logic                    comp_req,      // held until comp_ack or comp_fail
-    output logic [2:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product, 3 = multiply, 4 = matrix multiply
+    output logic [2:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product, 3 = multiply, 4 = matrix multiply, 5 = transpose
     output logic                    comp_mat,      // 0 = vector op (flat), 1 = matrix op / dot product (row by row)
     output logic                    comp_sa,       // VMUL with bit 14: srcA is a 1 x 1 scalar, broadcast to every lane
     output logic [TAB_ID_W-1:0]      comp_dst,
@@ -80,6 +80,7 @@ module decoder #(
     localparam [4:0] OP_MMUL        = 5'b00100;   // dst = srcA x srcB, matrix multiply (A is M x K, B is K x N)
     localparam [4:0] OP_VMUL        = 5'b00101;   // dst = srcA * srcB, element by element (vector, flat)
     localparam [4:0] OP_VDOT        = 5'b00110;   // dst = sum(srcA * srcB), one signed 16-bit scalar
+    localparam [4:0] OP_MTRANS      = 5'b00111;   // dst = srcA transposed (cols x rows); the srcB field is unused
     localparam [4:0] OP_SET_DDR_HI  = 5'b10000;
     localparam [4:0] OP_SET_DDR_LO  = 5'b10001;
     localparam [4:0] OP_SET_LBASE   = 5'b10010;
@@ -164,9 +165,11 @@ module decoder #(
     wire is_dot     = (opcode == OP_VDOT);
     wire is_vmul    = (opcode == OP_VMUL);
     wire is_mmul    = (opcode == OP_MMUL);
-    assign comp_op  = is_dot  ? 3'd2 :
-                      is_vmul ? 3'd3 :
-                      is_mmul ? 3'd4 : {2'b00, opcode[0]};
+    wire is_mtrans  = (opcode == OP_MTRANS);               // transpose: srcA only, the srcB field is ignored
+    assign comp_op  = is_dot    ? 3'd2 :
+                      is_vmul   ? 3'd3 :
+                      is_mmul   ? 3'd4 :
+                      is_mtrans ? 3'd5 : {2'b00, opcode[0]};
     assign comp_mat = is_dot ? 1'b1 : opcode[1];
     assign comp_sa  = is_vmul && ir[F2 - 2 * DESC_ID_W];   // VMUL flag [11] (the bit under srcB): scalar x vector / matrix (srcA is the scalar)
     // SET_LBASE bits [17:16]: where a compute writes this descriptor's result: 00 output buffer, 01 pool A,
@@ -176,14 +179,14 @@ module decoder #(
 
     // a descriptor id beyond the table (fewer descriptors than the id field can name) is an error, never an alias
     wire is_comp    = (opcode == OP_VADD) || (opcode == OP_VSUB) || (opcode == OP_MADD) || (opcode == OP_MSUB)
-                   || is_mmul || is_vmul || is_dot;
+                   || is_mmul || is_vmul || is_dot || is_mtrans;
     wire one_id_op  = is_set || (opcode == OP_VLOAD) || (opcode == OP_VSTORE) || (opcode == OP_WAIT);
     wire hi_1       = |(id_1 >> TAB_ID_W);
     wire hi_2       = |(id_2 >> TAB_ID_W);
     wire hi_3       = |(id_3 >> TAB_ID_W);
     wire id_bad     = (one_id_op && hi_1)
                    || ((opcode == OP_VLOAD_PAIR) && (hi_1 || hi_2))
-                   || (is_comp && (hi_1 || hi_2 || hi_3));
+                   || (is_comp && (hi_1 || hi_2 || (hi_3 && !is_mtrans)));      // a transpose has no srcB
 
     wire last_instr = (pc + 1'b1 == inst_count);
 
@@ -241,7 +244,8 @@ module decoder #(
                             OP_MSUB,
                             OP_MMUL,
                             OP_VMUL,
-                            OP_VDOT:   next_state = S_COMP;
+                            OP_VDOT,
+                            OP_MTRANS: next_state = S_COMP;
                             OP_WAIT:   next_state = S_WAIT;
                             OP_JUMP: begin
                                 if (jump_bad) begin                              // target outside the program

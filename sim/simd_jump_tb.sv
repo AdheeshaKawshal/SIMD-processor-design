@@ -298,7 +298,7 @@ module simd_jump_tb;
                      OP_VMUL = 5'b00101,                         // element-wise product; bit 14 = scalar srcA (VMUL.S)
                      OP_VDOT = 5'b00110,                         // dot product, one 16-bit scalar
                      OP_MMUL = 5'b00100,                         // matrix multiply C = A x B
-                     OP_RESERVED_UNIMPL = 5'b00111, // reserved compute opcode, not implemented: illegal opcode
+                     OP_MTRANS = 5'b00111,           // transpose (not used by the jump tests)
                      OP_ILLEGAL_UNIMPL  = 5'b01000, // reserved compute opcode, not implemented: illegal opcode
                      OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_SHAPE = 5'b10100,
                      OP_SET_LBASE   = 5'b10010,

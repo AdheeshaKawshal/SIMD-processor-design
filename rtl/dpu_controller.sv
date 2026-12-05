@@ -16,12 +16,15 @@
 //
 //   Dot product: after the last MAC word the FSM goes to S_REDUCE for LEVELS cycles (alu_op = ADD,
 //   red_en = 1, acc_load = 1: the PEs add the accumulator pairs fed back, see DPU.sv), then dot_load: the
-//   scalar is in PE 0 and the output register loads it. It appears LEVELS + 2 cycles after the cycle of
+//   scalar is in PE 0 and the output register loads it. It appears LEVELS + 2 cycles after the cycle of (counted from the registered word, DPU.sv adds one input stage)
 //   the last word. With a single PE (LEVELS = 0) there is nothing to reduce: dot_load follows the last word.
+//
+//   OP_GATHER        -        - (the PEs are not used)         g_load: element -> lane g_lane of the output register,
+//                                                              out_valid one cycle after the in_last element
 //
 //   Matrix multiply: no reduction. The step with in_last finishes an output word; the next cycle
 //   (mm_load) the accumulators hold it while the next word's first step already restarts them (acc_load),
-//   so one output word follows another without a gap. The result appears 2 cycles after the last step.
+//   so one output word follows another without a gap. The result appears 2 cycles after the last step (3 with the DPU input register stage, see DPU.sv).
 //
 // alu_op: OP_ADD / OP_SUB map to ALU_ADD / ALU_SUB, OP_MUL / OP_MAC / OP_MATMUL to ALU_MUL.
 //////////////////////////////////////////////////////////////////////////////////
@@ -43,6 +46,8 @@ module dpu_controller #(
     output logic       alu_load,         // output register: load the ADD / SUB / MUL result word
     output logic       dot_load,         // output register: load the dot product scalar
     output logic       mm_load,          // output register: load the accumulators as a matmul result word
+    output logic       g_load,           // OP_GATHER: write the selected element into lane g_lane of the output register
+    output logic [((LEVELS > 0) ? LEVELS : 1)-1:0] g_lane,   // OP_GATHER: lane of the output register to write (0 clears the others)
     output logic       out_valid         // output register holds a valid result
 );
 
@@ -51,6 +56,8 @@ module dpu_controller #(
     localparam [2:0] OP_MAC    = 3'd2;
     localparam [2:0] OP_MUL    = 3'd3;
     localparam [2:0] OP_MATMUL = 3'd4;
+    localparam [2:0] OP_GATHER = 3'd5;
+    localparam       GW        = (LEVELS > 0) ? LEVELS : 1;     // width of the lane counter
     localparam [1:0] ALU_ADD   = 2'd0;
     localparam [1:0] ALU_SUB   = 2'd1;
     localparam [1:0] ALU_MUL   = 2'd2;
@@ -73,6 +80,13 @@ module dpu_controller #(
     assign acc_add  = acc_word && !in_first;
     assign alu_load = in_valid && ((op == OP_ADD) || (op == OP_SUB) || (op == OP_MUL));
 
+    // Gather (transpose): the in_first element goes to lane 0 (and clears the others), every next one to the
+    // next lane; the word is complete when the in_last element is written, so out_valid follows one cycle later
+    wire gat_word = in_valid && (op == OP_GATHER);
+    logic [GW-1:0] g_cnt;                               // lane of the next element after the first
+    assign g_load = gat_word;
+    assign g_lane = in_first ? {GW{1'b0}} : g_cnt;
+
     always_ff @(posedge clk) begin
         if (!rst_n) begin
             state     <= S_IDLE;
@@ -80,10 +94,12 @@ module dpu_controller #(
             dot_load  <= 1'b0;
             mm_load   <= 1'b0;
             out_valid <= 1'b0;
+            g_cnt     <= '0;
         end else begin
             dot_load  <= 1'b0;
             mm_load   <= mm_word && in_last;           // the last step is accumulated now: the word is ready next cycle
-            out_valid <= alu_load || dot_load || mm_load;
+            out_valid <= alu_load || dot_load || mm_load || (gat_word && in_last);
+            if (gat_word) g_cnt <= g_lane + 1'b1;
 
             case (state)
                 S_IDLE: begin

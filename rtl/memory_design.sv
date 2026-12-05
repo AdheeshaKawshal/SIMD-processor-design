@@ -42,11 +42,15 @@ module memory_design #(
     input  logic [ADDR_WIDTH-1:0]    in_a_xfer_base,  // first input_buffer_a address
     input  logic                    in_a_xfer_start,
     output logic                    in_a_xfer_done,
+    input  logic                    in_a_clr,        // a load into buffer A was issued: restart the count
+    output logic [LEN_W-1:0]        in_a_loaded,     // words written into buffer A since then
 
     input  logic [LEN_W-1:0]        in_b_xfer_len,   // words to accept on s_axis_b
     input  logic [ADDR_WIDTH-1:0]   in_b_xfer_base,  // first input_buffer_b address
     input  logic                    in_b_xfer_start,
     output logic                    in_b_xfer_done,
+    input  logic                    in_b_clr,        // a load into buffer B was issued: restart the count
+    output logic [LEN_W-1:0]        in_b_loaded,     // words written into buffer B since then
 
     input  logic [LEN_W-1:0]        out_xfer_len,  // words to send on m_axis
     input  logic [ADDR_WIDTH-1:0]   out_xfer_base, // first output_buffer address to send
@@ -197,6 +201,17 @@ module memory_design #(
                 end
             end
         end
+    end
+
+    // words written into each input buffer since its load was issued (the clear is the AGU's go_a / go_b).
+    // Tile rows are packed from the descriptor's base, so words [base, base + loaded) are valid:
+    // the DFU uses this to start a compute while the load is still streaming.
+    always_ff @(posedge clk) begin
+        if (!rst_n || in_a_clr)  in_a_loaded <= '0;
+        else if (in_a_wr_en)     in_a_loaded <= in_a_loaded + 1'b1;
+
+        if (!rst_n || in_b_clr)  in_b_loaded <= '0;
+        else if (in_b_wr_en)     in_b_loaded <= in_b_loaded + 1'b1;
     end
 
     // blk_mem_gen_2 in this project was generated with "Use ENA Pin" for port A

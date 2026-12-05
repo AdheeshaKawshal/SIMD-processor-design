@@ -26,6 +26,11 @@
 //     processing elements; in the last word of a row only the lanes that belong to a column are
 //     valid (cols need not be a multiple of LANES) and the padding lanes are written as 0.
 //
+// Streaming start: a vector / element-wise matrix op (not matmul) may start while srcA / srcB are still being
+// loaded. The walk then issues a read address only when that word is already in the BRAM (a_wr_cnt / b_wr_cnt
+// from memory_design count the words written since the load was issued); otherwise it stalls with a bubble.
+// A source that is a compute result still running, and the operands of a matmul, must be `ready`.
+//
 // Request checks (the decoder holds the request until ack or fail):
 //   fail ERR_DESC    srcA / srcB not valid, never loaded, in the wrong pool
 //                    (srcA must be pool A, srcB pool B), or dst equals a source
@@ -131,6 +136,8 @@ module DFU #(
     input  logic                        su_busy,         // the AGU's footprint unit is running
     input  logic                        cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
     input  logic                        chb_busy,        // a load into pool B is in flight
+    input  logic [WORDS_W-1:0]          a_wr_cnt,        // words written into input buffer A since its load was issued
+    input  logic [WORDS_W-1:0]          b_wr_cnt,        // same for input buffer B
 
     // ---------------- to AGU ----------------
     output logic                        sz_go,           // matmul: compute dst's footprint (sz_rows x sz_cols)
@@ -231,7 +238,6 @@ module DFU #(
     logic [2:0] state;
 
     wire sized_q = (state == S_READY);           // matmul: dst's footprint is known (ld_words)
-    wire issuing = (state == S_RUN);             // read addresses are being generated
     assign busy  = (state == S_RUN) || (state == S_DRAIN);
 
     // the result has the shape of the operands (a dot product: one element, 1 word; a matmul: M x N)
@@ -255,7 +261,12 @@ module DFU #(
     // the DPU takes over the write port of input buffer A / B for the whole run: the load channel of that
     // buffer must be finished first (the AGU holds back new loads into it while the run lasts)
     wire dpool_busy  = ((ld_dpool == DST_A) && cha_busy) || ((ld_dpool == DST_B) && chb_busy);
-    wire ready_to_go = la_ready && lb_ready && !ld_pending && !ld_busy && !dpool_busy
+    // streaming start: a vector / matrix element-wise op may start while a source is still loading (the walk
+    // then follows the words already written, see `issuing`). A result that is still being computed, and
+    // every operand of a matmul, must be fully ready.
+    wire a_src_ok    = la_ready || (!is_mm && la_pending && !la_computing);
+    wire b_src_ok    = lb_ready || (!is_mm && lb_pending && !lb_computing);
+    wire ready_to_go = a_src_ok && b_src_ok && !ld_pending && !ld_busy && !dpool_busy
                        && (is_mm ? (state == S_READY) : (state == S_IDLE));
     assign comp_ack = comp_req && !shape_wait && !err_desc && !err_bounds && ready_to_go;
 
@@ -281,7 +292,9 @@ module DFU #(
     logic [WORDS_W-1:0]        cw_q;                    // words per row of this run
     logic [LANES-1:0]          last_mask_q;             // valid lanes of the last word of a row
     logic [MEM_ADDR_WIDTH-1:0] a_addr_q, b_addr_q, d_addr_q;
+    logic [MEM_ADDR_WIDTH-1:0] a_base_q;                // first word of srcA of the current run
     logic [MEM_ADDR_WIDTH-1:0] b_base, d_base;          // first word of srcB / dst of the current run
+    logic                      a_chase_q, b_chase_q;    // the source was still loading at the start: follow a_wr_cnt / b_wr_cnt
     logic [2:0]                op_q;
     logic                      dot_q;                   // this run is a dot product
     logic                      sa_q;                    // this run has a scalar srcA
@@ -309,6 +322,14 @@ module DFU #(
     logic [MEM_ADDR_WIDTH-1:0] s1_addr;
     logic                      s2_valid, s2_last;       // result valid at the DPU output
     logic [MEM_ADDR_WIDTH-1:0] s2_addr;
+
+    // a read address is issued only when its word is already in the BRAM (a source that was ready at the
+    // start is always available). Stalling just holds the address registers and sends a bubble down the pipeline.
+    wire [MEM_ADDR_WIDTH-1:0] a_off   = a_addr_q - a_base_q;
+    wire [MEM_ADDR_WIDTH-1:0] b_off   = b_addr_q - b_base;
+    wire                      avail_a = !a_chase_q || ({1'b0, a_off} < a_wr_cnt);
+    wire                      avail_b = !b_chase_q || ({1'b0, b_off} < b_wr_cnt);
+    wire issuing = (state == S_RUN) && avail_a && avail_b;     // read addresses are being generated
 
     assign rd_a_addr    = a_addr_q;
     assign rd_b_addr    = b_addr_q;
@@ -354,8 +375,11 @@ module DFU #(
             a_addr_q <= '0;
             b_addr_q <= '0;
             d_addr_q <= '0;
+            a_base_q <= '0;
             b_base   <= '0;
             d_base   <= '0;
+            a_chase_q <= 1'b0;
+            b_chase_q <= 1'b0;
             op_q     <= '0;
             dot_q    <= 1'b0;
             sa_q     <= 1'b0;
@@ -427,8 +451,11 @@ module DFU #(
                 a_addr_q <= la_base;
                 b_addr_q <= lb_base;
                 d_addr_q <= ld_lbase[MEM_ADDR_WIDTH-1:0];
+                a_base_q <= la_base;
                 b_base   <= lb_base;
                 d_base   <= ld_lbase[MEM_ADDR_WIDTH-1:0];
+                a_chase_q <= !la_ready;
+                b_chase_q <= !lb_ready;
                 op_q     <= comp_op;
                 dot_q    <= is_dot;
                 sa_q     <= comp_sa;

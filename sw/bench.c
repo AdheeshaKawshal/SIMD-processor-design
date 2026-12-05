@@ -18,8 +18,20 @@
  *
  * Stage breakdown (second and third line of every case): flush of the inputs, program upload and result
  * invalidate are timed on their own; inside START -> DONE the setup / load DMA / compute / store DMA times
- * come from the difference of 4 truncated programs (setup only, + VLOAD_PAIR, + compute, + VSTORE), each
- * ended by a WAIT on the last thing it started. "n/a" = the processor rejected that truncated program.
+ * come from the difference of truncated programs, each ended by a WAIT on the last thing it started:
+ *   level 0 setup only, 1 + VLOAD_PAIR, 2 + compute right after the load (it streams: the compute starts
+ *   while the data is still arriving), 3 the full program (+ VSTORE), 4 + compute after a WAIT on the load
+ *   (no overlap, the old behaviour).
+ *   load = l1 - l0, compute (streaming) = l2 - l1 = the part of the compute NOT hidden behind the load,
+ *   compute (after WAIT) = l4 - l1 = the whole compute, hidden = l4 - l2, store = l3 - l2.
+ *   MMUL does not stream (its operands must be ready), so its hidden time is about 0.
+ *   "n/a" = the processor rejected that truncated program.
+ *
+ * Rounds (second table): the operands are loaded once and R element-wise ops (VADD, VSUB, VMUL in turn) run
+ * on the data that stays in the BRAM, one VSTORE at the end. The PS runs the same R ops on cache-hot data.
+ * It shows how the DMA cost is spread over the rounds: "per round" is the PS time per op and the SIMD marginal
+ * time per extra round, (run(R) - run(1)) / (R - 1). A program is 17 + R instructions, so R = 20 needs
+ * INSTRUCTION_COUNT >= 37 in SIMD_top.v (and INSTR_SLOTS above); rounds that do not fit are skipped.
  *
  * Output: one table line per case (times are averages per call, in ns); lines starting with '#' are comments.
  * Build it as the application's only main() (do not link it together with test.c).
@@ -38,6 +50,7 @@
 #define INSTR_BASE      0x800
 
 #define VADD            0x00u
+#define VSUB            0x01u
 #define VMUL            0x05u
 #define VDOT            0x06u
 #define MMUL            0x04u
@@ -70,18 +83,20 @@
 #define BR_HW_ADDR      0x18200000u     /* result of the SIMD processor */
 #define BR_SW_ADDR      0x18300000u     /* result of the PS */
 
+#define INSTR_SLOTS     32              /* instruction memory of the processor (INSTRUCTION_COUNT in SIMD_top.v) */
 #define REPS_SMALL      200             /* repetitions of the small cases */
 #define REPS_BIG        20              /* repetitions of the 2032-element and 32x32 cases */
 
 #define barrier()       __asm__ volatile("" ::: "memory")
 
-static u32 prog[32];
+static u32 prog[64];
 static int plen;
 
 static void emit(u32 w) { prog[plen++] = w; }
 
 /* ---- program: d0 = A (pool A), d1 = B (pool B), d2 = op(d0, d1) -> output buffer, stored to DDR */
-/* level: 0 descriptor setup only, 1 + VLOAD_PAIR (wait for it), 2 + compute (wait), 3 + VSTORE (the full program) */
+/* level: 0 descriptor setup only, 1 + VLOAD_PAIR (wait for it), 2 + compute right after the load (wait),
+ *        3 + VSTORE (the full program), 4 + compute after a WAIT on the load (no overlap, wait) */
 static void build(u32 op, int ra, int ca, int rb, int cb, int level)
 {
     plen = 0;
@@ -89,10 +104,10 @@ static void build(u32 op, int ra, int ca, int rb, int cb, int level)
     emit(DDR_HI(1, BB_ADDR)); emit(DDR_LO(1, BB_ADDR)); emit(LBASE(1, 0)); emit(STRIDE(1, 0)); emit(SHAPE(1, rb, cb));
     emit(DDR_HI(2, BR_HW_ADDR)); emit(DDR_LO(2, BR_HW_ADDR)); emit(LBASE(2, 0)); emit(STRIDE(2, 0));
     if (level >= 1) emit(LOAD_PAIR(0, 1));
-    if (level == 1) emit(WAIT_IDLE(1));
+    if (level == 1 || level == 4) emit(WAIT_IDLE(1));
     if (level >= 2) emit(COMP(op, 2, 0, 1));
-    if (level == 2) emit(WAIT_IDLE(2));
-    if (level >= 3) { emit(STORE(2)); emit(WAIT_IDLE(2)); }
+    if (level == 2 || level == 4) emit(WAIT_IDLE(2));
+    if (level == 3) { emit(STORE(2)); emit(WAIT_IDLE(2)); }
 }
 
 static void upload(void)
@@ -137,6 +152,9 @@ static void sw_op(u32 op, const u16 *a, const u16 *b, u16 *r, int m, int k, int 
     switch (op) {
     case VADD:
         for (int i = 0; i < out; i++) r[i] = (u16)(a[i] + b[i]);
+        break;
+    case VSUB:
+        for (int i = 0; i < out; i++) r[i] = (u16)(a[i] - b[i]);
         break;
     case VMUL:
         for (int i = 0; i < out; i++) r[i] = narrow_q15((long long)(s16)a[i] * (long long)(s16)b[i]);
@@ -186,6 +204,19 @@ static void put_ratio(u32 ps_ns, u32 hw_ns)       /* PS / SIMD with one decimal,
     put_pad(x10 / 10, 4);
     xil_printf(".%d", (int)(x10 % 10));
     xil_printf("x");
+}
+
+/* (hi - lo) ticks as average ns per call, signed (a small negative value is measurement noise); n/a if a program failed */
+static void put_diff(u64 hi, u64 lo, u32 reps, int ok)
+{
+    if (!ok) {
+        xil_printf("    n/a");
+    } else if (hi >= lo) {
+        put_pad(ticks_to_ns(hi - lo, reps), 7);
+    } else {
+        xil_printf("-");
+        put_pad(ticks_to_ns(lo - hi, reps), 6);
+    }
 }
 
 /* ---- one case */
@@ -250,8 +281,8 @@ static void bench(const char *name, u32 op, int m, int k, int n)
     }
 
     /* ---- stage breakdown */
-    u64 t_flush = 0, t_up = 0, t_inv = 0, t_lvl[4] = {0, 0, 0, 0};
-    int lvl_err[4] = {0, 0, 0, 0};
+    u64 t_flush = 0, t_up = 0, t_inv = 0, t_lvl[5] = {0, 0, 0, 0, 0};
+    int lvl_err[5] = {0, 0, 0, 0, 0};
 
     XTime_GetTime(&t0);
     for (u32 i = 0; i < reps; i++) {
@@ -273,7 +304,7 @@ static void bench(const char *name, u32 op, int m, int k, int n)
     XTime_GetTime(&t1);
     t_inv = t1 - t0;
 
-    for (int lv = 0; lv < 4; lv++) {                 /* START -> DONE of the truncated programs */
+    for (int lv = 0; lv < 5; lv++) {                 /* START -> DONE of the truncated programs */
         build(op, ra, ca, rb, cb, lv);
         upload();
         lvl_err[lv] = start_wait();
@@ -313,6 +344,153 @@ static void bench(const char *name, u32 op, int m, int k, int n)
     put_ratio(ns_sw, ns_tot);
     if (bad) xil_printf("  (%d wrong elements)", bad);
     xil_printf("\r\n");
+
+    /* ---- stage breakdown */
+#define LV_OK(a, b) (!lvl_err[a] && !lvl_err[b])
+    xil_printf("    host       : flush ");
+    put_pad(ticks_to_ns(t_flush, reps), 8);
+    xil_printf("  upload ");
+    put_pad(ticks_to_ns(t_up, reps), 8);
+    xil_printf("  invalidate ");
+    put_pad(ticks_to_ns(t_inv, reps), 8);
+    xil_printf("\r\n");
+    xil_printf("    START-DONE : setup ");
+    put_diff(t_lvl[0], 0, reps, !lvl_err[0]);
+    xil_printf("  load ");
+    put_diff(t_lvl[1], t_lvl[0], reps, LV_OK(1, 0));
+    xil_printf("  compute (streaming) ");
+    put_diff(t_lvl[2], t_lvl[1], reps, LV_OK(2, 1));
+    xil_printf("  compute (after WAIT) ");
+    put_diff(t_lvl[4], t_lvl[1], reps, LV_OK(4, 1));
+    xil_printf("  hidden ");
+    put_diff(t_lvl[4], t_lvl[2], reps, LV_OK(4, 2));
+    xil_printf("  store ");
+    put_diff(t_lvl[3], t_lvl[2], reps, LV_OK(3, 2));
+    xil_printf("\r\n");
+#undef LV_OK
+}
+
+/* ---- rounds: the operands are loaded once, R element-wise ops run on the data that stays in the BRAM */
+#define ROUND_FIXED     17              /* 14 setup instructions + VLOAD_PAIR + VSTORE + WAIT around the compute instructions */
+static const u32 round_ops[3] = { VADD, VSUB, VMUL };
+
+static void build_rounds(int n, int rounds)
+{
+    plen = 0;
+    emit(DDR_HI(0, BA_ADDR)); emit(DDR_LO(0, BA_ADDR)); emit(LBASE(0, 0)); emit(STRIDE(0, 0)); emit(SHAPE(0, 1, n));
+    emit(DDR_HI(1, BB_ADDR)); emit(DDR_LO(1, BB_ADDR)); emit(LBASE(1, 0)); emit(STRIDE(1, 0)); emit(SHAPE(1, 1, n));
+    emit(DDR_HI(2, BR_HW_ADDR)); emit(DDR_LO(2, BR_HW_ADDR)); emit(LBASE(2, 0)); emit(STRIDE(2, 0));
+    emit(LOAD_PAIR(0, 1));
+    for (int k = 0; k < rounds; k++) emit(COMP(round_ops[k % 3], 2, 0, 1));    /* d2 = d0 (op) d1, again and again */
+    emit(STORE(2));                                                             /* the last result only */
+    emit(WAIT_IDLE(2));
+}
+
+static void sw_rounds(const u16 *a, const u16 *b, u16 *r, int n, int rounds)
+{
+    for (int k = 0; k < rounds; k++) {
+        sw_op(round_ops[k % 3], a, b, r, 1, n, n, n);
+        barrier();
+    }
+}
+
+static void bench_rounds(int n)
+{
+    static const int round_list[4] = {1, 5, 10, 20};
+    volatile u16 *a  = (u16 *)BA_ADDR;
+    volatile u16 *b  = (u16 *)BB_ADDR;
+    volatile u16 *rh = (u16 *)BR_HW_ADDR;
+    u16 *rs = (u16 *)BR_SW_ADDR;
+    int pn = PITCH(n);                                   /* elements incl. padding (a multiple of 16 for the sizes used) */
+    u32 reps = (pn > 600) ? REPS_BIG : REPS_SMALL;
+    u32 seed = 0x2545F491u;
+    u32 run1_ns = 0;
+    XTime t0, t1;
+
+    for (int i = 0; i < pn; i++) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; a[i] = (i < n) ? (u16)(seed >> 8) : 0; }
+    for (int i = 0; i < pn; i++) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; b[i] = (i < n) ? (u16)(seed >> 8) : 0; }
+    Xil_DCacheFlushRange(BA_ADDR, pn * 2);
+    Xil_DCacheFlushRange(BB_ADDR, pn * 2);
+
+    for (int ri = 0; ri < 4; ri++) {
+        int R = round_list[ri];
+        u64 t_sw = 0, t_run = 0, t_tot = 0;
+        int err = 0;
+
+        xil_printf("  %d elem, %d rounds", n, R);
+        if (ROUND_FIXED + R > INSTR_SLOTS) {
+            xil_printf("  skipped: %d instructions, the processor holds %d (raise INSTRUCTION_COUNT in SIMD_top.v and INSTR_SLOTS)\r\n",
+                       ROUND_FIXED + R, INSTR_SLOTS);
+            continue;
+        }
+        for (int i = 0; i < pn + 4; i++) { rh[i] = 0xBEEF; rs[i] = 0xBEEF; }
+        Xil_DCacheFlushRange(BR_HW_ADDR, (pn + 4) * 2);
+
+        /* ---- PS: warm-up, then reps timed calls of R ops each */
+        sw_rounds((const u16 *)a, (const u16 *)b, rs, pn, R);
+        XTime_GetTime(&t0);
+        for (u32 i = 0; i < reps; i++)
+            sw_rounds((const u16 *)a, (const u16 *)b, rs, pn, R);
+        XTime_GetTime(&t1);
+        t_sw = t1 - t0;
+
+        /* ---- SIMD: "run" (program already in the instruction memory), then "total" */
+        build_rounds(n, R);
+        upload();
+        err = start_wait();                               /* first run: also the warm-up */
+        if (!err) {
+            XTime_GetTime(&t0);
+            for (u32 i = 0; i < reps && !err; i++)
+                err = start_wait();
+            XTime_GetTime(&t1);
+            t_run = t1 - t0;
+        }
+        if (!err) {
+            XTime_GetTime(&t0);
+            for (u32 i = 0; i < reps && !err; i++) {
+                Xil_DCacheFlushRange(BA_ADDR, pn * 2);
+                Xil_DCacheFlushRange(BB_ADDR, pn * 2);
+                upload();
+                err = start_wait();
+                Xil_DCacheInvalidateRange(BR_HW_ADDR, (pn + 4) * 2);
+            }
+            XTime_GetTime(&t1);
+            t_tot = t1 - t0;
+        }
+        if (err) {
+            xil_printf("  FAIL: processor error code %d (99 = timeout)\r\n", err);
+            continue;
+        }
+
+        /* ---- the last round's result of the hardware against the software result */
+        Xil_DCacheInvalidateRange(BR_HW_ADDR, (pn + 4) * 2);
+        int bad = 0;
+        for (int i = 0; i < pn; i++) bad += (rh[i] != rs[i]);
+        for (int i = pn; i < pn + 4; i++) bad += (rh[i] != 0xBEEF);
+
+        u32 ns_sw = ticks_to_ns(t_sw, reps), ns_run = ticks_to_ns(t_run, reps), ns_tot = ticks_to_ns(t_tot, reps);
+        if (R == 1) run1_ns = ns_run;
+
+        xil_printf("  %s  PS ", bad ? "FAIL" : "PASS");
+        put_pad(ns_sw, 9);
+        xil_printf("  SIMD run ");
+        put_pad(ns_run, 9);
+        xil_printf("  SIMD total ");
+        put_pad(ns_tot, 9);
+        xil_printf("  speed-up run ");
+        put_ratio(ns_sw, ns_run);
+        xil_printf("  total ");
+        put_ratio(ns_sw, ns_tot);
+        xil_printf("  | per round: PS ");
+        put_pad(ns_sw / (u32)R, 7);
+        xil_printf("  SIMD ");
+        if (R > 1 && ns_run >= run1_ns)
+            put_pad((ns_run - run1_ns) / (u32)(R - 1), 7);
+        else
+            xil_printf("      -");
+        if (bad) xil_printf("  (%d wrong elements)", bad);
+        xil_printf("\r\n");
+    }
 }
 
 int main(void)
@@ -333,6 +511,11 @@ int main(void)
     bench("MMUL  8x8 . 8x8    ", MMUL, 8, 8, 8);
     bench("MMUL  16x16 . 16x16", MMUL, 16, 16, 16);
     bench("MMUL  32x32 . 32x32", MMUL, 32, 32, 32);
+
+    xil_printf("\r\n# rounds: the operands are loaded once, R element-wise ops (VADD, VSUB, VMUL in turn) run on the data in the BRAM,\r\n");
+    xil_printf("# one VSTORE at the end; PS = the same R ops on cache-hot data. per round: PS ns per op, SIMD marginal ns per extra round\r\n");
+    bench_rounds(64);
+    bench_rounds(2032);
 
     xil_printf("\r\n# done\r\n");
     return 0;

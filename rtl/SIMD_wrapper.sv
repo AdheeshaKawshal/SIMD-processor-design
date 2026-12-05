@@ -186,6 +186,7 @@ module SIMD_wrapper #(
     wire                        in_a_xfer_done;      // input buffer A filled
     wire                        in_b_xfer_done;    // input buffer B filled
     wire                        out_xfer_done;
+    wire [WORDS_W-1:0]          in_a_loaded, in_b_loaded;   // words written into input buffer A / B since its load was issued
     wire                        compute_busy, compute_done, compute_start;   // from the DFU
 
 
@@ -644,11 +645,15 @@ module SIMD_wrapper #(
         .in_a_xfer_base   (cha_base),
         .in_a_xfer_start  (in_a_xfer_start),
         .in_a_xfer_done   (in_a_xfer_done),
+        .in_a_clr         (go_a),
+        .in_a_loaded      (in_a_loaded),
 
         .in_b_xfer_len   (chb_words),
         .in_b_xfer_base  (chb_base),
         .in_b_xfer_start (in_b_xfer_start),
         .in_b_xfer_done  (in_b_xfer_done),
+        .in_b_clr        (go_b),
+        .in_b_loaded     (in_b_loaded),
 
         .out_xfer_len   (st_words),
         .out_xfer_base  (st_base),
@@ -722,6 +727,8 @@ module SIMD_wrapper #(
         .su_busy        (cfg_busy),
         .cha_busy       (cha_busy),
         .chb_busy       (chb_busy),
+        .a_wr_cnt       (in_a_loaded),
+        .b_wr_cnt       (in_b_loaded),
 
         .sz_go          (sz_go),
         .sz_dst         (sz_dst),

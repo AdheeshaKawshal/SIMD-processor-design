@@ -8,6 +8,7 @@ Bare-metal C for the Zybo Z7-10 (ARM Cortex-A9).
 | `driver.c` | Register access: load a program, start, wait, `GO`, errors |
 | `ops.c` | Program building and one-call operations (`simd_vadd`, `simd_mmul`, ...) |
 | `benchmark.c` | Application 1: times every operation against the ARM |
+| `tiling.c` | Application 3: operations on data larger than the local buffers, cut into tiles |
 | `aec/` | Application 2: acoustic echo canceller with test audio, two versions of the processor program and measured results, see [aec/README.md](aec/README.md) |
 
 ## Requirements
@@ -24,6 +25,7 @@ Bare-metal C for the Zybo Z7-10 (ARM Cortex-A9).
 | Application | Files to add to its `src` folder |
 |---|---|
 | `bench_app` | `accel.h`, `driver.c`, `ops.c`, `benchmark.c` |
+| `tile_app` | `accel.h`, `driver.c`, `ops.c`, `tiling.c` |
 | `aec_app` | `accel.h`, `driver.c`, `ops.c`, `aec/aec_main.c`, `aec/dtd.c`, `aec/dtd.h` |
 
 3. Set compiler optimisation to **None (-O0)** and build.
@@ -45,6 +47,25 @@ Vitis uses its own copies of the files. After changing a file here, copy it agai
 | check | `ok` when the hardware result equals the ARM result |
 
 It ends with `ALL CHECKS PASSED`. Sizes are set at the top of `benchmark.c`.
+
+## Run the tiling application
+
+Run `tile_app` like the benchmark. The 256 x 256 case takes a while on the ARM alone.
+
+| Operation | Sizes | How it is tiled |
+|---|---|---|
+| VADD | 32K, 64K, 128K elements | Blocks of 16384 elements (one full buffer) |
+| VDOT | 32K, 64K, 128K elements | One dot product per block, partial results added by the ARM |
+| MMUL | 128 x 128, 256 x 256 | 64 x 64 result tiles, loaded with `SET_STRIDE`; for 256, partial tiles are merged with `MADD` |
+
+| Column | Meaning |
+|---|---|
+| ARM | Plain C, no tiling, rounding once (us) |
+| SIMD | The whole tiled operation with cache handling (us) |
+| max diff | Largest difference from rounding once, in LSB: partial results are rounded separately |
+| check | `ok` when the result equals an ARM reference that rounds in the same places |
+
+The library functions do not tile by themselves; the tiling is done in `tiling.c`.
 
 ## Using the library
 

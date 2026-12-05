@@ -3,6 +3,7 @@
  *
  *   VADD, VSUB, VMUL, VMUL.S, VDOT      16 .. 4096 elements
  *   MADD, MSUB, MMUL                    4x4 .. 64x64
+ *   MTRANS                              4x4 .. 128x128   (needs a bitstream with transpose)
  *
  * Columns (mean of many runs, in ns):
  *   ARM          plain C on the Cortex-A9, caches on
@@ -21,9 +22,10 @@
 /* ---------------------------------------------------------------- sizes: change them here */
 static const int vector_sizes[] = { 16, 64, 256, 1024, 4096 };     /* multiples of 16; above 2047: of 1024 */
 static const int matrix_sizes[] = { 4, 8, 16, 32, 64 };            /* n x n */
+static const int trans_sizes[]  = { 4, 8, 16, 32, 64, 128 };       /* n x n; 128 x 128 fills a buffer */
 
 #define COUNT(a)  ((int)(sizeof(a) / sizeof((a)[0])))
-#define MAXE      4096                                             /* elements of one full local buffer */
+#define MAXE      16384                                            /* elements of one full local buffer */
 
 static s16 A[MAXE]     __attribute__((aligned(32)));
 static s16 B[MAXE]     __attribute__((aligned(32)));
@@ -46,6 +48,7 @@ static const operation_t operations[] = {
     { "MADD  ", SIMD_OP_MADD, 0, 1 },
     { "MSUB  ", SIMD_OP_MSUB, 0, 1 },
     { "MMUL  ", SIMD_OP_MMUL, 0, 1 },
+    { "MTRANS", SIMD_OP_MTRANS, 0, 1 },
 };
 
 /* ---------------------------------------------------------------- the ARM versions
@@ -89,9 +92,16 @@ static void arm_mmul(int n, int pitch)                             /* n x n time
         }
 }
 
+static void arm_transpose(int n, int pitch)                        /* n x n */
+{
+    for (int r = 0; r < n; r++)
+        for (int c = 0; c < n; c++) R_arm[c * pitch + r] = A[r * pitch + c];
+}
+
 static void run_arm(const operation_t *o, int rows, int cols, int pitch)
 {
-    if (o->op == SIMD_OP_VDOT)      arm_dot(rows, cols, pitch);
+    if (o->op == SIMD_OP_MTRANS)    arm_transpose(rows, pitch);
+    else if (o->op == SIMD_OP_VDOT) arm_dot(rows, cols, pitch);
     else if (o->op == SIMD_OP_MMUL) arm_mmul(rows, pitch);
     else                            arm_elementwise(o->op, o->scalar, rows, cols, pitch);
     __asm__ volatile("" ::: "memory");                             /* the repetitions must not be merged */
@@ -133,7 +143,7 @@ static void touch(volatile s16 *p, int n) { for (int i = 0; i < n; i++) p[i] = p
 static void print_size(const operation_t *o, int size)
 {
     if (!o->matrix) { put_num((u32)size, 8); return; }
-    xil_printf("   ");
+    xil_printf(size < 100 ? "   " : " ");
     put_num((u32)size, 2);
     xil_printf("x");
     put_num((u32)size, 0);
@@ -162,7 +172,7 @@ static int bench_one(const operation_t *o, int size, int reps)
     }
 
     u32 a_bytes = simd_words(ar, ac) * 32u;
-    u32 b_bytes = simd_words(rows, cols) * 32u;
+    u32 b_bytes = o->op == SIMD_OP_MTRANS ? 0 : simd_words(rows, cols) * 32u;   /* transpose: one source */
     u32 r_bytes = simd_words(rr, rc) * 32u;
 
     for (int r = 0; r < (int)rows; r++)
@@ -174,7 +184,9 @@ static int bench_one(const operation_t *o, int size, int reps)
         }
 
     simd_prog_t prog;
-    int status = simd_gen_compute(&prog, o->op, o->scalar, (u32)(UINTPTR)A, ar, ac,
+    int status = o->op == SIMD_OP_MTRANS
+               ? simd_gen_transpose(&prog, (u32)(UINTPTR)A, (u32)(UINTPTR)R_hw, rows, cols)
+               : simd_gen_compute(&prog, o->op, o->scalar, (u32)(UINTPTR)A, ar, ac,
                                   (u32)(UINTPTR)B, rows, cols, (u32)(UINTPTR)R_hw);
     if (status != SIMD_OK) {
         xil_printf(" %s: cannot build the program: %s\r\n", o->name, simd_strerror(status));
@@ -199,7 +211,7 @@ static int bench_one(const operation_t *o, int size, int reps)
 
         XTime_GetTime(&t0);
         simd_flush(A, a_bytes);
-        simd_flush(B, b_bytes);
+        if (b_bytes) simd_flush(B, b_bytes);
         status = simd_load_program(&prog);
         XTime_GetTime(&t1);
         if (status == SIMD_OK) { simd_start(); status = simd_wait(100000000u); }
@@ -221,6 +233,9 @@ static int bench_one(const operation_t *o, int size, int reps)
     for (int r = 0; r < (int)rr; r++)
         for (int c = 0; c < (int)rc; c++)
             wrong += (R_hw[r * pitch + c] != R_arm[r * pitch + c]);
+    if (o->op == SIMD_OP_MTRANS)                                   /* the padding of the result has to be 0 */
+        for (int r = 0; r < (int)rr; r++)
+            for (int c = (int)rc; c < pitch; c++) wrong += (R_hw[r * pitch + c] != 0);
 
     u32 ns_run   = to_ns(sum_run, (u32)reps, (u32)reps);           /* one pair per run */
     u32 ns_total = to_ns(sum_total, 3u * (u32)reps, (u32)reps);    /* the reads at t1, t2 and t3 lie inside */
@@ -241,6 +256,7 @@ static int bench_one(const operation_t *o, int size, int reps)
 /* fewer repetitions for the slow cases */
 static int repetitions(const operation_t *o, int size)
 {
+    if (o->op == SIMD_OP_MTRANS) return size >= 64 ? 100 : 500;
     if (o->op == SIMD_OP_MMUL) return size >= 64 ? 20 : size >= 32 ? 100 : 500;
     if (o->matrix)             return size >= 64 ? 100 : 500;
     return size > 1024 ? 100 : 500;
@@ -264,6 +280,7 @@ static int benchmark_run(void)
         const operation_t *o = &operations[k];
         const int *sizes = o->matrix ? matrix_sizes : vector_sizes;
         int count = o->matrix ? COUNT(matrix_sizes) : COUNT(vector_sizes);
+        if (o->op == SIMD_OP_MTRANS) { sizes = trans_sizes; count = COUNT(trans_sizes); }
 
         for (int s = 0; s < count; s++)
             failures += bench_one(o, sizes[s], repetitions(o, sizes[s]));

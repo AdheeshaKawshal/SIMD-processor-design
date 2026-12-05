@@ -174,6 +174,22 @@ int simd_gen_msub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols)
     return simd_gen_binary(p, SIMD_OP_MSUB, a, b, r, rows, cols);
 }
 
+int simd_gen_transpose(simd_prog_t *p, u32 a, u32 r, u32 rows, u32 cols)
+{
+    if (p == 0) return SIMD_ERR_ARG;
+    TRY(check_operand(a, rows, cols));
+    TRY(check_operand(r, cols, rows));             /* the result has its own row padding */
+
+    simd_prog_init(p);
+    TRY(simd_emit_desc(p, 0, a, 0, 0, rows, cols));
+    TRY(simd_emit_desc(p, 2, r, 0, 0, 0, 0));      /* result shape comes from the compute */
+    TRY(simd_emit(p, SIMD_I_LOAD(0, 0)));          /* d0 -> pool A */
+    TRY(simd_emit(p, SIMD_I_COMP(SIMD_OP_MTRANS, 2, 0, 0)));   /* the second source field is ignored */
+    TRY(simd_emit(p, SIMD_I_STORE(2)));
+    TRY(simd_emit(p, SIMD_I_WAIT_IDLE(2)));
+    return SIMD_OK;
+}
+
 /* ================================================================== high level */
 
 static int run_compute(u32 op, u32 scalar, const u16 *a, u32 ar, u32 ac, const u16 *b, u32 br, u32 bc, u16 *r)
@@ -241,4 +257,16 @@ int simd_msub(const u16 *a, const u16 *b, u16 *r, u32 rows, u32 cols)
 int simd_mmul(const u16 *a, const u16 *b, u16 *r, u32 m, u32 k, u32 n)
 {
     return run_compute(SIMD_OP_MMUL, 0, a, m, k, b, k, n, r);
+}
+
+int simd_mtrans(const u16 *a, u16 *r, u32 rows, u32 cols)
+{
+    simd_prog_t prog;
+
+    TRY(simd_gen_transpose(&prog, (u32)(UINTPTR)a, (u32)(UINTPTR)r, rows, cols));
+    simd_flush(a, simd_words(rows, cols) * 32u);
+    simd_flush(r, simd_words(cols, rows) * 32u);
+    TRY(simd_run(&prog));
+    simd_invalidate(r, simd_words(cols, rows) * 32u);
+    return SIMD_OK;
 }

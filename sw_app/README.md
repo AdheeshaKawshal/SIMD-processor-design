@@ -15,6 +15,8 @@ Bare-metal C for the Zybo Z7-10 (ARM Cortex-A9).
 
 - Vivado / Vitis 2024.2
 - A hardware platform (`.xsa`, with bitstream) built from the current 16-lane RTL
+- For transpose (`MTRANS`): a bitstream built from RTL that includes it (branch `streaming-compute` or later).
+  On an older bitstream the transpose rows stop with processor error code 1 (illegal opcode)
 - A serial terminal at **115200 baud**
 
 ## Set up Vitis (once)
@@ -48,6 +50,8 @@ Vitis uses its own copies of the files. After changing a file here, copy it agai
 
 It ends with `ALL CHECKS PASSED`. Sizes are set at the top of `benchmark.c`.
 
+`MTRANS` is measured from 4 x 4 to 128 x 128. Its check also requires the padding of the result to be 0.
+
 ## Run the tiling application
 
 Run `tile_app` like the benchmark. The 256 x 256 case takes a while on the ARM alone.
@@ -57,6 +61,7 @@ Run `tile_app` like the benchmark. The 256 x 256 case takes a while on the ARM a
 | VADD | 32K, 64K, 128K elements | Blocks of 16384 elements (one full buffer) |
 | VDOT | 32K, 64K, 128K elements | One dot product per block, partial results added by the ARM |
 | MMUL | 128 x 128, 256 x 256 | 64 x 64 result tiles, loaded with `SET_STRIDE`; for 256, partial tiles are merged with `MADD` |
+| MTRANS (printed as `MTRA`) | 256 x 256, 512 x 512 | 128 x 128 tiles; tile (i, j) is stored as tile (j, i), both with `SET_STRIDE` |
 
 | Column | Meaning |
 |---|---|
@@ -68,6 +73,9 @@ Run `tile_app` like the benchmark. The 256 x 256 case takes a while on the ARM a
 The library functions do not tile by themselves; the tiling is done in `tiling.c`.
 
 ## Using the library
+
+- `simd_mtrans(a, r, rows, cols)`: `r` (cols x rows) becomes the transpose of `a`. Source and result must each fit
+  one buffer, with their own row padding.
 
 - DDR arrays must be aligned to 32 bytes: `__attribute__((aligned(32)))`.
 - Every matrix row is padded to a multiple of 16 elements: `SIMD_PITCH(cols)`.

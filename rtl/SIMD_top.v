@@ -42,7 +42,7 @@ module SIMD_top #(
     parameter C_S_AXI_DATA_WIDTH = 32,
     parameter C_M_AXI_ADDR_WIDTH = 32,
     parameter C_M_AXI_DATA_WIDTH = 32,
-    parameter INSTRUCTION_COUNT  = 32,
+    parameter INSTRUCTION_COUNT  = 512,
     parameter MEM_ADDR_WIDTH     = 10,
     parameter LANE_W             = 16,
     parameter CORE_WIDTH         = 256,

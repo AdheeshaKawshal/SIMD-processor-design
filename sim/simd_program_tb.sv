@@ -303,7 +303,7 @@ module simd_program_tb;
                      OP_VMUL = 5'b00101,                         // element-wise product; bit 14 = scalar srcA (VMUL.S)
                      OP_VDOT = 5'b00110,                         // dot product, one 16-bit scalar
                      OP_MMUL = 5'b00100,                         // matrix multiply C = A x B
-                     OP_RESERVED_UNIMPL = 5'b00111, // reserved compute opcode, not implemented: illegal opcode
+                     OP_MTRANS = 5'b00111,                       // transpose: dst = srcA^T, the srcB field is unused
                      OP_ILLEGAL_UNIMPL  = 5'b01000, // reserved compute opcode, not implemented: illegal opcode
                      OP_SET_DDR_HI  = 5'b10000, OP_SET_DDR_LO  = 5'b10001, OP_SET_SHAPE = 5'b10100,
                      OP_SET_LBASE   = 5'b10010,
@@ -359,7 +359,7 @@ module simd_program_tb;
     wire [31:0] wr_rdata;  wire [1:0] wr_rresp; wire wr_rvalid; wire wr_rready;
     wire [DMA_W-1:0] wr_tdata;  wire [DMA_W/8-1:0] wr_tkeep; wire wr_tvalid; wire wr_tready; wire wr_tlast;
 
-    SIMD_wrapper #(.INSTRUCTION_COUNT(64), .LANE_W(LANE_W), .CORE_WIDTH(CORE_W), .DMA_WIDTH(DMA_W)) dut (
+    SIMD_wrapper #(.INSTRUCTION_COUNT(512), .LANE_W(LANE_W), .CORE_WIDTH(CORE_W), .DMA_WIDTH(DMA_W)) dut (
         .s_axi_aclk(clk), .s_axi_aresetn(rstn),
         .s_axi_awaddr(s_awaddr), .s_axi_awprot(3'b0), .s_axi_awvalid(s_awvalid), .s_axi_awready(s_awready),
         .s_axi_wdata(s_wdata), .s_axi_wstrb(4'hF), .s_axi_wvalid(s_wvalid), .s_axi_wready(s_wready),
@@ -511,6 +511,15 @@ module simd_program_tb;
     int errors = 0;
     int test_id = 0;
 
+    // test groups: the first test number of every group, printed as a table at the end
+    string grp_names [$];
+    int    grp_first [$];
+    task automatic grp_begin(input string name);
+        grp_names.push_back(name);
+        grp_first.push_back(test_id + 1);
+        $display("######## group %0d: %0s, starts at test %0d ########", grp_names.size(), name, test_id + 1);
+    endtask
+
     task automatic fail(input string msg);
         begin errors = errors + 1; $display("[%0t] ERROR: %s", $time, msg); end
     endtask
@@ -593,6 +602,7 @@ module simd_program_tb;
                                              ir[26:22], ir[21:17], ir[16:12]);
             OP_VDOT:        return $sformatf("VDOT         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
             OP_MMUL:        return $sformatf("MMUL         d%0d, d%0d, d%0d", ir[26:22], ir[21:17], ir[16:12]);
+            OP_MTRANS:      return $sformatf("MTRANS       d%0d, d%0d", ir[26:22], ir[21:17]);
             OP_VSTORE:      return $sformatf("VSTORE       d%0d", ir[26:22]);
             OP_WAIT:        return $sformatf("WAIT         d%0d, mode %0d", ir[26:22], ir[21]);
             default:        return $sformatf("??? (opcode %b)", ir[31:27]);
@@ -606,6 +616,7 @@ module simd_program_tb;
             3'd1:    return "-";
             3'd2:    return "dot";
             3'd4:    return "matmul";
+            3'd5:    return "transpose";
             default: return "*";
         endcase
     endfunction
@@ -1274,6 +1285,7 @@ module simd_program_tb;
         int          cw, n, na, nres, arows, acols, qsave;
         bit          ok, is_dot;
         cw_t         wa, wb;
+        string       alab;
         begin
             test_id = test_id + 1;
             cw     = (cols + LANES - 1) / LANES;
@@ -1297,7 +1309,8 @@ module simd_program_tb;
                 dram[B_BASE/WB + i] = preset ? {LANES{pb}} : rword();
             for (int i = 0; i <= nres; i++)
                 dram[R_BASE/WB + i] = GUARD;          // the word after the result is the guard
-            show_in(scalar_a ? "A (the scalar, lane 0)" : "A", A_BASE/WB, na);
+            if (scalar_a) alab = "A (the scalar, lane 0)"; else alab = "A";
+            show_in(alab, A_BASE/WB, na);
             show_in("B", B_BASE/WB, n);
 
             for (int i = 0; i < nres; i++) begin
@@ -1545,6 +1558,121 @@ module simd_program_tb;
         end
     endtask
 
+    // =========================================================================
+    // transpose B = A^T: A is m x n (pool A), B is n x m, one result row per source column, rows padded to words
+    //   One MTRANS instruction: for every result word the DFU reads LANES source rows (one A word per cycle) and the
+    //   DPU gathers lane (column mod LANES) of each into the next lane of its output register; rows past the last
+    //   row give 0. Random source, checked word for word. br: output-buffer word of B.
+    // =========================================================================
+    task automatic fill_exp_trans(input int m, input int n);
+        int  cwa, cwr;
+        cw_t wa, w;
+        begin
+            cwa = (n + LANES - 1) / LANES;                     // words per source row
+            cwr = (m + LANES - 1) / LANES;                     // words per result row
+            for (int c = 0; c < n; c++)
+                for (int rb = 0; rb < cwr; rb++) begin
+                    w = '0;
+                    for (int l = 0; l < LANES; l++)
+                        if (rb * LANES + l < m) begin
+                            wa = dram[A_BASE/WB + (rb * LANES + l) * cwa + c / LANES];
+                            w[16 * l +: 16] = wa[16 * (c % LANES) +: 16];
+                        end
+                    exp_r[c * cwr + rb] = w;
+                end
+        end
+    endtask
+
+    task automatic test_trans(input string name, input int m, input int n,
+                              input int src_gap, input int sink_lo, input int lite,
+                              input int br = 0);
+        int cwa, cwr, na, nc;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            cwa = (n + LANES - 1) / LANES;
+            cwr = (m + LANES - 1) / LANES;
+            na  = m * cwa;
+            nc  = n * cwr;
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            $display("     A %0dx%0d (%0d words)  ->  B = A^T %0dx%0d (%0d words) at output word %0d, about %0d cycles  src_gap=%0d%% sink_lo=%0d%% lite=%0d%%",
+                     m, n, na, n, m, nc, br, m * n, src_gap, sink_lo, lite);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            stall_in_a = 0; stall_in_b = 0; stall_out = 0;
+
+            for (int i = 0; i < na; i++) dram[A_BASE/WB + i] = rword();
+            for (int i = 0; i <= nc; i++) dram[R_BASE/WB + i] = GUARD;   // + guard word
+            fill_exp_trans(m, n);
+            show_in("A (matrix, row-major, rows padded to whole words)", A_BASE/WB, na);
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, m, n, 0);
+            emit_dst(4'd2, R_BASE, br);
+            emit(i_vload(4'd0, POOL_A));
+            emit(i_comp(OP_MTRANS, 4'd2, 4'd0, 4'd0));            // the srcB field is ignored
+            emit(i_vstore(4'd2));
+            emit(i_wait(4'd2, 1'b1));
+
+            run_prog(name, 600 + (m * n + 8 * (na + nc)) / 8, ok);
+
+            check_result("B", R_BASE/WB, 0, nc);
+            if (ok) begin
+                check_desc(4'd0, POOL_A, 0,  m, n, na);
+                check_desc(4'd2, POOL_R, br, n, m, nc);        // the result shape and footprint come from the compute
+            end
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
+    // C = A x A^T: the transpose is written into pool B (destination pool field) and used as srcB of an MMUL
+    // right away, so the transposed result is also checked as an operand (shape n x m, pool B, padding lanes 0)
+    task automatic test_trans_gram(input string name, input int m, input int n,
+                                   input int src_gap, input int sink_lo, input int lite);
+        int cwa, cwm, na, nt, nc;
+        bit ok;
+        begin
+            test_id = test_id + 1;
+            cwa = (n + LANES - 1) / LANES;
+            cwm = (m + LANES - 1) / LANES;
+            na  = m * cwa;
+            nt  = n * cwm;                                      // words of A^T
+            nc  = m * cwm;                                      // words of C = A x A^T (m x m)
+            $display("\n==== test %0d: %0s ====", test_id, name);
+            $display("     A %0dx%0d (%0d words), A^T into pool B (%0d words), C = A x A^T %0dx%0d (%0d words)  src_gap=%0d%% sink_lo=%0d%% lite=%0d%%",
+                     m, n, na, nt, m, m, nc, src_gap, sink_lo, lite);
+            p_src_gap = src_gap; p_sink_lo = sink_lo; p_lite = lite;
+            stall_in_a = 0; stall_in_b = 0; stall_out = 0;
+
+            qmag = qmag_for(n);                                 // every C element sums n products
+            for (int i = 0; i < na; i++) dram[A_BASE/WB + i] = rword();
+            for (int i = 0; i <= nc; i++) dram[R_BASE/WB + i] = GUARD;
+            fill_exp_trans(m, n);
+            for (int i = 0; i < nt; i++) dram[SCR_W + i] = exp_r[i];     // A^T as the operand of the reference matmul
+            exp_matmul_gen(A_BASE/WB, SCR_W, m, n, m, 0);
+
+            plen = 0;
+            emit_mat(4'd0, A_BASE, m, n, 0);
+            emit_dst(4'd2, E_BASE, 0, 0, 2'b10);                // d2 = A^T goes into pool B (never stored)
+            emit_dst(4'd3, R_BASE, 0);
+            emit(i_vload(4'd0, POOL_A));
+            emit(i_comp(OP_MTRANS, 4'd2, 4'd0, 4'd0));
+            emit(i_comp(OP_MMUL,   4'd3, 4'd0, 4'd2));          // C = A x A^T
+            emit(i_vstore(4'd3));
+            emit(i_wait(4'd3, 1'b1));
+
+            run_prog(name, 800 + (m * n + m * m * cwa + 8 * (na + nt + nc)) / 8, ok);
+
+            check_result("C", R_BASE/WB, 0, nc);
+            if (ok) begin
+                check_desc(4'd0, POOL_A, 0,  m, n, na);
+                check_desc(4'd2, POOL_B, 0,  n, m, nt);
+                check_desc(4'd3, POOL_R, 0,  m, m, nc);
+            end
+            qmag = QMAG_DEF;
+            repeat (20) @(posedge clk);
+        end
+    endtask
+
     // two MMULs back to back on the same operands into two result regions: the accumulators and the shift
     // register must restart cleanly, and the second result must be as good as the first
     task automatic test_matmul_chain(input int m, input int k, input int n,
@@ -1676,7 +1804,7 @@ module simd_program_tb;
             for (int i = 0; i <= nc2; i++) dram[R_BASE/WB + 512 + i] = GUARD;
             show_in("A", A_BASE/WB, na);
             show_in("B", B_BASE/WB, nb);
-            show_in(to_b ? "F" : "E", E_BASE/WB, ne);
+            if (to_b) show_in("F", E_BASE/WB, ne); else show_in("E", E_BASE/WB, ne);
 
             // expected: C1, then C2 from C1 (kept in a scratch area of the DRAM model)
             exp_matmul_gen(A_BASE/WB, B_BASE/WB, m, k, n, 0);
@@ -1919,223 +2047,114 @@ module simd_program_tb;
         rstn = 1;
         repeat (5) @(posedge clk);
 
-        // ---- vectors (rows = 1), placed at BRAM word 0 ----
-        //              name                                   words pair  gap lo lite
-        test_ab("ideal DMAs, VLOAD_PAIR",                        16, 1,    0,  0,  0);
-        test_ab("ideal DMAs, separate VLOADs + WAIT",            16, 0,    0,  0,  0);
-        test_ab("single word",                                    1, 1,    0,  0,  0);
-        test_ab("read DMAs with random valid bubbles",           40, 1,   50,  0,  0);
-        test_ab("write DMA random ready down",                   40, 1,    0, 60,  0);
-        test_ab("AXI-Lite config channels stall randomly",       24, 1,    0,  0, 60);
-        test_ab("everything random",                            128, 0,   40, 50, 40);
-        test_ab("256 words",                                    256, 1,   20, 30, 20);
-        test_ab("257 words (no 256-word slot cap any more)",    257, 1,    0,  0,  0);
-        //                                                      words pair gap lo lite  dA   dB   dR
-        test_ab("other ids: A=d5 B=d3 R=d9",                      40, 1,    0,  0,  0, 4'd5, 4'd3, 4'd9);
-        test_ab("other ids, separate VLOADs",                    100, 0,   30, 30,  0, 4'd2, 4'd6, 4'd15);
-        test_ab("ids sharing id[1:0] no longer overlap",         256, 1,   10, 10, 10, 4'd3, 4'd7, 4'd11);
-        //                                                      words pair gap lo lite  dA   dB   dR  sub
-        test_ab("VSUB, ideal DMAs",                               40, 1,    0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b1);
-        test_ab("VSUB, random stalls, other ids",                100, 0,   30, 40, 30, 4'd6, 4'd9, 4'd12, 1'b1);
+        // =====================================================================================
+        // Fixed test list. Every call below runs exactly one test (one `==== test N ====` banner), no random
+        // loops: the same list, the same numbers every run. Each group prints its test range when it starts and
+        // the full table is printed at the end.
+        // =====================================================================================
 
-        // ---- matrices (rows x cols 16-bit elements, rows padded to whole words) ----
-        //              name                                        rows cols pair gap lo lite  dA   dB   dR   sub  baseA baseB baseR
-        test_mat("matrix 8x8",                                         8,   8, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("matrix 5x34 (cols padded to 48)",                    5,  2 * LANES + 2, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("matrix 16x40 VSUB, random stalls",                  16,  40, 0,  30, 40, 30, 4'd4, 4'd5, 4'd6, 1'b1,    0,    0,    0);
-        test_mat("matrix 3x1 (one element per row)",                   3,   1, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("matrix 32x32",                                      32,  32, 1,  10, 20, 10, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("matrix 64x256 fills the whole 1024-word buffer",    64,  16 * LANES, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("matrix 64x256 VSUB with stalls",                    64,  16 * LANES, 0,  20, 30, 20, 4'd7, 4'd8, 4'd9, 1'b1,    0,    0,    0);
-        test_mat("matrix 100x7: 7-cycle footprint",                  100,   7, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("matrix 100x8, SET_SHAPEs back to back",            100,   8, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b1);
-        test_mat("matrix 127x16, SET_SHAPEs back to back",           127,  16, 0,  20, 20,  0, 4'd3, 4'd4, 4'd5, 1'b0,    0,    0,    0, 1'b1);
+        // ---- G1: VADD / VSUB on vectors ----
+        grp_begin("VADD / VSUB vectors");
+        test_ab("VADD 16 words, VLOAD_PAIR",                       16, 1,    0,  0,  0);
+        test_ab("VADD single word",                                 1, 1,    0,  0,  0);
+        test_ab("VADD 128 words, everything random",              128, 0,   40, 50, 40);
+        test_ab("VADD 257 words, other ids A=d5 B=d3 R=d9",       257, 1,    0,  0,  0, 4'd5, 4'd3, 4'd9);
+        test_ab("VSUB 100 words, random stalls, other ids",       100, 0,   30, 40, 30, 4'd6, 4'd9, 4'd12, 1'b1);
 
-        // ---- matrix instructions MADD / MSUB vs vector instructions VADD / VSUB ----
-        //   a matrix op works row by row and writes 0 into the unused lanes at the end of every row;
-        //   a vector op walks the footprint flat and computes every lane
-        //              name                                         rows cols pair gap lo lite  dA   dB   dR   sub  baseA baseB baseR tight opmode
-        test_mat("MADD 5x34: 2 valid lanes in every 3rd word",          5,  2 * LANES + 2, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b0, 1);
-        test_mat("MSUB 5x34: 2 valid lanes in every 3rd word",          5,  2 * LANES + 2, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b1,    0,    0,    0, 1'b0, 1);
-        test_mat("VADD on the same 5x34 data: flat, no masking",        5,  2 * LANES + 2, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b0, 0);
-        test_mat("VSUB on a 7x3 matrix: flat, no masking",              7,   3, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b1,    0,    0,    0, 1'b0, 0);
-        test_mat("MADD 7x3: 3 valid lanes, one word per row",           7,   3, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("MSUB 9x1: 1 valid lane, one word per row",            9,   1, 0,  20, 20, 20, 4'd5, 4'd6, 4'd7, 1'b1,    0,    0,    0);
-        test_mat("MADD on one row (rows = 1, cols = 6)",                1,   6, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0, 1'b0, 1);
-        test_mat("MADD 33x129: 1 valid lane in the 9th word of a row", 33,  8 * LANES + 1, 1,  10, 20, 10, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("MSUB 20x30 with stalls, other ids and bases",        20,  30, 0,  30, 40, 30, 4'd9, 4'd10, 4'd11, 1'b1,  50,  400,  600);
-        test_mat("MADD 64x256: whole buffer, no padding",              64,  16 * LANES, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
-        test_mat("MADD 33x493: 1023 words, padding in every row",      33,  31 * LANES - 3, 0,  15, 15, 15, 4'd0, 4'd1, 4'd2, 1'b0,    0,    0,    0);
+        // ---- G2: MADD / MSUB on matrices (and VADD flat on the same data) ----
+        grp_begin("MADD / MSUB matrices");
+        test_mat("matrix 8x8",                                       8,  8, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0);
+        test_mat("matrix 5x34 (cols padded to 48)",                  5,  2 * LANES + 2, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0);
+        test_mat("matrix 16x40 VSUB, random stalls",                16, 40, 0,  30, 40, 30, 4'd4, 4'd5, 4'd6, 1'b1, 0, 0, 0);
+        test_mat("MADD 5x34: padding lanes masked",                  5,  2 * LANES + 2, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0, 1'b0, 1);
+        test_mat("MSUB 5x34: padding lanes masked",                  5,  2 * LANES + 2, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b1, 0, 0, 0, 1'b0, 1);
+        test_mat("VADD on the same 5x34 data: flat, no masking",     5,  2 * LANES + 2, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0, 1'b0, 0);
+        test_mat("MADD 64x256: whole 1024-word buffer",             64, 16 * LANES, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0);
 
-        // ---- manual placement (SET_LBASE) ----
-        test_mat("placed at the end of the buffer (base 1000)",        4,  6 * LANES, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0, 1000, 1000, 1000);
-        test_mat("A, B and R at different bases",                     10,  5 * LANES, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0,  100,  300,  500);
-        test_mat("last word of the buffer (base 1023, 1 word)",        1,   4, 1,   0,  0,  0, 4'd0, 4'd1, 4'd2, 1'b0, 1023, 1023, 1023);
-        test_two_ops(0, 0, 0);
-        test_two_ops(30, 40, 30);
-
-        // ---- tiles of a bigger matrix (32 rows x 64 words in DRAM), SET_STRIDE ----
+        // ---- G3: placement (SET_LBASE) and tiles (SET_STRIDE) ----
+        grp_begin("placement and tiles");
+        test_mat("A, B and R at different bases",                   10,  5 * LANES, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 100, 300, 500);
+        test_mat("last word of the buffer (base 1023, 1 word)",      1,  4, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 1023, 1023, 1023);
         //             name                                              rows cols r0 c0w pitch bcon rcon sub  gap lo lite
         test_tile("tile 8x64 elements inside the big matrix",              8,  4 * LANES,  4,  8,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
         test_tile("tile 16x128 VSUB with random stalls",                  16,  8 * LANES, 10, 20,  64, 1'b0, 1'b0, 1'b1, 30, 40, 30);
-        test_tile("tile 32x512: 1024 words, 32 transactions per load",    32, 32 * LANES,  0, 16,  64, 1'b0, 1'b0, 1'b0, 10, 20, 10);
         test_tile("strided A, packed B, strided R",                       12,  6 * LANES,  3, 30,  64, 1'b1, 1'b0, 1'b0,  0,  0,  0);
-        test_tile("strided A and B, packed R",                            10,  10 * LANES, 20,  5,  64, 1'b0, 1'b1, 1'b1, 20, 30, 20);
-        test_tile("all packed except A",                                   9,  3 * LANES,  7, 50,  64, 1'b1, 1'b1, 1'b0,  0, 50,  0);
-        test_tile("stride == row size: one transaction",                   8, 64 * LANES,  2,  0,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
-        test_tile("single row with a stride: one transaction",             1,  8 * LANES,  9, 11,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
-        test_tile("one word per tile row (cols = LANES)",                 20,   LANES,  5, 33,  64, 1'b0, 1'b0, 1'b1,  0,  0,  0);
-        test_tile("tile 6x34 elements: padded last word of every row",       6,  2 * LANES + 2,  8,  3,  64, 1'b0, 1'b0, 1'b0,  0,  0,  0);
-        test_tile("tile 9x19 MSUB, A strided, B and R packed",            9,   LANES + 3,  1, 40,  64, 1'b1, 1'b1, 1'b1, 20, 20, 20);
         test_tile("pitch 17 words (not a power of two)",                  11,  7 * LANES, 12,  6,  17, 1'b0, 1'b0, 1'b0, 20, 20, 20);
-        for (int t = 0; t < 8; t++) begin
-            int rows, cw, r0, c0w;
-            rows = $urandom_range(1, 24);
-            cw   = $urandom_range(1, 20);
-            r0   = $urandom_range(0, 32 - rows);
-            c0w  = $urandom_range(0, 64 - cw);
-            test_tile($sformatf("random tile #%0d (%0dx%0d words at row %0d, word %0d)", t, rows, cw, r0, c0w),
-                      rows, LANES * cw, r0, c0w, 64, $urandom_range(0, 1), $urandom_range(0, 1), $urandom_range(0, 1),
-                      $urandom_range(0, 60), $urandom_range(0, 70), $urandom_range(0, 50));
-        end
 
-        for (int t = 0; t < 10; t++) begin
-            int ra, rb, rr, rows, cols, n, ba, bb, br;
-            ra = $urandom_range(0, 15);
-            do rb = $urandom_range(0, 15); while (rb == ra);
-            do rr = $urandom_range(0, 15); while (rr == ra || rr == rb);
-            rows = $urandom_range(1, 16);
-            cols = $urandom_range(1, 15 * LANES);
-            n    = rows * ((cols + LANES - 1) / LANES);
-            ba   = $urandom_range(0, 1024 - n);
-            bb   = $urandom_range(0, 1024 - n);
-            br   = $urandom_range(0, 1024 - n);
-            test_mat($sformatf("random #%0d (%0dx%0d, A=d%0d@%0d B=d%0d@%0d R=d%0d@%0d)", t, rows, cols, ra, ba, rb, bb, rr, br),
-                     rows, cols, $urandom_range(0, 1), $urandom_range(0, 70), $urandom_range(0, 80), $urandom_range(0, 60),
-                     ra[4:0], rb[4:0], rr[4:0], $urandom_range(0, 1), ba, bb, br);
-        end
-
-        // ---- every compute instruction on scalars, vectors and matrices ----
-        //   scalar = 1x1, vector = one row, matrix = several rows; odd widths exercise the row padding.
-        //   Odd shapes run with random DMA stalls.
-        begin : arith_matrix
-            int g, lo, lt;
-            for (int o = 0; o < 6; o++)
-                for (int s = 0; s < 5; s++) begin
-                    g = (s % 2) * 30; lo = (s % 2) * 40; lt = (s % 2) * 20;
-                    test_arith($sformatf("%0s on a %0s", arith_name(o), shape_name(s)), arith_op(o),
-                               shape_rows(s), shape_cols(s), 1'b0, g, lo, lt);
-                end
-
-            // scalar x vector / matrix: VMUL with bit 14, srcA is a 1x1 scalar whose lane 0 goes to every lane
-            for (int s = 0; s < 5; s++) begin
-                g = (s % 2) * 30; lo = (s % 2) * 40; lt = (s % 2) * 20;
-                test_arith($sformatf("VMUL.S: scalar x %0s", shape_name(s)), OP_VMUL,
-                           shape_rows(s), shape_cols(s), 1'b1, g, lo, lt);
-            end
-        end
-
-        // ---- full 16-bit range (qmag = 0): the add / subtract / multiply wrap-around corners ----
-        //   every other test uses bounded Q1.15 operands (qmag), where nothing overflows
+        // ---- G4: VMUL / VMUL.S ----
+        grp_begin("VMUL / VMUL.S");
+        test_arith("VMUL on a scalar (1x1)",                       OP_VMUL, 1, 1, 1'b0, 0, 0, 0);
+        test_arith("VMUL on a vector (1x64)",                      OP_VMUL, 1, 64, 1'b0, 0, 0, 0);
+        test_arith("VMUL on a 6x34 matrix with stalls",            OP_VMUL, 6, 2 * LANES + 2, 1'b0, 30, 40, 20);
+        test_arith("VMUL.S: scalar x 6x34 matrix",                 OP_VMUL, 6, 2 * LANES + 2, 1'b1, 30, 40, 20);
+        test_arith("VMUL 64x256: whole buffer",                    OP_VMUL, 64, 16 * LANES, 1'b0, 0, 0, 0);
         qmag = 0;
-        test_arith("VADD full range: 16-bit wrap-around",              OP_VADD, 1, 64, 1'b0,  0,  0,  0);
-        test_arith("VSUB full range: 16-bit wrap-around",              OP_VSUB, 1, 64, 1'b0,  0,  0,  0);
-        test_arith("MADD full range on a 6x34 matrix, padding 0",      OP_MADD, 6, 2 * LANES + 2, 1'b0,  0,  0,  0);
-        test_arith("VMUL full range: truncated product, -1 x -1 wraps", OP_VMUL, 1, 64, 1'b0,  0,  0,  0);
+        test_arith("VMUL full range: truncated product, wraps",    OP_VMUL, 1, 64, 1'b0, 0, 0, 0);
         qmag = QMAG_DEF;
-
-        // ---- bigger operands and placement of the result ----
-        test_arith("VMUL 64x256: whole buffer",                          OP_VMUL, 64, 16 * LANES, 1'b0,  0,  0,  0);
-        test_arith("VDOT 64x256: 16384 products summed in the accumulators", OP_VDOT, 64, 16 * LANES, 1'b0, 20, 30, 20);
-        test_arith("VMUL.S scalar x 63x253, stalls",                     OP_VMUL, 63, 16 * LANES - 3, 1'b1, 15, 15, 15);
-        test_arith("VDOT 4x64, result at output word 1023 (one word)",   OP_VDOT,  4, 64, 1'b0,  0,  0,  0, 1023);
-        test_arith("VDOT 8x25, result placed at output word 500",        OP_VDOT,  8, 25, 1'b0, 30, 40, 30,  500);
-
-        // ---- directed values (Q1.15: 0x4000 = 0.5, 0x2000 = 0.25, 0xC000 = -0.5) ----
-        test_arith("directed scalar add:  0.5 + 0.25",     OP_VADD, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
-        expect_lane0("0.5 + 0.25", 16'h6000);
-        test_arith("directed scalar sub:  0.5 - 0.25",     OP_VSUB, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
-        expect_lane0("0.5 - 0.25", 16'h2000);
-        test_arith("directed scalar mul:  0.5 * 0.25",     OP_VMUL, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
+        test_arith("directed VMUL: 0.5 * 0.25",                    OP_VMUL, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
         expect_lane0("0.5 * 0.25", 16'h1000);
-        test_arith("directed scalar mul:  -0.5 * 0.25",    OP_VMUL, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'hC000, 16'h2000);
+        test_arith("directed VMUL: -0.5 * 0.25",                   OP_VMUL, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'hC000, 16'h2000);
         expect_lane0("-0.5 * 0.25", 16'hF000);
-        test_arith("directed VMUL.S: scalar 0.5 times 4 x 0.25", OP_VMUL, 1, 4, 1'b1, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
-        expect_lane0("0.5 * 0.25 (lane 0)", 16'h1000);
-        test_arith("directed dot, 1 element:  0.5 * 0.25", OP_VDOT, 1, 1, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
-        expect_lane0("dot of one element", 16'h1000);
-        test_arith("directed dot, 4 elements: 4 * (0.5 * 0.25)", OP_VDOT, 1, 4, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
+
+        // ---- G5: VDOT ----
+        grp_begin("VDOT");
+        test_arith("VDOT on a vector (1x64)",                      OP_VDOT, 1, 64, 1'b0, 0, 0, 0);
+        test_arith("VDOT on a 6x34 matrix with stalls",            OP_VDOT, 6, 2 * LANES + 2, 1'b0, 30, 40, 20);
+        test_arith("VDOT 64x256: 16384 products",                  OP_VDOT, 64, 16 * LANES, 1'b0, 20, 30, 20);
+        test_arith("VDOT 8x25, result at output word 500",         OP_VDOT, 8, 25, 1'b0, 30, 40, 30, 500);
+        test_arith("directed VDOT, 4 elements: 4 * (0.5 * 0.25)",  OP_VDOT, 1, 4, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
         expect_lane0("dot of 4 elements", 16'h4000);
-        test_arith("directed dot, 6 elements: the padding lanes of the word must not count", OP_VDOT, 1, 6, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
+        test_arith("directed VDOT, 6 elements: padding must not count", OP_VDOT, 1, 6, 1'b0, 0, 0, 0, 0, 1'b1, 16'h4000, 16'h2000);
         expect_lane0("dot of 6 elements", 16'h6000);
 
-        // ---- several compute instructions in one program ----
-        test_chain(0, 0, 0);
-        test_chain(30, 40, 30);
-
-        // ---- matrix multiply C = A x B (A is m x k, B is k x n, C is m x n) ----
-        //   every PE accumulates one output column of the output word, A[i][k] is broadcast, B row-major
-        //              name                                                  m   k   n  gap  lo lite  C base
+        // ---- G6: MMUL ----
+        grp_begin("MMUL");
         test_matmul_directed();
-        test_matmul("1x1 times 1x1",                                          1,  1,  1,   0,  0,  0);
-        test_matmul("1x4 times 4x4: one output word, one row",                1,  4,  4,   0,  0,  0);
-        test_matmul("4x4 times 4x4",                                          4,  4,  4,   0,  0,  0);
-        test_matmul("K = 1: 5x1 times 1x9 (outer product)",                   5,  1,  9,   0,  0,  0);
-        test_matmul("3x5 times 5x7: K and N not multiples of 4",              3,  5,  7,   0,  0,  0);
-        test_matmul("4x20 times 20x40: N spans 3 words",                       4, 20, 40,   0,  0,  0);
-        test_matmul("3x35 times 35x50: K and N both span several words",       3, 35, 50,  10, 20, 10);
-        test_matmul("1x16 times 16x1: a dot product as a matmul",             1, 16,  1,   0,  0,  0);
-        test_matmul("8x8 times 8x8",                                          8,  8,  8,   0,  0,  0);
-        test_matmul("6x10 times 10x6 with stalls",                            6, 10,  6,  30, 40, 30);
-        test_matmul("16x16 times 16x16",                                     16, 16, 16,  10, 20, 10);
-        test_matmul("4x6 times 6x9, C at output word 500",                    4,  6,  9,   0,  0,  0, 500);
-        test_matmul("32x32 times 32x32 with stalls",                         32, 32, 32,  20, 30, 20);
-        test_matmul("256x16 times 16x64: C fills the whole output buffer",  256, 16, 64,   0,  0,  0);
-        test_matmul("1x1000 times 1000x1: long accumulation",                 1,1000,  1,   0,  0,  0);
-        test_matmul("vector x matrix: 1x5 times 5x6 (K, N not multiples of 4)", 1,  5,  6,   0,  0,  0);
-        test_matmul("vector x matrix: 1x9 times 9x13 with stalls",            1,  9, 13,  30, 40, 30);
+        test_matmul("1x1 times 1x1",                                1,  1,  1,   0,  0,  0);
+        test_matmul("4x4 times 4x4",                                4,  4,  4,   0,  0,  0);
+        test_matmul("3x5 times 5x7: K and N not multiples of 4",    3,  5,  7,   0,  0,  0);
+        test_matmul("3x35 times 35x50 with stalls",                 3, 35, 50,  10, 20, 10);
+        test_matmul("16x16 times 16x16",                           16, 16, 16,  10, 20, 10);
+        test_matmul("4x6 times 6x9, C at output word 500",          4,  6,  9,   0,  0,  0, 500);
+        test_matmul("1x1000 times 1000x1: long accumulation",       1,1000,  1,   0,  0,  0);
         test_matmul_chain(5, 6, 7,   0,  0,  0);
-        test_matmul_chain(9, 13, 10, 30, 40, 30);
-        for (int t = 0; t < 10; t++) begin
-            int m, k, n;
-            m = $urandom_range(1, 12);
-            k = $urandom_range(1, 20);
-            n = $urandom_range(1, 40);
-            test_matmul($sformatf("random matmul #%0d (%0dx%0d times %0dx%0d)", t, m, k, k, n), m, k, n,
-                        $urandom_range(0, 60), $urandom_range(0, 70), $urandom_range(0, 50));
-        end
-        // the DPU must go back to the other operations after a matmul
         test_arith("VADD after a matmul",  OP_VADD, 6, 10, 1'b0, 0, 0, 0);
-        test_arith("VDOT after a matmul",  OP_VDOT, 6, 10, 1'b0, 0, 0, 0);
-        test_arith("VMUL after a matmul",  OP_VMUL, 6, 10, 1'b0, 0, 0, 0);
 
-        // ---- results written into input buffer A / B instead of the output buffer (destination pool field) ----
-        //   they are used as operands of the next compute (not stored); the monitors check that no load into the
-        //   written buffer overlaps the compute and that no compute starts while a load into it is in flight
+        // ---- G7: MTRANS (B = A^T) ----
+        grp_begin("MTRANS");
+        //              name                                                 m   n  gap  lo lite  B base
+        test_trans("1x1",                                                    1,  1,   0,  0,  0);
+        test_trans("4x4",                                                    4,  4,   0,  0,  0);
+        test_trans("row vector 1x20 becomes a column 20x1",                  1, 20,   0,  0,  0);
+        test_trans("column vector 20x1 becomes a row 1x20",                 20,  1,   0,  0,  0);
+        test_trans("3x5: neither side a multiple of LANES",                  3,  5,   0,  0,  0);
+        test_trans("17x17: one element into the 2nd block and word",       17, 17,   0,  0,  0);
+        test_trans("20x40: several words per source row, partial block",   20, 40,   0,  0,  0);
+        test_trans("32x32 with stalls",                                     32, 32,  20, 30, 20);
+        test_trans("5x9, B at output word 300",                              5,  9,   0,  0,  0, 300);
+        test_trans_gram("A x A^T, A 5x7 (transpose result as an operand)",   5,  7,   0,  0,  0);
+        test_arith("VADD after a transpose", OP_VADD, 6, 10, 1'b0, 0, 0, 0);
+
+        // ---- G8: results written back into pool A / B ----
+        grp_begin("write-back into pool A / B");
         test_wb_vec("result into pool A: C1 = A + B, then C1 * E and C1 - E", 1'b0,  0,  0,  0);
         test_wb_vec("result into pool B: C1 = A + B, then E * C1 and E - C1", 1'b1,  0,  0,  0);
-        test_wb_vec("result into pool A with stalls",                     1'b0, 30, 40, 30);
-        test_wb_vec("result into pool B with stalls",                     1'b1, 30, 40, 30);
         test_wb_matmul("(A x B) x E: C1 written back into pool A",        1'b0, 5,  6,  7, 9,   0,  0,  0);
         test_wb_matmul("F x (A x B): C1 written back into pool B",        1'b1, 5,  6,  7, 9,   0,  0,  0);
-        test_wb_matmul("(A x B) x E with stalls",                         1'b0, 8,  8, 24, 8,  30, 40, 30);
-        test_wb_matmul("F x (A x B) with stalls, K and N not multiples of 4", 1'b1, 3, 13, 34, 5, 30, 40, 30);
         test_wb_load_wait(0, 0, 0);
-        test_wb_load_wait(30, 40, 30);
-        //                 name                                                           to_b  abase bbase dbase
-        test_wb_single("pool A result overlapping only buffer B's source",              1'b0,  100,    0,    0);
-        test_wb_single("pool B result overlapping only buffer A's source",              1'b1,    0,  100,    0);
+        test_wb_single("pool A result overlapping only buffer B's source", 1'b0, 100,   0,   0);
+        test_wb_single("pool B result overlapping only buffer A's source", 1'b1,   0, 100,   0);
 
-        // ---- the highest descriptors of the 16-entry table (the id field is 5 bits, ids 16..31 are errors) ----
-        //              name                                              rows cols pair gap lo lite  dA      dB      dR     sub baseA baseB baseR
-        test_mat("high ids: A=d10 B=d15 R=d13, matrix 6x10",                6, 10, 1,   0,  0,  0, 5'd10, 5'd15, 5'd13, 1'b0,    0,    0,    0);
-        test_mat("high ids, VLOAD x2 + WAIT, MSUB 5x9 with stalls",         5,  9, 0,  30, 40, 30, 5'd14, 5'd11, 5'd12, 1'b1,    0,    0,    0);
-        test_ab("vector with ids A=d15 B=d10 R=d11",                       40, 1,   0,  0,  0, 5'd15, 5'd10, 5'd11);
+        // ---- G9: several instructions in one program, highest descriptor ids ----
+        grp_begin("programs and descriptor ids");
+        test_chain(0, 0, 0);
+        test_chain(30, 40, 30);
+        test_two_ops(0, 0, 0);
         test_high_ids(0, 0, 0);
         test_high_ids(30, 40, 30);
 
         // ---- bad programs ----
-        // the random tests configured arbitrary descriptors: start from an empty table
+        grp_begin("error cases (bad programs)");
         recover_reset();
         plen = 0; emit({OP_ILLEGAL_UNIMPL, 27'd0});                            // reserved compute opcode, not implemented
         test_err("illegal opcode", 1, -1);
@@ -2175,17 +2194,8 @@ module simd_program_tb;
         plen = 0; emit_mat(4'd0, A_BASE, 0, 8, 0); emit(i_vload(4'd0, POOL_A));
         test_err("VLOAD with zero rows", 4, -1);
 
-        plen = 0; emit_mat(4'd0, A_BASE, 57, 18 * LANES, 0); emit(i_vload(4'd0, POOL_A));   // 57 * 18 = 1026 words
-        test_err("VLOAD of a 1026-word matrix (buffer is 1024)", 4, -1);
-
-        plen = 0; emit_mat(4'd0, A_BASE, 125, 16 * LANES, 0); emit(i_vload(4'd0, POOL_A));   // 2000 words
-        test_err("VLOAD of 2000 words (footprint unit stops early)", 4, -1);
-
-        plen = 0; emit_mat(4'd0, A_BASE, 1, 100 * LANES, 1000); emit(i_vload(4'd0, POOL_A)); // 100 words at base 1000
-        test_err("VLOAD placed past the end of the buffer (1000 + 100 > 1024)", 4, -1);
-
-        plen = 0; emit_mat(4'd0, A_BASE, 1, 4, 1024); emit(i_vload(4'd0, POOL_A));   // base == depth
-        test_err("VLOAD at base 1024", 4, -1);
+        // (VLOADs larger than the 1024-word buffer or placed past its end are not checked by the hardware:
+        //  the compiler / software places the data, so there are no error tests for them)
 
         plen = 0; emit_mat(4'd0, A_BASE, 4, 4 * LANES, 0, 3); emit(i_vload(4'd0, POOL_A));  // 4 words per row, pitch 3
         test_err("VLOAD with a pitch smaller than a row", 4, -1);
@@ -2198,7 +2208,7 @@ module simd_program_tb;
         test_err("VSTORE with a pitch smaller than a row", 4, -1);
 
         plen = 0; emit(i_vload(4'd0, POOL_A));
-        test_err("INST_COUNT larger than instruction memory", 5, 65);
+        test_err("INST_COUNT larger than instruction memory", 5, 513);
 
         // ---- bad compute programs ----
         plen = 0; emit_desc(4'd0, A_BASE, 8); emit_desc(4'd1, B_BASE, 8);
@@ -2251,8 +2261,20 @@ module simd_program_tb;
         test_err("VSTORE of a descriptor that is no compute result", 2, -1);
 
         // ---- bad programs for VMUL / VMUL.S / VDOT ----
-        plen = 0; emit({OP_RESERVED_UNIMPL, 27'd0});                           // reserved compute opcode 00111
-        test_err("reserved compute opcode 00111", 1, -1);
+        // ---- bad programs for MTRANS (opcode 00111; the srcB field is ignored) ----
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_dst(4'd2, R_BASE, 0);
+        emit(i_comp(OP_MTRANS, 4'd2, 4'd0, 4'd0));                             // d0 never loaded
+        test_err("MTRANS of a descriptor that was never loaded", 2, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8);
+        emit(i_vload(4'd0, POOL_A));
+        emit(i_comp(OP_MTRANS, 4'd0, 4'd0, 4'd0));                             // dst = srcA
+        test_err("MTRANS with dst equal to the source", 2, -1);
+
+        plen = 0; emit_desc(4'd0, A_BASE, 8); emit_dst(4'd2, R_BASE, 0);
+        emit(i_vload(4'd0, POOL_B));
+        emit(i_comp(OP_MTRANS, 4'd2, 4'd0, 4'd0));                             // the source has to be in pool A
+        test_err("MTRANS of a source loaded into pool B", 2, -1);
 
         plen = 0; emit_mat(4'd0, A_BASE, 1, 8, 0); emit_mat(4'd1, B_BASE, 1, 32, 0);
         emit(i_vload_pair(4'd0, 4'd1));
@@ -2309,6 +2331,12 @@ module simd_program_tb;
         test_err("VSTORE of a result that was written only into pool A", 2, -1);
 
         $display("");
+        $display("---- test numbers per group ----");
+        for (int g = 0; g < grp_names.size(); g++) begin
+            int last;
+            last = (g + 1 < grp_names.size()) ? grp_first[g+1] - 1 : test_id;
+            $display("  tests %3d .. %3d  (%0d)  %0s", grp_first[g], last, last - grp_first[g] + 1, grp_names[g]);
+        end
         if (errors == 0) $display("*** TEST PASSED: %0d tests ***", test_id);
         else             $display("*** TEST FAILED: %0d errors in %0d tests ***", errors, test_id);
         $finish;

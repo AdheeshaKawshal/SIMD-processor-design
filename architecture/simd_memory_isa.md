@@ -6,7 +6,7 @@
 
 | Range | Class |
 |---|---|
-| `00000`–`01101` | Compute (`00000` VADD, `00001` VSUB, `00010` MADD, `00011` MSUB, `00100` MMUL, `00101` VMUL (`VMUL.S` with bit 11), `00110` VDOT implemented) |
+| `00000`–`01101` | Compute (`00000` VADD, `00001` VSUB, `00010` MADD, `00011` MSUB, `00100` MMUL, `00101` VMUL (`VMUL.S` with bit 11), `00110` VDOT, `00111` MTRANS implemented) |
 | `10000`–`10110` | Descriptor config (`10000` `10001` `10010` `10011` `10100` implemented) |
 | `11000`–`11101` | Load / store |
 | `11110` | Control: `JUMP` |
@@ -124,6 +124,7 @@ Three operands, RISC-V style. All three are descriptor ids (vector / matrix regi
 | MMUL | `00100` | R | A | B | 0 |
 | VMUL | `00101` | R | A | B | `[11]` = srcA is a scalar (`VMUL.S`), `[10:0]` = 0 |
 | VDOT | `00110` | R | A | B | 0 |
+| MTRANS | `00111` | R | A | unused | 0 |
 
 All elements are **signed 16-bit**. For the multiplying instructions (`VMUL`, `VDOT`) the product of two elements is 32 bits wide, and the result is narrowed once, at the end, by **adding 0.5 and dropping the low bits** (round half up): `((value + RND) >>> FRAC_BITS)[15:0]`, with `RND = 1 << (FRAC_BITS-1)` when `ROUND_EN = 1` (default) and 0 otherwise. `FRAC_BITS` is the number of fraction bits n of the Qm.n format (m = 16 - n) and is a DPU / wrapper parameter (default 15 = Q1.15; 8 = Q8.8; 0 = plain integers, no rounding). The accumulators are 48 bits (`ACC_W = 3 * LANE_W`), so sums of products keep every bit until this final narrowing. There is no saturation: a result outside the 16-bit range wraps, like `VADD` / `VSUB`.
 
@@ -135,6 +136,8 @@ All elements are **signed 16-bit**. For the multiplying instructions (`VMUL`, `V
 
 `MMUL d2, d0, d1` is the matrix product `d2 = d0 x d1`: `d0` (pool A) is M x K, `d1` (pool B) is K x N and `d2` becomes M x N (`cols(d0)` must equal `rows(d1)`, else `ERR_BOUNDS`). Both matrices are row-major with rows padded to whole words, as for every descriptor. Processing element `p` computes output column `LANES*j + p` of word `j` of an output row: in every step all PEs multiply the **same** element `A[i][k]` with their own lane of the B word `(k, j)`, which holds `B[k][LANES*j .. LANES*j+LANES-1]` (no transpose is needed), and add it to their accumulator. The A element comes from a shift register in the DPU: an A word is loaded every `LANES` steps and shifts one lane per step, so the element in lane 0 is always the one needed. After `K` steps the accumulators of all PEs are one result word, each lane narrowed like the dot product (`((acc + RND) >>> FRAC_BITS)[15:0]`); the padding columns of the last word of a C row are 0. The result is written packed row-major at `dst`'s `lbase` (`M * ceil(N/LANES)` words) and one MAC per PE and cycle gives `M * ceil(N/LANES) * K` cycles. Before the run the AGU's shift-and-add footprint unit computes `dst`'s footprint (the descriptor is `shape_busy` for about `log2(M)` cycles), then the DFU checks that it fits at `dst`'s `lbase` (`ERR_BOUNDS` otherwise). A and B must each fit their buffer entirely (tiling over K is not supported: the compute cannot read a partial result back); tiling over M and N is done by the program with `SET_STRIDE`.
 
+`MTRANS d2, d0` is the transpose `d2 = d0^T`: `d0` (pool A) is M x N and `d2` becomes N x M, one result row per source column, rows padded to whole words with 0 in the padding lanes. The srcB field is ignored. The DPU gathers one element per cycle: for every result word the DFU reads the A word of `LANES` consecutive source rows (one word per cycle, the address advancing by the words per row) and the DPU keeps lane `column mod LANES` of each in the next lane of its output register (source rows past the last row give 0), so a result word takes `LANES` cycles and the whole run about `M * N` cycles. The source must be `ready` (no early start, like `MMUL`). The footprint of `d2` (`N * ceil(M/LANES)` words) is computed by the AGU's footprint unit before the run, as for `MMUL`, and the result may go to the output buffer or into pool A / B through the destination pool field of `d2`; the program keeps it apart from the source region.
+
 **Scalars** are 1 x 1 descriptors: one element in lane 0 of a 64-bit word, the other lanes are padding (their value is ignored). Scalar `+`, `-`, `*` are `VADD`, `VSUB`, `VMUL` with two 1 x 1 operands.
 
 | Operation | Instruction |
@@ -144,6 +147,7 @@ All elements are **signed 16-bit**. For the multiplying instructions (`VMUL`, `V
 | scalar `*` vector / matrix | `VMUL.S` (bit 11, scalar in srcA) |
 | dot product | `VDOT` |
 | matrix `x` matrix | `MMUL` |
+| transpose | `MTRANS` |
 | scalar `+` / `-` / `*` scalar | `VADD` / `VSUB` / `VMUL` on 1 x 1 descriptors |
 
 **Destination pool, a field of the `dst` descriptor** set by bits `[17:16]` of `SET_LBASE` (so where a result goes is defined with the other descriptor fields, not in the compute instruction; `SET_LBASE d, base, pool`): `00` = the result goes to the output buffer (the default, `VSTORE` reads it there), `01` = it is written into input buffer A **instead of** the output buffer, `10` = into input buffer B instead, `11` raises `ERR_ILLEGAL_OP` at the `SET_LBASE`. The field stays in the descriptor like `lbase` does, so every `SET_LBASE` on a result descriptor should give it. With `01` / `10` the words go to `dst`'s `lbase` of that input buffer and `dst` becomes a pool-A / pool-B descriptor, so the next compute can use it directly as `srcA` (pool A) or `srcB` (pool B) without a trip through DRAM (e.g. `(A x B) x E` or `F x (A x B)`); the next compute waits until it is `ready`. Such a result is not in the output buffer, so it **cannot be stored**: `VSTORE` of it raises `ERR_DESC`. A result that must reach DRAM has to be the output of a compute with destination `00`. Rules:

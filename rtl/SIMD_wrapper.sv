@@ -26,7 +26,7 @@ module SIMD_wrapper #(
     parameter C_S_AXI_DATA_WIDTH = 32,
     parameter C_M_AXI_ADDR_WIDTH = 32,
     parameter C_M_AXI_DATA_WIDTH = 32,
-    parameter INSTRUCTION_COUNT  = 32,  // instruction slots (max 512, window is 2 KB)
+    parameter INSTRUCTION_COUNT  = 512, // instruction slots: the instruction BRAM (blk_mem_gen_3) is 512 deep, window is 2 KB
     parameter MEM_ADDR_WIDTH     = 10,  // input_buffer/output_buffer depth = 2**MEM_ADDR_WIDTH words
     parameter LANE_W             = 16,  // element width
     parameter CORE_WIDTH         = 256, // BRAM word width; LANES = CORE_WIDTH / LANE_W processing elements (16 for 256 / 16)
@@ -186,6 +186,7 @@ module SIMD_wrapper #(
     wire                        in_a_xfer_done;      // input buffer A filled
     wire                        in_b_xfer_done;    // input buffer B filled
     wire                        out_xfer_done;
+    wire [WORDS_W-1:0]          in_a_loaded, in_b_loaded;   // words written into input buffer A / B since its load was issued
     wire                        compute_busy, compute_done, compute_start;   // from the DFU
 
 
@@ -239,6 +240,7 @@ module SIMD_wrapper #(
     wire [2:0]             dpu_op;
     wire                   dpu_first, dpu_last, dpu_a_load, dpu_bcast_a;
     wire [LANES-1:0]       dpu_mask;
+    wire [((LANES > 1) ? $clog2(LANES) : 1)-1:0] dpu_sel;   // transpose: lane of the A word taken by the DPU
     wire                   wait_ready, wait_pending, wait_busy;
     wire                   st_go;
 
@@ -644,11 +646,15 @@ module SIMD_wrapper #(
         .in_a_xfer_base   (cha_base),
         .in_a_xfer_start  (in_a_xfer_start),
         .in_a_xfer_done   (in_a_xfer_done),
+        .in_a_clr         (go_a),
+        .in_a_loaded      (in_a_loaded),
 
         .in_b_xfer_len   (chb_words),
         .in_b_xfer_base  (chb_base),
         .in_b_xfer_start (in_b_xfer_start),
         .in_b_xfer_done  (in_b_xfer_done),
+        .in_b_clr        (go_b),
+        .in_b_loaded     (in_b_loaded),
 
         .out_xfer_len   (st_words),
         .out_xfer_base  (st_base),
@@ -722,6 +728,8 @@ module SIMD_wrapper #(
         .su_busy        (cfg_busy),
         .cha_busy       (cha_busy),
         .chb_busy       (chb_busy),
+        .a_wr_cnt       (in_a_loaded),
+        .b_wr_cnt       (in_b_loaded),
 
         .sz_go          (sz_go),
         .sz_dst         (sz_dst),
@@ -748,6 +756,7 @@ module SIMD_wrapper #(
         .dpu_a_load     (dpu_a_load),
         .dpu_bcast_a    (dpu_bcast_a),
         .dpu_mask       (dpu_mask),
+        .dpu_sel        (dpu_sel),
         .dpu_out_valid  (core_out_we)
     );
 
@@ -772,6 +781,7 @@ module SIMD_wrapper #(
         .in_a_load (dpu_a_load),
         .in_bcast_a (dpu_bcast_a),
         .in_mask   (dpu_mask),
+        .in_sel    (dpu_sel),
         .a         (core_in_a_data),
         .b         (core_in_b_data),
 

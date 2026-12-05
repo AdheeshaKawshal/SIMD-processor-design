@@ -26,6 +26,21 @@
 //     processing elements; in the last word of a row only the lanes that belong to a column are
 //     valid (cols need not be a multiple of LANES) and the padding lanes are written as 0.
 //
+// Transpose (MTRANS dst, srcA): dst = srcA^T, a cols x rows matrix (one result row per source column), srcA in
+// pool A, no srcB. One result word of LANES elements takes LANES cycles: the DFU reads the A word of source rows
+// rb * LANES + 0 .. LANES - 1 (one per cycle, address += words per row) and the DPU keeps lane `sel` = column mod
+// LANES of each word (dpu_sel) in the next lane of its output register (gather); source rows past the last row
+// are masked to 0. Loops: for each column c, for each block rb of LANES rows, for each row r in the block.
+// The result words are written in order from dst's base. One element per cycle, no acceleration. The source
+// must be `ready` (no streaming start), the footprint (cols x ceil(rows / LANES) words) is sized by the AGU
+// like a matmul result. The result may go into the output buffer or into pool A / B (dst's SET_LBASE pool);
+// the software keeps it apart from the source region.
+//
+// Streaming start: a vector / element-wise matrix op (not matmul) may start while srcA / srcB are still being
+// loaded. The walk then issues a read address only when that word is already in the BRAM (a_wr_cnt / b_wr_cnt
+// from memory_design count the words written since the load was issued); otherwise it stalls with a bubble.
+// A source that is a compute result still running, and the operands of a matmul, must be `ready`.
+//
 // Request checks (the decoder holds the request until ack or fail):
 //   fail ERR_DESC    srcA / srcB not valid, never loaded, in the wrong pool
 //                    (srcA must be pool A, srcB pool B), or dst equals a source
@@ -35,10 +50,11 @@
 //   stall            a descriptor's footprint is still being computed, a source load is
 //                    still in flight, dst is loading / being stored, or a previous compute is running
 //
-// Pipeline (BRAM read latency 1, DPU latency 1):
+// Pipeline (BRAM read latency 1, DPU latency 2: input register stage + output register):
 //   cycle t   : rd_a_addr / rd_b_addr present word i
-//   cycle t+1 : BRAM data valid, dpu_in_valid
-//   cycle t+2 : DPU result valid, wr_addr = word i's destination (core_out_we = DPU out_valid)
+//   cycle t+1 : BRAM data valid, dpu_in_valid (the DPU registers the data and the control)
+//   cycle t+2 : the registered word is in the PEs / gather mux
+//   cycle t+3 : DPU result valid, wr_addr = word i's destination (core_out_we = DPU out_valid)
 // `done` pulses in the cycle of the last write.
 //
 // Dot product (VDOT): the walk is the row-by-row walk, so the padding lanes at the end of a row
@@ -131,6 +147,8 @@ module DFU #(
     input  logic                        su_busy,         // the AGU's footprint unit is running
     input  logic                        cha_busy,        // a load into pool A is in flight (the DMA owns its write port)
     input  logic                        chb_busy,        // a load into pool B is in flight
+    input  logic [WORDS_W-1:0]          a_wr_cnt,        // words written into input buffer A since its load was issued
+    input  logic [WORDS_W-1:0]          b_wr_cnt,        // same for input buffer B
 
     // ---------------- to AGU ----------------
     output logic                        sz_go,           // matmul: compute dst's footprint (sz_rows x sz_cols)
@@ -160,6 +178,7 @@ module DFU #(
     output logic                        dpu_a_load,      // matmul: the A word on the DPU input starts a new A word
     output logic                        dpu_bcast_a,     // scalar srcA: lane 0 of the A word goes to every PE
     output logic [LANES-1:0]            dpu_mask,        // valid lanes of the word at the DPU inputs
+    output logic [((LANES > 1) ? $clog2(LANES) : 1)-1:0] dpu_sel,   // transpose: lane of the A word that is taken
     input  logic                        dpu_out_valid    // the DPU presents a result (dot product scalar / matmul word)
 );
 
@@ -168,6 +187,7 @@ module DFU #(
     localparam [1:0] POOL_B      = 2'b01;
     localparam [2:0] OP_DOT      = 3'd2;     // keep in sync with DPU.sv (OP_MAC)
     localparam [2:0] OP_MATMUL   = 3'd4;     // keep in sync with DPU.sv
+    localparam [2:0] OP_TRANS    = 3'd5;     // keep in sync with DPU.sv (OP_GATHER)
     localparam [2:0] ERR_DESC    = 3'd2;
     localparam [2:0] ERR_BOUNDS  = 3'd4;
 
@@ -201,21 +221,21 @@ module DFU #(
     // ------------------------------------------------------------------
     // Request check
     // ------------------------------------------------------------------
+    wire is_dot = (comp_op == OP_DOT);
+    wire is_mm  = (comp_op == OP_MATMUL);
+    wire is_tr  = (comp_op == OP_TRANS);          // transpose: srcA only, no srcB
+    wire needs_size = is_mm || is_tr;             // the result footprint is computed by the AGU before the run
+
     // a footprint that is still being computed: wait, the values are not final
-    wire shape_wait = la_sbusy || lb_sbusy || ld_sbusy;
+    wire shape_wait = la_sbusy || (!is_tr && lb_sbusy) || ld_sbusy;
 
     // a source is usable when it is loaded, on its way, or the result of a compute that is still running
     // (a result written back into pool A / B); the run then starts once it is `ready`
     wire a_loaded = la_ready || la_pending || la_computing;
     wire b_loaded = lb_ready || lb_pending || lb_computing;
 
-    wire err_desc   = !la_valid || !lb_valid
-                   || (la_pool != POOL_A) || (lb_pool != POOL_B)
-                   || !a_loaded || !b_loaded
-                   || (comp_dst == comp_a) || (comp_dst == comp_b);
-
-    wire is_dot = (comp_op == OP_DOT);
-    wire is_mm  = (comp_op == OP_MATMUL);
+    wire err_desc   = !la_valid || (la_pool != POOL_A) || !a_loaded || (comp_dst == comp_a)
+                   || (!is_tr && (!lb_valid || (lb_pool != POOL_B) || !b_loaded || (comp_dst == comp_b)));
 
     // ---- control FSM ----
     //   S_IDLE   no run; a request is accepted here (vector / dot ops go straight to S_RUN)
@@ -231,22 +251,23 @@ module DFU #(
     logic [2:0] state;
 
     wire sized_q = (state == S_READY);           // matmul: dst's footprint is known (ld_words)
-    wire issuing = (state == S_RUN);             // read addresses are being generated
     assign busy  = (state == S_RUN) || (state == S_DRAIN);
 
     // the result has the shape of the operands (a dot product: one element, 1 word; a matmul: M x N)
     // words of the vector / matrix operand: srcA, or srcB when srcA is the scalar
     wire [WORDS_W-1:0] mat_words = comp_sa ? lb_words : la_words;
-    wire [WORDS_W-1:0] res_words = is_mm  ? ld_words :
-                                   is_dot ? {{(WORDS_W-1){1'b0}}, 1'b1} : mat_words;
+    wire [WORDS_W-1:0] res_words = needs_size ? ld_words :
+                                   is_dot     ? {{(WORDS_W-1){1'b0}}, 1'b1} : mat_words;
 
-    // shapes: matmul needs K = cols(A) = rows(B); a scalar srcA must be 1 x 1; otherwise both shapes are equal
-    wire        shape_bad  = is_mm   ? (la_cols != lb_rows) :
+    // shapes: matmul needs K = cols(A) = rows(B); a scalar srcA must be 1 x 1; a transpose has no second operand;
+    // otherwise both shapes are equal
+    wire        shape_bad  = is_tr   ? 1'b0 :
+                             is_mm   ? (la_cols != lb_rows) :
                              comp_sa ? ((la_rows != 11'd1) || (la_cols != 11'd1))
                                      : ((la_rows != lb_rows) || (la_cols != lb_cols) || (la_words != lb_words));
     wire        pre_bounds = shape_bad || (mat_words == '0) || (is_mm && (lb_words == '0));
-    wire        size_bad   = (ld_words == '0);                                  // matmul, once sized
-    wire        err_bounds = pre_bounds || (is_mm && sized_q && size_bad);
+    wire        size_bad   = (ld_words == '0);                                  // matmul / transpose, once sized
+    wire        err_bounds = pre_bounds || (needs_size && sized_q && size_bad);
 
     assign comp_fail      = comp_req && !shape_wait && (err_desc || err_bounds);
     assign comp_fail_code = err_desc ? ERR_DESC : ERR_BOUNDS;
@@ -255,22 +276,28 @@ module DFU #(
     // the DPU takes over the write port of input buffer A / B for the whole run: the load channel of that
     // buffer must be finished first (the AGU holds back new loads into it while the run lasts)
     wire dpool_busy  = ((ld_dpool == DST_A) && cha_busy) || ((ld_dpool == DST_B) && chb_busy);
-    wire ready_to_go = la_ready && lb_ready && !ld_pending && !ld_busy && !dpool_busy
-                       && (is_mm ? (state == S_READY) : (state == S_IDLE));
+    // streaming start: a vector / matrix element-wise op may start while a source is still loading (the walk
+    // then follows the words already written, see `issuing`). A result that is still being computed, and
+    // every operand of a matmul and the source of a transpose, must be fully ready.
+    wire a_src_ok    = la_ready || (!needs_size && la_pending && !la_computing);
+    wire b_src_ok    = is_tr || lb_ready || (!is_mm && lb_pending && !lb_computing);
+    wire ready_to_go = a_src_ok && b_src_ok && !ld_pending && !ld_busy && !dpool_busy
+                       && (needs_size ? (state == S_READY) : (state == S_IDLE));
     assign comp_ack = comp_req && !shape_wait && !err_desc && !err_bounds && ready_to_go;
 
     // matmul sizing request: once the request is valid and dst is idle, one pulse to the AGU
-    wire size_go = comp_req && is_mm && (state == S_IDLE) && !shape_wait && !err_desc && !pre_bounds
+    // (a transpose sizes cols x rows: the result has one row per source column)
+    wire size_go = comp_req && needs_size && (state == S_IDLE) && !shape_wait && !err_desc && !pre_bounds
                    && !ld_pending && !ld_busy && !su_busy;
     assign sz_go     = size_go;
     assign sz_dst    = comp_dst;
-    assign sz_rows   = la_rows;
-    assign sz_cols   = lb_cols;
+    assign sz_rows   = is_tr ? la_cols : la_rows;
+    assign sz_cols   = is_tr ? la_rows : lb_cols;
 
     assign go       = comp_ack;
     assign go_dst   = comp_dst;
-    assign go_rows  = is_dot ? 11'd1 : (comp_sa ? lb_rows : la_rows);
-    assign go_cols  = is_dot ? 11'd1 : ((is_mm || comp_sa) ? lb_cols : la_cols);
+    assign go_rows  = is_dot ? 11'd1 : (is_tr ? la_cols : (comp_sa ? lb_rows : la_rows));
+    assign go_cols  = is_dot ? 11'd1 : (is_tr ? la_rows : ((is_mm || comp_sa) ? lb_cols : la_cols));
     assign go_words = res_words;
 
     // ------------------------------------------------------------------
@@ -281,7 +308,9 @@ module DFU #(
     logic [WORDS_W-1:0]        cw_q;                    // words per row of this run
     logic [LANES-1:0]          last_mask_q;             // valid lanes of the last word of a row
     logic [MEM_ADDR_WIDTH-1:0] a_addr_q, b_addr_q, d_addr_q;
+    logic [MEM_ADDR_WIDTH-1:0] a_base_q;                // first word of srcA of the current run
     logic [MEM_ADDR_WIDTH-1:0] b_base, d_base;          // first word of srcB / dst of the current run
+    logic                      a_chase_q, b_chase_q;    // the source was still loading at the start: follow a_wr_cnt / b_wr_cnt
     logic [2:0]                op_q;
     logic                      dot_q;                   // this run is a dot product
     logic                      sa_q;                    // this run has a scalar srcA
@@ -301,21 +330,43 @@ module DFU #(
     logic [MEM_ADDR_WIDTH-1:0] mm_a_row;                // first A word of the current output row
     logic [MEM_ADDR_WIDTH-1:0] mm_b_col;                // first B word of the current output column group
     logic [MEM_ADDR_WIDTH-1:0] mm_wr_q;                 // C word written when the DPU presents its next result
-    logic                      mm_fin2, mm_fin3;        // the last C word, delayed to the cycle it is written
+    logic                      mm_fin2, mm_fin3, mm_fin4;        // the last C word, delayed to the cycle it is written
+
+    // transpose loop state (c = output row = source column, rb = block of LANES source rows, r = row in the block;
+    // the A word of source row rb * LANES + r, element c is read, lane c mod LANES is picked by the DPU)
+    logic                      tr_q;                    // this run is a transpose
+    logic [10:0]               tr_c_rem;                // output rows still to do, current one included
+    logic [10:0]               tr_rb_rem;               // row blocks still to do in the current output row
+    logic [10:0]               tr_nb;                   // row blocks per output row = ceil(rows / LANES)
+    logic [LN_W:0]             tr_lastn;                // valid source rows in the last block (1 .. LANES)
+    logic [LN_W-1:0]           tr_sel;                  // lane taken from the A words of the current output row
+    logic [MEM_ADDR_WIDTH-1:0] tr_colw;                 // word of the source row 0 that holds the current column
+    logic [MEM_ADDR_WIDTH-1:0] tr_blk;                  // that word in the first row of the current block
 
     logic                      s1_valid, s1_last, s1_first;   // data valid at the DPU inputs
     logic                      s1_aload, s1_final;
+    logic [LN_W-1:0]           s1_sel;
     logic [LANES-1:0]          s1_mask;
     logic [MEM_ADDR_WIDTH-1:0] s1_addr;
-    logic                      s2_valid, s2_last;       // result valid at the DPU output
+    logic                      s2_valid, s2_last;       // word in the DPU's PEs (after its input register)
     logic [MEM_ADDR_WIDTH-1:0] s2_addr;
+    logic                      s3_valid, s3_last;       // result valid at the DPU output
+    logic [MEM_ADDR_WIDTH-1:0] s3_addr;
+
+    // a read address is issued only when its word is already in the BRAM (a source that was ready at the
+    // start is always available). Stalling just holds the address registers and sends a bubble down the pipeline.
+    wire [MEM_ADDR_WIDTH-1:0] a_off   = a_addr_q - a_base_q;
+    wire [MEM_ADDR_WIDTH-1:0] b_off   = b_addr_q - b_base;
+    wire                      avail_a = !a_chase_q || ({1'b0, a_off} < a_wr_cnt);
+    wire                      avail_b = !b_chase_q || ({1'b0, b_off} < b_wr_cnt);
+    wire issuing = (state == S_RUN) && avail_a && avail_b;     // read addresses are being generated
 
     assign rd_a_addr    = a_addr_q;
     assign rd_b_addr    = b_addr_q;
     // dot product: the single scalar is written at dst's base when the DPU has reduced the PEs;
     // matmul: one C word per finished output, in row-major order
-    assign wr_addr      = mm_q  ? mm_wr_q :
-                          dot_q ? d_base  : s2_addr;
+    assign wr_addr      = (mm_q || tr_q) ? mm_wr_q :
+                          dot_q          ? d_base  : s3_addr;
     assign dpu_in_valid = s1_valid;
     assign dpu_first    = s1_first;
     assign dpu_last     = s1_last;
@@ -324,9 +375,13 @@ module DFU #(
     // the DPU owns that input buffer's write port from the start of the run until its last write (`done`)
     assign wr_pool      = busy ? dpool_q : 2'b00;
     assign dpu_mask     = s1_mask;
+    assign dpu_sel      = s1_sel;
     assign dpu_op       = op_q;
-    assign done         = mm_q  ? (dpu_out_valid && mm_fin3) :
-                          dot_q ? dpu_out_valid : (s2_valid && s2_last);
+    // the DPU has an input register stage: matmul: the result word appears 3 cycles after the last step (fin4);
+    // transpose: 2 cycles after it (fin3)
+    assign done         = mm_q  ? (dpu_out_valid && mm_fin4) :
+                          tr_q  ? (dpu_out_valid && mm_fin3) :
+                          dot_q ? dpu_out_valid : (s3_valid && s3_last);
     assign done_dst     = dst_q;
 
     // words per row of A (and of the operands of the other ops), of B, and the valid lanes of their last words
@@ -343,6 +398,23 @@ module DFU #(
     wire mm_last_i   = (mm_i_rem == 11'd1);
     wire mm_ln_end   = (mm_ln == LANES - 1);
 
+    wire tr_last_rb  = (tr_rb_rem == 11'd1);
+    wire tr_last_c   = (tr_c_rem == 11'd1);
+    wire tr_sel_end  = (tr_sel == LANES - 1);
+    // a source row past the last row of the matrix (padding of the last block) gives 0
+    wire tr_row_ok   = !(tr_last_rb && ({1'b0, mm_ln} >= tr_lastn));
+    // address step from one block of LANES source rows to the next: LANES * words per row
+    wire [MEM_ADDR_WIDTH-1:0] tr_blk_step = mm_cwa[MEM_ADDR_WIDTH-1:0] << LANES_LOG2;
+
+    // valid source rows in the last block of a matrix with `rows` rows: rows mod LANES, LANES if it is 0
+    function automatic [LN_W:0] lastn_of(input [10:0] rows);
+        logic [LN_W:0] nv;
+        begin
+            nv       = {1'b0, rows[LN_W-1:0]};
+            lastn_of = (nv == 0) ? ({{LN_W{1'b0}}, 1'b1} << LANES_LOG2) : nv;      // LANES (a power of two)
+        end
+    endfunction
+
     always_ff @(posedge clk) begin
         if (!rst_n || flags_clr) begin
             state    <= S_IDLE;
@@ -354,8 +426,11 @@ module DFU #(
             a_addr_q <= '0;
             b_addr_q <= '0;
             d_addr_q <= '0;
+            a_base_q <= '0;
             b_base   <= '0;
             d_base   <= '0;
+            a_chase_q <= 1'b0;
+            b_chase_q <= 1'b0;
             op_q     <= '0;
             dot_q    <= 1'b0;
             sa_q     <= 1'b0;
@@ -376,6 +451,16 @@ module DFU #(
             mm_wr_q  <= '0;
             mm_fin2  <= 1'b0;
             mm_fin3  <= 1'b0;
+            mm_fin4  <= 1'b0;
+            tr_q     <= 1'b0;
+            tr_c_rem <= '0;
+            tr_rb_rem <= '0;
+            tr_nb    <= '0;
+            tr_lastn <= '0;
+            tr_sel   <= '0;
+            tr_colw  <= '0;
+            tr_blk   <= '0;
+            s1_sel   <= '0;
             s1_valid <= 1'b0;
             s1_last  <= 1'b0;
             s1_first <= 1'b0;
@@ -385,6 +470,9 @@ module DFU #(
             s2_valid <= 1'b0;
             s2_last  <= 1'b0;
             s2_addr  <= '0;
+            s3_valid <= 1'b0;
+            s3_last  <= 1'b0;
+            s3_addr  <= '0;
         end else begin
             // ---- control FSM (S_IDLE / S_READY -> S_RUN is the `go` branch below, S_RUN -> S_DRAIN at the last step) ----
             case (state)
@@ -399,7 +487,14 @@ module DFU #(
             s1_valid <= issuing;
             s1_first <= issuing && first_pend;
             s1_aload <= issuing && mm_q && (mm_ln == '0);
-            if (mm_q) begin
+            s1_sel   <= tr_sel;
+            if (tr_q) begin
+                // transpose: a word of LANES elements is complete at the last row of a block; the mask is 1 bit
+                // (valid source row), the DPU takes lane s1_sel of the A word
+                s1_last  <= issuing && mm_ln_end;
+                s1_final <= issuing && mm_ln_end && tr_last_rb && tr_last_c;
+                s1_mask  <= {LANES{tr_row_ok}};
+            end else if (mm_q) begin
                 s1_last  <= issuing && mm_last_k;
                 s1_final <= issuing && mm_last_k && mm_last_j && mm_last_i;
                 s1_mask  <= (issuing && mm_last_j) ? mm_cmask : {LANES{1'b1}};
@@ -415,7 +510,11 @@ module DFU #(
             s2_addr  <= s1_addr;
             mm_fin2  <= s1_final;
             mm_fin3  <= mm_fin2;
-            if (mm_q && dpu_out_valid) mm_wr_q <= mm_wr_q + 1'b1;
+            mm_fin4  <= mm_fin3;
+            s3_valid <= s2_valid;
+            s3_last  <= s2_last;
+            s3_addr  <= s2_addr;
+            if ((mm_q || tr_q) && dpu_out_valid) mm_wr_q <= mm_wr_q + 1'b1;
 
             if (go) begin
                 state    <= S_RUN;
@@ -427,8 +526,11 @@ module DFU #(
                 a_addr_q <= la_base;
                 b_addr_q <= lb_base;
                 d_addr_q <= ld_lbase[MEM_ADDR_WIDTH-1:0];
+                a_base_q <= la_base;
                 b_base   <= lb_base;
                 d_base   <= ld_lbase[MEM_ADDR_WIDTH-1:0];
+                a_chase_q <= !la_ready;
+                b_chase_q <= !lb_ready && !is_tr;                // a transpose does not read B
                 op_q     <= comp_op;
                 dot_q    <= is_dot;
                 sa_q     <= comp_sa;
@@ -448,8 +550,47 @@ module DFU #(
                 mm_a_row <= la_base;
                 mm_b_col <= lb_base;
                 mm_wr_q  <= ld_lbase[MEM_ADDR_WIDTH-1:0];
+                // transpose loops: la_cols output rows, ceil(rows / LANES) blocks per row, LANES source rows per block
+                tr_q      <= is_tr;
+                tr_c_rem  <= la_cols;
+                tr_nb     <= cw_of(la_rows);
+                tr_rb_rem <= cw_of(la_rows);
+                tr_lastn  <= lastn_of(la_rows);
+                tr_sel    <= '0;
+                tr_colw   <= la_base;
+                tr_blk    <= la_base;
             end else if (issuing) begin
-                if (mm_q) begin
+                if (tr_q) begin
+                    if (!mm_ln_end) begin
+                        mm_ln    <= mm_ln + 1'b1;                       // next source row of the block
+                        a_addr_q <= a_addr_q + mm_cwa[MEM_ADDR_WIDTH-1:0];
+                    end else begin
+                        // an output word is complete: start the next one
+                        mm_ln      <= '0;
+                        first_pend <= 1'b1;
+                        if (!tr_last_rb) begin
+                            tr_rb_rem <= tr_rb_rem - 11'd1;             // next block of source rows, same column
+                            tr_blk    <= tr_blk + tr_blk_step;
+                            a_addr_q  <= tr_blk + tr_blk_step;
+                        end else begin
+                            tr_rb_rem <= tr_nb;                         // next output row = next source column
+                            if (!tr_last_c) begin
+                                tr_c_rem <= tr_c_rem - 11'd1;
+                                tr_sel   <= tr_sel + 1'b1;              // wraps at LANES: the next word of the row
+                                if (tr_sel_end) begin
+                                    tr_colw  <= tr_colw + 1'b1;
+                                    tr_blk   <= tr_colw + 1'b1;
+                                    a_addr_q <= tr_colw + 1'b1;
+                                end else begin
+                                    tr_blk   <= tr_colw;
+                                    a_addr_q <= tr_colw;
+                                end
+                            end else begin
+                                state <= S_DRAIN;
+                            end
+                        end
+                    end
+                end else if (mm_q) begin
                     if (!mm_last_k) begin
                         // next accumulation step: next B row, next lane of the A word
                         mm_k_rem <= mm_k_rem - 11'd1;

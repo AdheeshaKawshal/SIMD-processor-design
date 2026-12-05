@@ -26,22 +26,6 @@
 //        POOL_A      (00) -> channel A : read DMA 0 -> input_buffer A
 //        POOL_B      (01) -> channel B : read DMA 1 -> input_buffer B
 //        POOL_RESULT (10) -> channel S : output_buffer -> write DMA
-//  * Placement is the programmer's: a descriptor occupies [lbase, lbase + words) of the buffer of its
-//    pool. The hardware does not check that the region fits the buffer or that regions do not overlap:
-//    the software has to place the data (and WAIT before a region is reused).
-//  * Tiles: with a stride the descriptor is a tile of a bigger DRAM matrix. A load / store is then
-//    sequenced row by row: one DMA transaction of cols_words words per tile row, the DRAM address
-//    advancing by the pitch (an add, no multiply) and the BRAM address by cols_words, so the tile
-//    is packed in the BRAM. Without a stride (0, or stride == cols_words, or a single row) the
-//    whole footprint moves in one transaction. A row starts only when the previous one is complete.
-//  * Issue engine: the decoder presents one request (VLOAD / VLOAD_PAIR / VSTORE)
-//    and holds it until `issue_ack` (accepted this cycle) or `issue_fail`
-//    (bad descriptor, zero size or bad stride). A request is accepted only when every
-//    channel it needs is free; VLOAD_PAIR starts channel A and B in the same cycle.
-//  * On accept, the descriptor's DRAM base, word count and BRAM base are latched per
-//    channel, so the cfg masters see stable values during the transfer, and a one-cycle
-//    start pulse is generated for the channel.
-//  * The DFU reads srcA / srcB / dst directly from desc_table and reports compute start / done to it.
 //////////////////////////////////////////////////////////////////////////////////
 module AGU #(
     parameter ADDR_WIDTH     = 32,   // DRAM address width

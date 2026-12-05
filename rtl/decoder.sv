@@ -26,7 +26,7 @@ module decoder #(
     output logic  [2:0]             err_code,
     output logic [CNT_W-1:0]        pc_out,
 
-    // ---------------- instruction memory (combinational read) ----------------
+    // ---------------- instruction memory (BRAM: instr_data is valid one cycle after instr_addr) ----------------
     output logic [PC_W-1:0]          instr_addr,
     input  logic [31:0]              instr_data,
 
@@ -53,7 +53,7 @@ module decoder #(
 
     // ---------------- DFU: compute request ----------------
     output logic                    comp_req,      // held until comp_ack or comp_fail
-    output logic [2:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product, 3 = multiply, 4 = matrix multiply
+    output logic [2:0]               comp_op,       // 0 = add, 1 = subtract, 2 = dot product, 3 = multiply, 4 = matrix multiply, 5 = transpose
     output logic                    comp_mat,      // 0 = vector op (flat), 1 = matrix op / dot product (row by row)
     output logic                    comp_sa,       // VMUL with bit 14: srcA is a 1 x 1 scalar, broadcast to every lane
     output logic [TAB_ID_W-1:0]      comp_dst,
@@ -80,6 +80,7 @@ module decoder #(
     localparam [4:0] OP_MMUL        = 5'b00100;   // dst = srcA x srcB, matrix multiply (A is M x K, B is K x N)
     localparam [4:0] OP_VMUL        = 5'b00101;   // dst = srcA * srcB, element by element (vector, flat)
     localparam [4:0] OP_VDOT        = 5'b00110;   // dst = sum(srcA * srcB), one signed 16-bit scalar
+    localparam [4:0] OP_MTRANS      = 5'b00111;   // dst = srcA transposed (cols x rows); the srcB field is unused
     localparam [4:0] OP_SET_DDR_HI  = 5'b10000;
     localparam [4:0] OP_SET_DDR_LO  = 5'b10001;
     localparam [4:0] OP_SET_LBASE   = 5'b10010;
@@ -104,16 +105,17 @@ module decoder #(
     localparam [2:0] ERR_BOUNDS     = 3'd4;   // zero or too large transfer
     localparam [2:0] ERR_OVERRUN    = 3'd5;   // inst_count above instruction memory size
 
-    localparam [2:0] S_IDLE  = 3'd0,
-                     S_FETCH = 3'd1,
-                     S_EXEC  = 3'd2,
-                     S_ISSUE = 3'd3,
-                     S_WAIT  = 3'd4,
-                     S_DRAIN = 3'd5,
-                     S_COMP  = 3'd6,
-                     S_SYNC  = 3'd7;     // JUMP with the wait bit: drained, waiting for the PS trigger
+    localparam [3:0] S_IDLE   = 4'd0,
+                     S_FETCH  = 4'd1,    // pc is presented to the instruction BRAM
+                     S_EXEC   = 4'd2,
+                     S_ISSUE  = 4'd3,
+                     S_WAIT   = 4'd4,
+                     S_DRAIN  = 4'd5,
+                     S_COMP   = 4'd6,
+                     S_SYNC   = 4'd7,    // JUMP with the wait bit: drained, waiting for the PS trigger
+                     S_FETCHW = 4'd8;    // the BRAM has one cycle of read latency: instr_data is valid in this state
 
-    logic [2:0]       state;
+    logic [3:0]       state;
     logic [CNT_W-1:0] pc;
     logic [31:0]      ir;
     logic             go_pend;           // PS trigger received, not yet consumed by a JUMP
@@ -164,9 +166,11 @@ module decoder #(
     wire is_dot     = (opcode == OP_VDOT);
     wire is_vmul    = (opcode == OP_VMUL);
     wire is_mmul    = (opcode == OP_MMUL);
-    assign comp_op  = is_dot  ? 3'd2 :
-                      is_vmul ? 3'd3 :
-                      is_mmul ? 3'd4 : {2'b00, opcode[0]};
+    wire is_mtrans  = (opcode == OP_MTRANS);               // transpose: srcA only, the srcB field is ignored
+    assign comp_op  = is_dot    ? 3'd2 :
+                      is_vmul   ? 3'd3 :
+                      is_mmul   ? 3'd4 :
+                      is_mtrans ? 3'd5 : {2'b00, opcode[0]};
     assign comp_mat = is_dot ? 1'b1 : opcode[1];
     assign comp_sa  = is_vmul && ir[F2 - 2 * DESC_ID_W];   // VMUL flag [11] (the bit under srcB): scalar x vector / matrix (srcA is the scalar)
     // SET_LBASE bits [17:16]: where a compute writes this descriptor's result: 00 output buffer, 01 pool A,
@@ -176,14 +180,14 @@ module decoder #(
 
     // a descriptor id beyond the table (fewer descriptors than the id field can name) is an error, never an alias
     wire is_comp    = (opcode == OP_VADD) || (opcode == OP_VSUB) || (opcode == OP_MADD) || (opcode == OP_MSUB)
-                   || is_mmul || is_vmul || is_dot;
+                   || is_mmul || is_vmul || is_dot || is_mtrans;
     wire one_id_op  = is_set || (opcode == OP_VLOAD) || (opcode == OP_VSTORE) || (opcode == OP_WAIT);
     wire hi_1       = |(id_1 >> TAB_ID_W);
     wire hi_2       = |(id_2 >> TAB_ID_W);
     wire hi_3       = |(id_3 >> TAB_ID_W);
     wire id_bad     = (one_id_op && hi_1)
                    || ((opcode == OP_VLOAD_PAIR) && (hi_1 || hi_2))
-                   || (is_comp && (hi_1 || hi_2 || hi_3));
+                   || (is_comp && (hi_1 || hi_2 || (hi_3 && !is_mtrans)));      // a transpose has no srcB
 
     wire last_instr = (pc + 1'b1 == inst_count);
 
@@ -198,7 +202,7 @@ module decoder #(
     logic       jmp;          // JUMP taken: pc = target
     logic       fail;
     logic [2:0] fail_code;
-    logic [2:0] next_state;
+    logic [3:0] next_state;
 
     always_comb begin
         cfg_we     = 1'b0;
@@ -215,7 +219,8 @@ module decoder #(
             fail_code = ERR_DMA;
         end else begin
             case (state)
-                S_FETCH: next_state = S_EXEC;
+                S_FETCH:  next_state = S_FETCHW;
+                S_FETCHW: next_state = S_EXEC;
 
                 S_EXEC: begin
                     if (id_bad) begin                                        // descriptor id beyond the table
@@ -241,7 +246,8 @@ module decoder #(
                             OP_MSUB,
                             OP_MMUL,
                             OP_VMUL,
-                            OP_VDOT:   next_state = S_COMP;
+                            OP_VDOT,
+                            OP_MTRANS: next_state = S_COMP;
                             OP_WAIT:   next_state = S_WAIT;
                             OP_JUMP: begin
                                 if (jump_bad) begin                              // target outside the program
@@ -333,7 +339,13 @@ module decoder #(
                     end
                 end
 
+                // the instruction memory is a BRAM (1 cycle read latency): pc is presented in S_FETCH,
+                // the instruction is on instr_data in S_FETCHW
                 S_FETCH: begin
+                    state <= S_FETCHW;
+                end
+
+                S_FETCHW: begin
                     ir    <= instr_data;
                     state <= S_EXEC;
                 end

@@ -83,6 +83,7 @@
 #define MMUL            0x04u           /* matrix multiply C = A x B (A is M x K, B is K x N, C is M x N) */
 #define VMUL            0x05u           /* element-wise product in Q1.15: (a * b) >> 15, 16 bits kept */
 #define VDOT            0x06u           /* dot product: one 16-bit result in lane 0 of the result word */
+#define MTRANS          0x07u           /* dst = srcA transposed (cols x rows), srcA in pool A, the srcB field is unused */
 #define VLOAD           0x18u
 #define SET_DDR_HI      0x10u
 #define SET_DDR_LO      0x11u
@@ -723,6 +724,58 @@ static void mmul_case(const char *name, int m, int k, int n)
     print_matrix("exp", "Expected C = A x B", e, m, n, pb);
     int bad = compare16(r, e, m * pb) + guard_bad(r, m * pb);
     case_result(name, bad, m * pb);
+}
+
+/* B = A^T for a random m x n matrix: B is n x m, its rows are padded to whole words, the padding is 0 */
+static void trans_case(const char *name, int m, int n)
+{
+    volatile u16 *a = (u16 *)X_A;
+    volatile u16 *r = (u16 *)X_R1;
+    static u16 e[48 * 48];
+    int pa = PITCH(n);                      /* source row pitch */
+    int pr = PITCH(m);                      /* result row pitch */
+
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < pa; j++) a[i * pa + j] = (j < n) ? rnd16() : 0x5555;
+    for (int i = 0; i < n * pr + 4; i++) r[i] = 0xBEEF;
+    Xil_DCacheFlushRange(X_A, m * pa * 2);
+    Xil_DCacheFlushRange(X_R1, (n * pr + 4) * 2);
+    for (int c = 0; c < n; c++)
+        for (int j = 0; j < pr; j++) e[c * pr + j] = (j < m) ? a[j * pa + c] : 0;
+
+    xil_printf("\r\n  ---- %s ----\r\n", name);
+
+    glen = 0;
+    p_mat(0, X_A, m, n, 0);
+    p_dst(2, X_R1, 0, 0);
+    emit(VLOAD_D(0, 0));                    /* d0 -> pool A */
+    emit(COMP(MTRANS, 2, 0, 0));
+    emit(STORE(2));
+    emit(WAIT_IDLE(2));
+    print_matrix("in", "Input A", a, m, n, pa);
+    if (run_case(name)) return;
+
+    Xil_DCacheInvalidateRange(X_R1, (n * pr + 4) * 2);
+    print_matrix("hw", "Output B = A^T (hardware)", r, n, m, pr);
+    print_matrix("exp", "Expected B = A^T", e, n, m, pr);
+    int bad = compare16(r, e, n * pr) + guard_bad(r, n * pr);
+    case_result(name, bad, n * pr);
+}
+
+/* ================================================================== 8b. MTRANS */
+static void test_transpose(void)
+{
+    banner("TEST 8b: transpose  MTRANS  (B = A^T, one element per cycle, padding of B must be 0)");
+    trans_case("1x1", 1, 1);
+    trans_case("4x4", 4, 4);
+    trans_case("row vector 1x20 -> column 20x1", 1, 20);
+    trans_case("column vector 20x1 -> row 1x20", 20, 1);
+    trans_case("3x5 (neither a multiple of 16)", 3, 5);
+    trans_case("16x16 (exactly one block and one word)", 16, 16);
+    trans_case("17x17 (one element into the 2nd block and word)", 17, 17);
+    trans_case("20x40 (several blocks, the last one partial)", 20, 40);
+    trans_case("40x20", 40, 20);
+    trans_case("32x32", 32, 32);
 }
 
 /* ================================================================== 4. VSUB */
@@ -1429,6 +1482,7 @@ int main(void)
     test_vmul_s();
     test_vdot();
     test_mmul();
+    test_transpose();
     test_writeback();
     test_high_ids();
     test_errors();

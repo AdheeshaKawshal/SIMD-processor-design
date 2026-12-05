@@ -42,6 +42,7 @@
 #define SIMD_OP_MMUL         0x04u      /* C = A x B (A is M x K, B is K x N) */
 #define SIMD_OP_VMUL         0x05u      /* element-wise Q1.15 product (a * b) >> 15 */
 #define SIMD_OP_VDOT         0x06u      /* dot product, one 16-bit result in lane 0 */
+#define SIMD_OP_MTRANS       0x07u      /* D = A transposed; one source. Needs a bitstream with transpose */
 #define SIMD_OP_VLOAD        0x18u
 #define SIMD_OP_SET_DDR_HI   0x10u
 #define SIMD_OP_SET_DDR_LO   0x11u
@@ -124,6 +125,8 @@ int simd_gen_vadd(simd_prog_t *p, u32 a, u32 b, u32 r, u32 n);                 /
 int simd_gen_vsub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 n);
 int simd_gen_madd(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols);
 int simd_gen_msub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols);
+/* R = A transposed: A is rows x cols, R is cols x rows. Descriptors: d0 = A, d2 = R. */
+int simd_gen_transpose(simd_prog_t *p, u32 a, u32 r, u32 rows, u32 cols);
 
 /* ---------------------------------------------------------------- layer 4: helpers */
 u32  simd_pitch(u32 cols);                       /* padded row length in elements */
@@ -143,5 +146,6 @@ int simd_vmul(const u16 *a, const u16 *b, u16 *r, u32 n);                 /* ele
 int simd_vmuls(const u16 *s, const u16 *b, u16 *r, u32 n);                /* s[0] x b; s holds 16 elements */
 int simd_vdot(const u16 *a, const u16 *b, u16 *r, u32 n);                 /* r[0] = dot product; r holds 16 */
 int simd_mmul(const u16 *a, const u16 *b, u16 *r, u32 m, u32 k, u32 n);   /* (m x k) x (k x n), rows padded */
+int simd_mtrans(const u16 *a, u16 *r, u32 rows, u32 cols);                /* r (cols x rows) = a transposed */
 
 #endif /* ACCEL_H */

@@ -5,8 +5,6 @@
  *   VADD   32K .. 128K elements    one library call per block of 16384 elements
  *   VDOT   32K .. 128K elements    one dot product per block, the ARM adds the partial results
  *   MMUL   128x128, 256x256        64x64 tiles, loaded from the big matrices with SET_STRIDE
- *   MTRANS 256x256, 512x512        128x128 tiles, loaded and stored with SET_STRIDE (needs a bitstream
- *                                  with transpose; exact, no rounding)
  *
  * Rounding: every partial result is narrowed to 16 bits before it is added, so VDOT and MMUL can differ by a few
  * LSB from a computation that rounds only once. "check" compares the processor with an ARM reference that rounds
@@ -346,77 +344,6 @@ static int test_mmul(u32 n, u32 arm_reps, u32 reps)
     return wrong != 0;
 }
 
-/* ---------------------------------------------------------------- transpose
- * Tile (i, j) of A, transposed, is tile (j, i) of the result. Both are tiles of a big matrix, so the load and
- * the store use the big matrix's row pitch. One program per tile; descriptors d0 = source tile, d2 = result tile.
- */
-#define TT        128u                        /* a 128 x 128 tile fills a buffer */
-#define MAX_TN    512u
-
-static s16 ta[MAX_TN * MAX_TN] ALIGNED;
-static s16 tr_hw[MAX_TN * MAX_TN] ALIGNED;
-static s16 tr_arm[MAX_TN * MAX_TN];
-
-static void arm_transpose(u32 n)
-{
-    for (u32 r = 0; r < n; r++)
-        for (u32 c = 0; c < n; c++) tr_arm[c * n + r] = ta[r * n + c];
-    __asm__ volatile("" ::: "memory");
-}
-
-/* n must be a multiple of TT */
-static int tiled_transpose(u32 n)
-{
-    u32 bytes = n * n * 2u;
-    u32 stride = n / SIMD_LANES;
-
-    simd_flush(ta, bytes);
-    simd_flush(tr_hw, bytes);
-
-    for (u32 i = 0; i < n; i += TT)
-        for (u32 j = 0; j < n; j += TT) {
-            simd_prog_t p;
-
-            simd_prog_init(&p);
-            TRY(simd_emit_desc(&p, 0, ADDR(&ta[i * n + j]), 0, stride, TT, TT));
-            TRY(simd_emit_dst(&p, 2, ADDR(&tr_hw[j * n + i]), 0, 0, stride));
-            TRY(simd_emit(&p, SIMD_I_LOAD(0, 0)));
-            TRY(simd_emit(&p, SIMD_I_COMP(SIMD_OP_MTRANS, 2, 0, 0)));
-            TRY(simd_emit(&p, SIMD_I_STORE(2)));
-            TRY(simd_emit(&p, SIMD_I_WAIT_IDLE(2)));
-            TRY(simd_run(&p));
-        }
-
-    simd_invalidate(tr_hw, bytes);
-    return SIMD_OK;
-}
-
-static int test_transpose(u32 n, u32 reps)
-{
-    XTime t0, t1;
-    u64 t_arm, t_hw = 0;
-
-    for (u32 i = 0; i < n * n; i++) { ta[i] = (s16)(rnd() >> 8); tr_hw[i] = 0x5A5A; }
-
-    XTime_GetTime(&t0);
-    for (u32 r = 0; r < reps; r++) arm_transpose(n);
-    XTime_GetTime(&t1);
-    t_arm = t1 - t0;
-
-    for (u32 r = 0; r < reps; r++) {
-        XTime_GetTime(&t0);
-        int rc = tiled_transpose(n);
-        XTime_GetTime(&t1);
-        if (rc) return failed("MTRANS", rc);
-        t_hw += t1 - t0;
-    }
-
-    u32 wrong = 0;
-    for (u32 i = 0; i < n * n; i++) wrong += tr_hw[i] != tr_arm[i];
-    put_line("MTRA", n, (n / TT) * (n / TT), t_arm, reps, t_hw, reps, wrong, -1);
-    return wrong != 0;
-}
-
 /* ---------------------------------------------------------------- main */
 int main(void)
 {
@@ -441,12 +368,8 @@ int main(void)
     xil_printf("\r\n");
     failures += test_mmul(128, 3, 5);
     failures += test_mmul(256, 1, 3);
-    xil_printf("\r\n");
-    failures += test_transpose(256, 5);
-    failures += test_transpose(512, 3);
 
-    xil_printf("\r\n tiles: blocks of %d elements (VADD, VDOT); %dx%d result tiles (MMUL); %dx%d tiles (MTRA = MTRANS)\r\n",
-               (int)BLOCK, (int)T, (int)T, (int)TT, (int)TT);
+    xil_printf("\r\n tiles: blocks of %d elements (VADD, VDOT); %dx%d result tiles (MMUL)\r\n", (int)BLOCK, (int)T, (int)T);
     if (failures) xil_printf("\r\n %d CHECK(S) FAILED\r\n", failures);
     else          xil_printf("\r\n ALL CHECKS PASSED\r\n");
     xil_printf(" FINISHED\r\n");

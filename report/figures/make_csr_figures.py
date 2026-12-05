@@ -26,7 +26,7 @@ def page_architecture():
         (640, 100, 290, 56, "PROC_CTRL  0x80  (write)\nSTART, GO, CLR_ERR", OPC, 13),
         (640, 168, 290, 52, "PROC_INST_COUNT  0x88  (read/write)", VAL, 13),
         (640, 232, 290, 70, "PROC_STATUS  0x84\nPROC_PC  0x8C\nPROC_ERR_CODE  0x90   (read only)", VAL, 13),
-        (620, 390, 330, 80, "Instruction memory  32 x 32 bit\n0x800 - 0x87C", DSC, 14),
+        (620, 390, 330, 80, "Instruction memory  block RAM 512 x 32 bit\n0x800 - 0xFFC", DSC, 14),
         (1100, 100, 170, 202, "Instruction\ndecoder", HDR, 14),
     ]
     arrows = [  # points, arrow at the start too
@@ -83,7 +83,7 @@ def page_registers():
          [(31, 10, "reserved (0)", RSV, 624), (9, 0, "program counter", DSC, 400)]),
         ("PROC_ERR_CODE", "0x90   read only",
          [(31, 3, "reserved (0)", RSV, 724), (2, 0, "error code", DSC, 300)]),
-        ("Instruction memory", "0x800 + 4i   read/write", one("instruction i (i = 0 to 31); writes ignored while busy")),
+        ("Instruction memory", "0x800 + 4i   read/write", one("instruction i (i = 0 to 511); writes ignored while busy")),
     ]
     boxes = []
     texts = [(left, 14, total, 28, "Control and status registers: bit fields", 20, True)]

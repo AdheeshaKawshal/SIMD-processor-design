@@ -27,7 +27,7 @@ BOXES = [   # x, y, w, h, label, colour, font size
     (10, 705, 100, 60, "Read\nDMA B", RSV, 13),
     (10, 825, 100, 60, "Write\nDMA", RSV, 13),
     # control
-    (150, 90, 180, 130, "host_interface\n\nAXI4-Lite slave\nCSRs\ninstruction memory", DSC, 13),
+    (150, 90, 180, 130, "host_interface\n\nAXI4-Lite slave\nCSRs\ninstruction memory\n(block RAM 512 x 32)", DSC, 13),
     (480, 90, 220, 130, "decoder\n\nprogram counter\nfetch and decode\nsequencing FSM", OPC, 13),
     (850, 90, 220, 130, "desc_table\n\n16 descriptors\naddress, shape, stride\nstatus bits", VAL, 13),
     (150, 330, 180, 120, "3 x\naxil_dma_cfg_master\n\nA, B, write", FLG, 13),
@@ -45,6 +45,7 @@ BOXES = [   # x, y, w, h, label, colour, font size
     (1220, 580, 260, 190, "16 x dpu_pe\n\nadd, subtract\n16 x 16 multiply\n48-bit accumulator\n\n"
                           "adders reused for the\ndot product reduction", FLG, 13),
     (1220, 825, 260, 60, "Rounding and\noutput register", DSC, 13),
+    (1220, 495, 260, 60, "Input register\ndata and control", DSC, 13),
 ]
 
 ARROWS = [  # points, arrow at the start too, wide (data path)
@@ -65,11 +66,11 @@ ARROWS = [  # points, arrow at the start too, wide (data path)
     ([(250, 330), (250, 262), (500, 262), (500, 220)], False, False),
     ([(150, 390), (110, 390)], True, False),
     ([(570, 450), (570, 540)], True, False),
-    ([(960, 450), (960, 540)], False, False),
+    ([(960, 450), (960, 540)], True, False),
     # DFU and DPU
     ([(1070, 400), (1220, 400)], True, False),
-    ([(1070, 435), (1160, 435), (1160, 600), (1220, 600)], False, False),
-    ([(1350, 450), (1350, 580)], False, False),
+    ([(1070, 435), (1175, 435), (1175, 507), (1220, 507)], False, False),
+    ([(1350, 450), (1350, 495)], False, False),
     # data path
     ([(110, 625), (180, 625)], False, True),
     ([(110, 735), (180, 735)], False, True),
@@ -77,8 +78,10 @@ ARROWS = [  # points, arrow at the start too, wide (data path)
     ([(350, 625), (560, 625)], False, True),
     ([(350, 735), (560, 735)], False, True),
     ([(560, 855), (350, 855)], False, True),
-    ([(860, 625), (1130, 625), (1130, 650), (1220, 650)], False, True),
-    ([(860, 735), (1130, 735), (1130, 710), (1220, 710)], False, True),
+    ([(860, 625), (1120, 625), (1120, 525), (1220, 525)], False, True),
+    ([(860, 735), (1145, 735), (1145, 545), (1220, 545)], False, True),
+    ([(1350, 555), (1350, 580)], False, True),
+    ([(1480, 525), (1497, 525), (1497, 855), (1480, 855)], False, True),
     ([(1350, 770), (1350, 825)], False, True),
     ([(1220, 855), (860, 855)], False, True),
 ]
@@ -99,10 +102,11 @@ TEXTS = [   # x, y, w, h, label, font size, bold
     (332, 429, 146, 16, "done", 11, False),
     (262, 244, 120, 16, "DMA error", 11, False),
     (420, 476, 146, 44, "start, base,\nlength /\ndone", 11, False),
-    (966, 476, 100, 44, "read and\nwrite\naddresses", 11, False),
+    (966, 476, 100, 44, "addresses /\nwords\nloaded", 11, False),
     (1074, 364, 114, 32, "valid, op /\nout_valid", 11, False),
-    (1070, 462, 86, 44, "lane mask,\nA load,\nscalar A", 11, False),
-    (1358, 500, 140, 30, "ALU operation,\naccumulate, reduce", 11, False),
+    (1072, 440, 100, 58, "lane mask,\nA load,\nscalar A,\ngather lane", 11, False),
+    (1354, 456, 140, 30, "ALU operation,\naccumulate, reduce", 11, False),
+    (1355, 785, 138, 30, "gather path\n(MTRANS)", 11, False),
     (112, 606, 66, 16, "64", 11, False),
     (112, 716, 66, 16, "64", 11, False),
     (112, 836, 66, 16, "64", 11, False),

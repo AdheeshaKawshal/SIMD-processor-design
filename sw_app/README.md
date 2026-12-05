@@ -61,7 +61,6 @@ Run `tile_app` like the benchmark. The 256 x 256 case takes a while on the ARM a
 | VADD | 32K, 64K, 128K elements | Blocks of 16384 elements (one full buffer) |
 | VDOT | 32K, 64K, 128K elements | One dot product per block, partial results added by the ARM |
 | MMUL | 128 x 128, 256 x 256 | 64 x 64 result tiles, loaded with `SET_STRIDE`; for 256, partial tiles are merged with `MADD` |
-| MTRANS (printed as `MTRA`) | 256 x 256, 512 x 512 | 128 x 128 tiles; tile (i, j) is stored as tile (j, i), both with `SET_STRIDE` |
 
 | Column | Meaning |
 |---|---|

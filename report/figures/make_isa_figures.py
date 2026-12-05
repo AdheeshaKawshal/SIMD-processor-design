@@ -24,7 +24,7 @@ BIT, LEFT, ROW_H, STEP, TOP = 32, 250, 44, 86, 70
 def page_formats():
     """One row of rectangles per instruction format; a field is (high bit, low bit, text, colour)."""
     rows = [
-        ("Compute", "VADD VSUB MADD MSUB\nMMUL VMUL VDOT",
+        ("Compute", "VADD VSUB MADD MSUB\nMMUL VMUL VDOT MTRANS",
          [(31, 27, "opcode", OPC), (26, 22, "dst", DSC), (21, 17, "srcA", DSC), (16, 12, "srcB", DSC),
           (11, 11, "S", FLG), (10, 0, "reserved (0)", RSV)]),
         ("Descriptor value", "SET_DDR_HI SET_DDR_LO\nSET_STRIDE",
@@ -61,7 +61,7 @@ def page_formats():
                 texts.append((x + w - BIT, y - 19, BIT, 17, str(lo), 11, False))
         y += STEP
     texts.append((LEFT, y - 14, 32 * BIT, 20,
-                  "S = srcA is a scalar (VMUL.S)     M = wait mode (ready / idle)     W = wait for the PS (GO) before jumping",
+                  "S = srcA is a scalar (VMUL.S)     MTRANS ignores srcB     M = wait mode (ready / idle)     W = wait for the PS (GO) before jumping",
                   12, False))
     return boxes, texts, LEFT + 32 * BIT + 20, y + 20
 
@@ -71,7 +71,8 @@ def page_opcodes():
         ("Compute", [("00000", "VADD", "vector add"), ("00001", "VSUB", "vector subtract"),
                      ("00010", "MADD", "matrix add"), ("00011", "MSUB", "matrix subtract"),
                      ("00100", "MMUL", "matrix multiply"), ("00101", "VMUL / VMUL.S", "element-wise / scalar product"),
-                     ("00110", "VDOT", "dot product")]),
+                     ("00110", "VDOT", "dot product"),
+                     ("00111", "MTRANS", "matrix transpose")]),
         ("Descriptor setup", [("10000", "SET_DDR_HI", "DDR address [31:16]"), ("10001", "SET_DDR_LO", "DDR address [15:0]"),
                               ("10010", "SET_LBASE", "buffer address, result pool"), ("10011", "SET_STRIDE", "DDR row pitch"),
                               ("10100", "SET_SHAPE", "rows and columns")]),

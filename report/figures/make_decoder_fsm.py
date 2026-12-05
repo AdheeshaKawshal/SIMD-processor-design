@@ -16,11 +16,13 @@ WIDTH, HEIGHT, RADIUS = 1230, 800, 58
 STATES = {   # name: centre
     "S_IDLE": (120, 130), "S_FETCH": (690, 130), "S_EXEC": (690, 670), "S_DRAIN": (120, 670),
     "S_ISSUE": (430, 400), "S_COMP": (605, 400), "S_WAIT": (780, 400), "S_SYNC": (955, 400),
+    "S_FETCHW": (1140, 400),
 }
 
 ARROWS = [   # from, to, control point, label, position of the label on the curve (0..1)
     ("S_IDLE", "S_FETCH", (405, 40), "START", 0.5),
-    ("S_FETCH", "S_EXEC", (1560, 400), "decode", 0.5),
+    ("S_FETCH", "S_FETCHW", (1090, 160), "read", 0.5),
+    ("S_FETCHW", "S_EXEC", (1090, 640), "instruction", 0.5),
     ("S_EXEC", "S_FETCH", (-170, 400), "SET / JUMP", 0.5),
     ("S_EXEC", "S_ISSUE", (470, 570), "load / store", 0.65),
     ("S_EXEC", "S_COMP", (585, 540), "compute", 0.5),

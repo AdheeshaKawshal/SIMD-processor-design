@@ -65,3 +65,8 @@ venv/
 tmp/
 temp/
 *.tmp
+
+# Hand-over copy of rtl/, sim/, firmware and the build scripts (made by copying, not edited here)
+SIMD_package/
+# Vivado project created by build_project.tcl
+vivado_proj/

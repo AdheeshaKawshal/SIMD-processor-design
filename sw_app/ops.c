@@ -5,20 +5,27 @@
 #include "accel.h"
 #include "xil_cache.h"
 
+/* TRY(call): if the call returns an error code, return it from the current function at once. */
 #define TRY(x)  do { int rc_ = (x); if (rc_) return rc_; } while (0)
 
 /* ================================================================== layer 4: helpers */
 
+/* Row length after padding to a multiple of 16 elements, for example 20 columns become 32. */
 u32 simd_pitch(u32 cols)
 {
     return SIMD_PITCH(cols);
 }
 
+/* Size of a matrix in 256-bit buffer words (rows x words per row). One word is 32 bytes. */
 u32 simd_words(u32 rows, u32 cols)
 {
     return rows * (SIMD_PITCH(cols) / SIMD_LANES);
 }
 
+/* Cache handling. The DMA engines read and write DDR directly and do not see the ARM's data cache:
+ *   flush      before the processor READS data the ARM has written
+ *   invalidate before the ARM READS data the processor has written
+ */
 void simd_flush(const void *p, u32 bytes)
 {
     Xil_DCacheFlushRange((INTPTR)p, bytes);
@@ -29,6 +36,7 @@ void simd_invalidate(void *p, u32 bytes)
     Xil_DCacheInvalidateRange((INTPTR)p, bytes);
 }
 
+/* Text for a return code of the library. */
 const char *simd_strerror(int code)
 {
     switch (code) {
@@ -46,11 +54,13 @@ const char *simd_strerror(int code)
 
 /* ================================================================== layer 2: emitters */
 
+/* Start a new, empty program. */
 void simd_prog_init(simd_prog_t *p)
 {
     p->n = 0;
 }
 
+/* Append one instruction word. */
 int simd_emit(simd_prog_t *p, u32 word)
 {
     if (p->n >= SIMD_MAX_INSTR) return SIMD_ERR_PROG_FULL;
@@ -70,6 +80,9 @@ int simd_emit_desc(simd_prog_t *p, u32 d, u32 ddr, u32 lbase, u32 stride_words, 
     return SIMD_OK;
 }
 
+/* Descriptor of a result: where to store it in DDR, where to place it in the buffers and in which
+ * buffer (pool). No shape is set, because the hardware takes it from the computation.
+ */
 int simd_emit_dst(simd_prog_t *p, u32 d, u32 ddr, u32 lbase, u32 pool, u32 stride_words)
 {
     if (pool > 2) return SIMD_ERR_ARG;
@@ -82,6 +95,9 @@ int simd_emit_dst(simd_prog_t *p, u32 d, u32 ddr, u32 lbase, u32 pool, u32 strid
 
 /* ================================================================== layer 3: generators */
 
+/* The rows and cols fields have 11 bits (at most 2047), so a long vector is described as a matrix
+ * with rows of 1024 elements.
+ */
 int simd_vector_shape(u32 n, u32 *rows, u32 *cols)
 {
     if (n == 0) return SIMD_ERR_ARG;
@@ -92,6 +108,9 @@ int simd_vector_shape(u32 n, u32 *rows, u32 *cols)
     return SIMD_OK;
 }
 
+/* An operand must have a valid size, fit in one buffer and start on a 32-byte boundary in DDR.
+ * The hardware does not check buffer bounds, so the library does.
+ */
 static int check_operand(u32 addr, u32 rows, u32 cols)
 {
     if (rows == 0 || cols == 0)                            return SIMD_ERR_ARG;
@@ -120,6 +139,13 @@ static int result_shape(u32 op, u32 scalar, u32 ar, u32 ac, u32 br, u32 bc, u32 
     return SIMD_OK;
 }
 
+/* Builds the standard program of one operation:
+ *     set up d0 (A), d1 (B), d2 (result)
+ *     VLOAD_PAIR d0, d1         load both operands in parallel
+ *     compute    d2, d0, d1
+ *     VSTORE     d2             store the result
+ *     WAIT       d2, idle       wait until the store has finished
+ */
 int simd_gen_compute(simd_prog_t *p, u32 op, u32 scalar, u32 a, u32 ar, u32 ac, u32 b, u32 br, u32 bc, u32 r)
 {
     u32 rr, rc;
@@ -144,6 +170,7 @@ int simd_gen_compute(simd_prog_t *p, u32 op, u32 scalar, u32 a, u32 ar, u32 ac, 
     return SIMD_OK;
 }
 
+/* Add and subtract (vector or matrix): both operands have the same shape. */
 int simd_gen_binary(simd_prog_t *p, u32 op, u32 a, u32 b, u32 r, u32 rows, u32 cols)
 {
     if (op > SIMD_OP_MSUB) return SIMD_ERR_ARG;
@@ -174,6 +201,7 @@ int simd_gen_msub(simd_prog_t *p, u32 a, u32 b, u32 r, u32 rows, u32 cols)
     return simd_gen_binary(p, SIMD_OP_MSUB, a, b, r, rows, cols);
 }
 
+/* Transpose has only one operand, so it loads d0 alone into buffer A. */
 int simd_gen_transpose(simd_prog_t *p, u32 a, u32 r, u32 rows, u32 cols)
 {
     if (p == 0) return SIMD_ERR_ARG;
@@ -192,6 +220,9 @@ int simd_gen_transpose(simd_prog_t *p, u32 a, u32 r, u32 rows, u32 cols)
 
 /* ================================================================== high level */
 
+/* One complete call: build the program, flush the data, run, invalidate the result.
+ * All the one-call functions below end up here (transpose has its own version).
+ */
 static int run_compute(u32 op, u32 scalar, const u16 *a, u32 ar, u32 ac, const u16 *b, u32 br, u32 bc, u16 *r)
 {
     simd_prog_t prog;
@@ -210,6 +241,7 @@ static int run_compute(u32 op, u32 scalar, const u16 *a, u32 ar, u32 ac, const u
     return SIMD_OK;
 }
 
+/* Vector operations: turn the element count into rows and columns first. */
 static int run_vector(u32 op, const u16 *a, const u16 *b, u16 *r, u32 n)
 {
     u32 rows, cols;

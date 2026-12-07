@@ -27,11 +27,13 @@ static const int trans_sizes[]  = { 4, 8, 16, 32, 64, 128 };       /* n x n; 128
 #define COUNT(a)  ((int)(sizeof(a) / sizeof((a)[0])))
 #define MAXE      16384                                            /* elements of one full local buffer */
 
+/* Operands, ARM result and processor result in DDR, aligned to 32 bytes as the DMA engines need. */
 static s16 A[MAXE]     __attribute__((aligned(32)));
 static s16 B[MAXE]     __attribute__((aligned(32)));
 static s16 R_arm[MAXE] __attribute__((aligned(32)));
 static s16 R_hw[MAXE]  __attribute__((aligned(32)));
 
+/* One row of the operation list below; the benchmark runs every row for several sizes. */
 typedef struct {
     const char *name;
     u32 op;
@@ -55,6 +57,9 @@ static const operation_t operations[] = {
  * Matrices are rows x cols with every row padded to `pitch` elements, as the processor stores them. */
 static s16 q15(long long v) { return (s16)((v + 0x4000) >> 15); }  /* round half up, keep 16 bits */
 
+/* The same operations in plain C. They are both the speed reference and the expected result, so they
+ * use the same rounding and the same wrap-around as the hardware.
+ */
 static void arm_elementwise(u32 op, u32 scalar, int rows, int cols, int pitch)
 {
     for (int r = 0; r < rows; r++) {
@@ -98,6 +103,7 @@ static void arm_transpose(int n, int pitch)                        /* n x n */
         for (int c = 0; c < n; c++) R_arm[c * pitch + r] = A[r * pitch + c];
 }
 
+/* Runs the ARM version of one operation. */
 static void run_arm(const operation_t *o, int rows, int cols, int pitch)
 {
     if (o->op == SIMD_OP_MTRANS)    arm_transpose(rows, pitch);
@@ -108,11 +114,13 @@ static void run_arm(const operation_t *o, int rows, int cols, int pitch)
 }
 
 /* ---------------------------------------------------------------- helpers */
+/* Small pseudo-random generator for the test data (the same data in every run). */
 static u32 rng = 0x2545F491u;
 static s16 rnd16(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (s16)(rng >> 8); }
 
 static u64 timer_cost;                                             /* ticks of one pair of timer reads */
 
+/* Reading the timer takes time itself. Its average cost is measured once and subtracted later. */
 static void measure_timer(void)
 {
     XTime a, b;
@@ -151,6 +159,14 @@ static void print_size(const operation_t *o, int size)
 }
 
 /* ---------------------------------------------------------------- one line of the table */
+/* Measures one operation at one size:
+ *   1. fill the operands with random data
+ *   2. build the program
+ *   3. time the ARM version (many repetitions)
+ *   4. time the processor: flush + load program, run, invalidate
+ *   5. compare the two results and print one line of the table
+ * Returns 1 if anything failed.
+ */
 static int bench_one(const operation_t *o, int size, int reps)
 {
     u32 rows = (u32)size, cols = (u32)size;
@@ -193,6 +209,9 @@ static int bench_one(const operation_t *o, int size, int reps)
         return 1;
     }
 
+    /* t0..t1: flush and program write    t1..t2: START to DONE    t2..t3: invalidate
+     * SIMD run = t2 - t1, SIMD total = t3 - t0.
+     */
     XTime t0, t1, t2, t3;
     u64 sum_run = 0, sum_total = 0;
 
@@ -229,6 +248,7 @@ static int bench_one(const operation_t *o, int size, int reps)
         sum_total += t3 - t0;
     }
 
+    /* Compare every element of the result with the ARM result. */
     int wrong = 0;
     for (int r = 0; r < (int)rr; r++)
         for (int c = 0; c < (int)rc; c++)
@@ -262,6 +282,7 @@ static int repetitions(const operation_t *o, int size)
     return size > 1024 ? 100 : 500;
 }
 
+/* Goes through all operations and sizes and returns the number of failed cases. */
 static int benchmark_run(void)
 {
     int failures = 0;
@@ -289,6 +310,7 @@ static int benchmark_run(void)
     return failures;
 }
 
+/* The application stops in an endless loop at the end, as there is no operating system to return to. */
 int main(void)
 {
     xil_printf("\r\n SIMD processor: operation benchmark\r\n");

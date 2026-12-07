@@ -25,6 +25,9 @@
 #include "xil_types.h"
 
 /* ---------------------------------------------------------------- hardware limits */
+/* Limits used by the library to check its arguments. SIMD_MAX_INSTR is the limit of the library: the
+ * instruction memory of the current hardware (block RAM) holds 512, and the programs built here are short.
+ */
 #define SIMD_MAX_INSTR   32u        /* instruction memory depth */
 #define SIMD_BUF_WORDS   1024u      /* depth of each local buffer, in 256-bit words */
 #define SIMD_LANES       16u        /* 16-bit elements per 256-bit word */
@@ -35,6 +38,7 @@
 #define SIMD_PITCH(cols) ((((cols) + 15u) / 16u) * 16u)
 
 /* ---------------------------------------------------------------- opcodes */
+/* Value of instruction bits [31:27]. Must be the same as the OP_ constants in rtl/decoder.sv. */
 #define SIMD_OP_VADD         0x00u
 #define SIMD_OP_VSUB         0x01u
 #define SIMD_OP_MADD         0x02u
@@ -55,6 +59,9 @@
 #define SIMD_OP_JUMP         0x1Eu
 
 /* ---------------------------------------------------------------- instruction builders */
+/* Each macro builds one 32-bit instruction word by shifting the fields to their bit positions.
+ * Example: SIMD_I_SHAPE(2, 8, 16) makes "descriptor 2 has 8 rows and 16 columns".
+ */
 #define SIMD_INSTR(op, d, x)        (((u32)(op) << 27) | ((u32)(d) << 22) | (u32)(x))
 #define SIMD_I_DDR_HI(d, a)         SIMD_INSTR(SIMD_OP_SET_DDR_HI, d, (u32)(a) >> 16)
 #define SIMD_I_DDR_LO(d, a)         SIMD_INSTR(SIMD_OP_SET_DDR_LO, d, (u32)(a) & 0xFFFFu)
@@ -87,6 +94,9 @@ enum {
 };
 
 /* ---------------------------------------------------------------- program */
+/* A program under construction: the instruction words and how many are used. It lives in ARM memory
+ * until simd_load_program copies it into the processor.
+ */
 typedef struct {
     u32 w[SIMD_MAX_INSTR];
     u32 n;                      /* number of instructions in w[] */

@@ -28,6 +28,7 @@
 #define T         64u                         /* matrix tile: T x T elements */
 #define TW        (T * T / SIMD_LANES)        /* words of one tile: 256 */
 
+/* Large vectors and matrices in DDR. Only one tile of them is in the processor's buffers at a time. */
 static s16 va[MAX_VEC] ALIGNED, vb[MAX_VEC] ALIGNED;
 static s16 vr_arm[MAX_VEC] ALIGNED, vr_hw[MAX_VEC] ALIGNED;
 static s16 dot_word[16] ALIGNED;
@@ -55,6 +56,7 @@ static void put_num(u32 v, int width)
     while (n) xil_printf("%c", buf[--n]);
 }
 
+/* Prints one line of the result table; speed-up = ARM time per run / processor time per run. */
 static void put_line(const char *name, u32 size, u32 tiles, u64 t_arm, u32 arm_reps, u64 t_hw, u32 hw_reps,
                      u32 wrong, int max_diff)
 {
@@ -87,6 +89,7 @@ static void arm_vadd(u32 n)
     __asm__ volatile("" ::: "memory");
 }
 
+/* Element-wise operations need no combining: each block is an independent library call. */
 static int tiled_vadd(u32 n)
 {
     for (u32 o = 0; o < n; o += BLOCK)
@@ -140,6 +143,7 @@ static s16 arm_dot_blocks(u32 n)                        /* rounded per block, as
     return (s16)total;
 }
 
+/* One dot product per block; the ARM adds the partial results. */
 static int tiled_vdot(u32 n, s16 *result)
 {
     s32 total = 0;
@@ -151,6 +155,7 @@ static int tiled_vdot(u32 n, s16 *result)
     return SIMD_OK;
 }
 
+/* The result is compared with a reference that rounds after every block, like the tiled operation. */
 static int test_vdot(u32 n, u32 reps)
 {
     XTime t0, t1;
@@ -192,6 +197,9 @@ static int test_vdot(u32 n, u32 reps)
  *     d7, d8   two partial tiles    A, 0 and B, 0       (merge program, only when there are more than 2 K tiles)
  *     d9       their sum            output buffer
  */
+/* Runs once per matrix size. It only sets up the descriptors (shapes, strides, buffer places);
+ * descriptors keep these fields, so the later programs change only the DDR addresses.
+ */
 static int mm_setup(u32 n)
 {
     simd_prog_t p;
@@ -213,12 +221,16 @@ static int mm_setup(u32 n)
     return simd_run(&p);
 }
 
+/* The two instructions that change the DDR address of a descriptor. */
 static int emit_addr(simd_prog_t *p, u32 d, u32 addr)
 {
     TRY(simd_emit(p, SIMD_I_DDR_HI(d, addr)));
     return simd_emit(p, SIMD_I_DDR_LO(d, addr));
 }
 
+/* Computes two products of tiles, A(i,k) x B(k,j) and A(i,k+1) x B(k+1,j), adds them in the buffers
+ * and stores the sum at dst. Its 18 instructions fit the 32-instruction limit of the library.
+ */
 static int mm_pair(u32 n, u32 i, u32 j, u32 k, u32 dst, u32 dst_stride)
 {
     simd_prog_t p;
@@ -255,6 +267,9 @@ static int mm_merge(u32 dst, u32 dst_stride)           /* dst = part0 + part1 */
 }
 
 /* n must be a multiple of 2 T */
+/* Goes through all result tiles. For each, it loops over the K tiles in pairs and, if there are more
+ * than two, adds the partial results with mm_merge.
+ */
 static int tiled_mmul(u32 n)
 {
     u32 bytes = n * n * 2u;
@@ -310,6 +325,7 @@ static void arm_mmul_reference(u32 n)                   /* rounded per K tile */
         }
 }
 
+/* Runs the ARM and the tiled version, checks the result and records the largest rounding difference. */
 static int test_mmul(u32 n, u32 arm_reps, u32 reps)
 {
     XTime t0, t1;
@@ -345,6 +361,7 @@ static int test_mmul(u32 n, u32 arm_reps, u32 reps)
 }
 
 /* ---------------------------------------------------------------- main */
+/* Runs all cases: VADD and VDOT with 32K, 64K and 128K elements, MMUL with 128 and 256. */
 int main(void)
 {
     int failures = 0;

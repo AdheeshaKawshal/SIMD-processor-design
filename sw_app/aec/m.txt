@@ -1,0 +1,5 @@
+stop
+dow -data "F:/MAAK/SIMD-processor-design/sw_app/aec/run/audio_in.bin" 0x10000000
+con
+
+mrd -bin -file "F:/MAAK/SIMD-processor-design/sw_app/aec/run/audio_outv2.bin" 0x12000000 24000

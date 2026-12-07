@@ -175,6 +175,10 @@ module host_interface #(
     // ------------------------------------------------------------------
     // instruction memory: no reset (software loads it before START), one word per slot
     // ------------------------------------------------------------------
+    // read address decode (used by the BRAM port B mux below and by the read channel)
+    wire [WORD_IDX_W-1:0]                       raddr_idx   = s_axi_araddr[BLOCK_SEL_LSB-1:2];
+    wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] raddr_block = s_axi_araddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
+
     // the BRAM IP is 512 deep
     // Elaboration-time check only: it creates no hardware.
     initial if (INSTRUCTION_COUNT != 512) $error("host_interface: INSTRUCTION_COUNT must be 512 (blk_mem_gen_3 depth)");
@@ -206,10 +210,6 @@ module host_interface #(
     assign s_axi_rvalid  = axi_rvalid;
     assign s_axi_rdata   = axi_rdata;
     assign s_axi_rresp   = 2'b00;
-
-    // Split the read address the same way as the write address.
-    wire [WORD_IDX_W-1:0]                       raddr_idx   = s_axi_araddr[BLOCK_SEL_LSB-1:2];
-    wire [C_S_AXI_ADDR_WIDTH-BLOCK_SEL_LSB-1:0] raddr_block = s_axi_araddr[C_S_AXI_ADDR_WIDTH-1:BLOCK_SEL_LSB];
 
     // Combinational multiplexer for register reads. STATUS, PC and ERR_CODE are not stored here; they are
     // signals of the decoder. STATUS bits: 3 = ERROR, 2 = DONE, 1 = BUSY, 0 = IDLE (not BUSY).

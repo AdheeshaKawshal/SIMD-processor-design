@@ -1,40 +1,6 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // Module Name: SIMD_top
-//
-// Plain-Verilog top-level wrapper around SIMD_wrapper, meant to be packaged
-// as a Vivado IP (Tools -> Create and Package New IP) and dropped into a
-// Block Design / IP Integrator canvas. It exposes four AXI4-Lite bus
-// interfaces and three AXI4-Stream bus interfaces, auto-detectable by the IP
-// packager from the port name prefixes/suffixes:
-//
-//   S_AXI      (slave)  -> connect to an AXI Interconnect / Zynq PS M_AXI_GP.
-//                          Software writes the program into instruction memory
-//                          (0x0800...) and starts it via the PROC_* registers
-//                          (0x80...). 16-bit address: give the S_AXI address
-//                          block a 64K range (at least 4K) in the packager.
-//   M_AXI_RD   (master) -> AXI4-Lite config/status slave port of read DMA A
-//                          (AXI DMA IP #1, MM2S channel)
-//   M_AXI_RDB  (master) -> AXI4-Lite config/status slave port of read DMA B
-//                          (AXI DMA IP #3, MM2S channel)
-//   M_AXI_WR   (master) -> AXI4-Lite config/status slave port of the write
-//                          DMA (AXI DMA IP #2, S2MM channel)
-//   S_AXIS_RD  (slave)  -> AXI4-Stream master (data) port of read DMA A;
-//                          fills memory_design's input_buffer (vector A)
-//   S_AXIS_RDB (slave)  -> AXI4-Stream master (data) port of read DMA B;
-//                          fills memory_design's input_buffer_b (vector B)
-//   M_AXIS_WR  (master) -> AXI4-Stream slave (data) port of the write DMA;
-//                          drained from memory_design's output_buffer
-//
-// The DMA address / length of every transfer comes from the descriptors the
-// program sets up, so there are no DMA registers to program from software.
-//
-// After packaging, in "Merge changes from File Group" / interface inference,
-// confirm Vivado has grouped each set of *_awaddr/*_awvalid/... ports into
-// one AXI4LITE interface (S_AXI slave, M_AXI_RD/M_AXI_RDB/M_AXI_WR masters)
-// and each set of *_tdata/*_tvalid/... ports into an AXI4STREAM interface
-// (S_AXIS_RD/S_AXIS_RDB slaves, M_AXIS_WR master). s_axi_aclk/s_axi_aresetn
-// can be associated with all seven interfaces.
 //////////////////////////////////////////////////////////////////////////////////
 (* X_INTERFACE_PARAMETER = "FREQ_HZ 50000000" *)
 module SIMD_top #(

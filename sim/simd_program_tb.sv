@@ -259,6 +259,9 @@ module simd_program_tb;
 
     localparam CLK_PERIOD = 10;
 
+    // 1: run each operation once (quick overview); 0: the full regression list
+    localparam bit SMOKE = 1'b1;
+
     // ---- word geometry: everything follows from the element width, the BRAM word width and the DMA beat width ----
     localparam int LANE_W = 16;                        // element width
     localparam int CORE_W = 256;                       // BRAM word width
@@ -2053,6 +2056,28 @@ module simd_program_tb;
         // the full table is printed at the end.
         // =====================================================================================
 
+        // ---- SMOKE: every operation once, no stalls, to get a general idea (SMOKE = 0 runs the full list below) ----
+        if (SMOKE) begin
+            grp_begin("smoke: each operation once");
+            test_ab ("VADD  vector, 16 words",                      16, 1, 0, 0, 0);
+            test_ab ("VSUB  vector, 16 words",                      16, 1, 0, 0, 0, 5'd0, 5'd1, 5'd2, 1'b1);
+            test_mat("MADD  matrix 5x34 (padding lanes masked)",     5, 2 * LANES + 2, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0, 1'b0, 1);
+            test_mat("MSUB  matrix 5x34 (padding lanes masked)",     5, 2 * LANES + 2, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b1, 0, 0, 0, 1'b0, 1);
+            test_arith("VMUL   vector 1x64",                        OP_VMUL, 1, 64, 1'b0, 0, 0, 0);
+            test_arith("VMUL.S scalar x 6x34 matrix",               OP_VMUL, 6, 2 * LANES + 2, 1'b1, 0, 0, 0);
+            test_arith("VDOT   vector 1x64",                        OP_VDOT, 1, 64, 1'b0, 0, 0, 0);
+            // scalars (1x1): the same instructions on one element, lane 0 of one word
+            test_mat("VADD  scalar 1x1",                             1, 1, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b0, 0, 0, 0);
+            test_mat("VSUB  scalar 1x1",                             1, 1, 1, 0, 0, 0, 4'd0, 4'd1, 4'd2, 1'b1, 0, 0, 0);
+            test_arith("VMUL   scalar 1x1",                         OP_VMUL, 1, 1, 1'b0, 0, 0, 0);
+            // scalar x vector, scalar x scalar (VMUL.S: srcA is 1x1, broadcast to every lane)
+            test_arith("VMUL.S scalar x vector 1x64",               OP_VMUL, 1, 64, 1'b1, 0, 0, 0);
+            test_arith("VMUL.S scalar x scalar 1x1",                OP_VMUL, 1, 1, 1'b1, 0, 0, 0);
+            test_matmul("MMUL   4x4 times 4x4",                      4, 4, 4, 0, 0, 0);
+            test_trans ("MTRANS 3x5",                                3, 5, 0, 0, 0);
+        end
+
+        if (!SMOKE) begin
         // ---- G1: VADD / VSUB on vectors ----
         grp_begin("VADD / VSUB vectors");
         test_ab("VADD 16 words, VLOAD_PAIR",                       16, 1,    0,  0,  0);
@@ -2329,6 +2354,7 @@ module simd_program_tb;
         emit(i_comp(OP_VADD, 4'd2, 4'd0, 4'd1));                               // the result goes only into pool A ...
         emit(i_vstore(4'd2));                                                  // ... so it is not in the output buffer
         test_err("VSTORE of a result that was written only into pool A", 2, -1);
+        end   // !SMOKE
 
         $display("");
         $display("---- test numbers per group ----");

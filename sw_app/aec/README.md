@@ -7,6 +7,7 @@ compared sample by sample. The board has no file system, so the audio goes in an
 |---|---|---|
 | `aec_main.c` | board | The application |
 | `dtd.c`, `dtd.h` | board | Double-talk detector |
+| `make_test_data.py` | PC | Makes the echo and microphone signals from the far-end and near-end speech |
 | `prepare_audio.py` | PC | Makes `run/audio_in.bin` and WAV files |
 | `show_results.py` | PC | Makes `cancelled.wav`, `aec_result.png` and a level table |
 | `data/` | PC | Test audio, see below |
@@ -24,6 +25,7 @@ after 20 s.
 | `far_end.wav` | What the loudspeaker plays |
 | `microphone.wav` | What the microphone records: echo, near-end speech and noise |
 | `echo.wav` | The echo alone (used only for the graph) |
+| `near_end.wav` | The near-end voice alone (recovered as microphone minus echo and noise) |
 
 ## Two versions of the processor program
 

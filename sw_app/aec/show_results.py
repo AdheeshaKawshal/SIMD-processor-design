@@ -28,7 +28,7 @@ raw = np.fromfile(os.path.join(RUN, "audio_in.bin"), dtype="<u4", count=8)
 n = int(raw[1])
 pairs = np.fromfile(os.path.join(RUN, "audio_in.bin"), dtype="<i2", offset=32).reshape(-1, 2)
 d = pairs[:n, 1]
-e = np.fromfile(os.path.join(RUN, "audio_outv2.bin"), dtype="<i2")[:n]
+e = np.fromfile(os.path.join(RUN, "audio_out.bin"), dtype="<i2")[:n]
 if len(e) != n:
     raise SystemExit(f"audio_out.bin has {len(e)} samples, expected {n}: read it from the board again")
 

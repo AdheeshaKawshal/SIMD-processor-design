@@ -12,8 +12,15 @@ compared sample by sample. The board has no file system, so the audio goes in an
 | `show_results.py` | PC | Makes `cancelled.wav`, `aec_result.png` and a level table |
 | `data/` | PC | Test audio, see below |
 
-The PC scripts need Python with `numpy`, `scipy` and `matplotlib`. The folder `run/` is created by the scripts
-and is not stored in git.
+The PC scripts need Python with `numpy`, `scipy` and `matplotlib`. The folder `run/` is created by the scripts.
+The results of a 60 s board run are stored in git:
+
+| File in `run/` | Contents |
+|---|---|
+| `audio_in.bin` | Input to the board |
+| `audio_out.bin` | Output from the board |
+| `cancelled.wav` | Echo-cancelled audio |
+| `aec_result.png` | Result graph |
 
 ## Test data
 

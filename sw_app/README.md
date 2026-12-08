@@ -11,11 +11,29 @@ Bare-metal C for the Zybo Z7-10 (ARM Cortex-A9).
 | `tiling.c` | Application 3: operations on data larger than the local buffers, cut into tiles |
 | `aec/` | Application 2: acoustic echo canceller with test audio, two versions of the processor program and measured results, see [aec/README.md](aec/README.md) |
 
+Contents of `aec/`:
+
+| File | Contents |
+|---|---|
+| `aec_main.c` | The board application |
+| `dtd.c`, `dtd.h` | Double-talk detector |
+| `make_test_data.py` | Makes the echo and microphone audio |
+| `prepare_audio.py` | Makes the input file for the board |
+| `show_results.py` | Makes the output audio and the graph |
+| `data/far_end.wav` | Far-end reference |
+| `data/echo.wav` | Echo of the far end |
+| `data/near_end.wav` | Near-end speech |
+| `data/microphone.wav` | Echo, near-end speech and noise |
+| `run/audio_in.bin` | Input to the board |
+| `run/audio_out.bin` | Output from the board |
+| `run/cancelled.wav` | Echo-cancelled audio |
+| `run/aec_result.png` | Result graph |
+
 ## Requirements
 
 - Vivado / Vitis 2024.2
 - A hardware platform (`.xsa`, with bitstream) built from the current 16-lane RTL
-- For transpose (`MTRANS`): a bitstream built from RTL that includes it (branch `streaming-compute` or later).
+- For transpose (`MTRANS`): a bitstream built from RTL that includes it.
   On an older bitstream the transpose rows stop with processor error code 1 (illegal opcode)
 - A serial terminal at **115200 baud**
 

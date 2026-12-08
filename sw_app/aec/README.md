@@ -25,7 +25,7 @@ after 20 s.
 | `far_end.wav` | What the loudspeaker plays |
 | `microphone.wav` | What the microphone records: echo, near-end speech and noise |
 | `echo.wav` | The echo alone (used only for the graph) |
-| `near_end.wav` | The near-end voice alone (recovered as microphone minus echo and noise) |
+| `near_end.wav` | The near-end voice alone |
 
 ## Two versions of the processor program
 

@@ -42,13 +42,12 @@ for k in range(0, n, step):
     print(f"  {k // FS:3d} - {min(n, k + step) // FS:3d}     {10 * np.log10((pd + 1e-9) / (pe + 1e-9)):6.1f}")
 
 # The echo and the near-end signal are only known when the microphone signal was generated from them.
-# near end = microphone - echo (so it includes the microphone noise)
 echo = near = None
 if os.path.exists(a.echo):
     echo = wavfile.read(a.echo)[1][:n].astype(np.float64) * 32768.0
-    quiet = int(max(a.near_start, 1.0) * FS)       # before the near-end voice, microphone - echo is only noise
+    quiet = int(max(a.near_start, 1.0) * FS)       # the part before the near-end voice starts
     if len(echo) == n and np.mean((d[:quiet] - echo[:quiet]) ** 2) < 0.1 * np.mean(d[:quiet].astype(float) ** 2):
-        near = d - echo
+        near = wavfile.read(os.path.join(HERE, "data", "near_end.wav"))[1][:n].astype(np.float64) * 32768.0
     else:
         echo = None
 if echo is None:
@@ -66,7 +65,7 @@ def level(signal):
 
 waves = [(d, "Microphone signal (near-end speech + echo)", "C0")]
 if echo is not None:
-    waves += [(echo, "Echo", "C3"), (near, "Near-end speech (with microphone noise)", "C2")]
+    waves += [(echo, "Echo", "C3"), (near, "Near-end speech", "C2")]
 waves += [(e, "Output of the echo canceller", "C1")]
 
 tl = (np.arange(n // win) + 0.5) * win / FS

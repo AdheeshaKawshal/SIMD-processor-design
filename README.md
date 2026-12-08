@@ -110,11 +110,7 @@ To rebuild the hardware or run the simulations, follow the [build and run guide]
 
 EN4021, University of Moratuwa
 
-| Member | Contribution |
-|---|---|
-| Anuradha D.M.B.P. | Data Fetching Unit, memory subsystem |
-| Attanayake A.Y. | Data Processing Unit |
-| Dharmadhasa M.A.A.K. | Memory subsystem, software drivers, echo cancellation application |
-| Dineshara M.C. | Host interface, instruction decoder, software drivers, testing application |
-
-All members worked on the micro-architecture design and testing.
+- Bhathiya Anuradha
+- Amoda Attanayake
+- Adheesha Dharmadhasa
+- Chandupa Dineshara

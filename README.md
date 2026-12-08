@@ -34,8 +34,9 @@ back.
 
 ### Processing element
 
-![Processing element](figures/dpu_pe.png)
-
+<p align="center">
+  <img src="figures/dpu_pe.png" alt="Processing element" width="500">
+</p>
 ## Instruction set
 
 ![Opcode map](figures/isa_opcodes.png)

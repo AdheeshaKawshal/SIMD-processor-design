@@ -1,1 +1,2 @@
-run/
+run/*
+!run/aec_result.png
